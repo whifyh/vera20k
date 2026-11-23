@@ -22,11 +22,10 @@ use crate::ui::game_screen::GameScreen;
 const SAMPLE_FRAMES: u64 = 12;
 const WIDTH: i32 = 384;
 const TITLE: i32 = 32;
-const ROW_TOP: i32 = 84;
-const ROW: i32 = 43;
-const FOOTER: i32 = 27;
-const MAX_ROWS: usize = 8;
-const PREVIEW_TYPES: usize = 2;
+const STRIP_HEIGHT: i32 = 100;
+const STRIP_TEXT_SCALE: f32 = 0.75;
+const STRIP_PLAYERS: usize = 8;
+
 const FILL_KEY: &str = "yuri_panel_fill";
 const TEXT_KEY: &str = "yuri_panel_text";
 const TEXT: [f32; 3] = [0.91, 0.95, 0.93];
@@ -37,8 +36,9 @@ const ACCENT: [f32; 3] = [0.81, 0.93, 0.59];
 pub(crate) struct YuriAssistant {
     open: bool,
     shroud_disabled: bool,
+    intel_open: bool,
+    intel_offset: usize,
     markers_disabled: bool,
-    page: usize,
     pointer: [Option<Control>; 3],
     /// Eligible House -> marker enabled. Both this map and the player's
     /// exceptions are local display state scoped to the installed scenario.
@@ -109,7 +109,7 @@ impl YuriAssistant {
             let retained = sim
                 .houses()
                 .get(&house)
-                .is_some_and(|house| active_house(sim, house) && enemy(sim, viewer, house.name()));
+                .is_some_and(|house| active_house(sim, house));
             changed |= !retained;
             retained
         });
@@ -119,10 +119,8 @@ impl YuriAssistant {
             .filter(|house| active_house(sim, house))
         {
             let id = house.name();
-            if let std::collections::hash_map::Entry::Vacant(entry) = self.enemies.entry(id)
-                && enemy(sim, viewer, id)
-            {
-                entry.insert(!self.muted.contains(&id));
+            if let std::collections::hash_map::Entry::Vacant(entry) = self.enemies.entry(id) {
+                entry.insert(enemy(sim, viewer, id) && !self.muted.contains(&id));
                 changed = true;
             }
         }
@@ -147,8 +145,17 @@ struct PlayerRow {
 
 #[derive(Default)]
 struct Production {
-    current: Vec<InternedId>,
-    extra: usize,
+    current: Vec<(InternedId, usize)>,
+}
+
+impl Production {
+    fn add(&mut self, id: InternedId) {
+        if let Some((_, count)) = self.current.iter_mut().find(|(ty, _)| *ty == id) {
+            *count = count.saturating_add(1);
+        } else {
+            self.current.push((id, 1));
+        }
+    }
 }
 
 pub(crate) fn capture(state: &mut AppState) {
@@ -164,7 +171,7 @@ pub(crate) fn capture(state: &mut AppState) {
     let assistant = &mut state.match_state.match_presentation.yuri_assistant;
     let changed = assistant.refresh_enemies(sim, viewer);
     let catalog = crate::i18n::catalog_revision();
-    if !assistant.open
+    if !assistant.open && !assistant.intel_open
         || (!changed
             && assistant.next_sample.is_some_and(|next| now < next)
             && assistant.sample_language == catalog)
@@ -223,8 +230,7 @@ fn player_rows(
         }
     }
     let mut production = HashMap::<InternedId, Production>::new();
-    // Once for the whole roster. Inspect only each factory's head and FIFO
-    // length, so a very long queue adds no work to opening the panel.
+    // Collect each factory head and its FIFO in production order.
     for factory in sim.production().factories().iter_insertion_ordered() {
         let Some(house) = sim
             .houses()
@@ -234,13 +240,11 @@ fn player_rows(
             continue;
         };
         let entry = production.entry(house.name()).or_default();
-        entry.extra = entry.extra.saturating_add(factory.queue().len());
         if let Some(object) = factory.object() {
-            if entry.current.len() < PREVIEW_TYPES {
-                entry.current.push(object.type_id);
-            } else {
-                entry.extra = entry.extra.saturating_add(1);
-            }
+            entry.add(object.type_id);
+        }
+        for item in factory.queue() {
+            entry.add(item.type_id);
         }
     }
     let computer = state.csf_text("TXT_COMPUTER");
@@ -268,7 +272,7 @@ fn player_rows(
                 crate::sim::production::power_balance_for_owner(sim, rules, owner);
             let mut preview = String::new();
             if let Some(builds) = production.get(&id) {
-                for &ty in &builds.current {
+                for &(ty, count) in &builds.current {
                     let id = sim.interner().resolve(ty);
                     let display = rules.object(id).map_or_else(
                         || id.to_owned(),
@@ -285,13 +289,13 @@ fn player_rows(
                         },
                     );
                     if !preview.is_empty() {
-                        preview.push_str(" / ");
+                        preview.push('\n');
                     }
                     preview.push_str(&display);
-                }
-                if builds.extra != 0 {
-                    use std::fmt::Write;
-                    let _ = write!(preview, " +{}", builds.extra);
+                    if count > 1 {
+                        use std::fmt::Write;
+                        let _ = write!(preview, "*{count}");
+                    }
                 }
             }
             PlayerRow {
@@ -325,19 +329,21 @@ enum Control {
     Background,
     Open,
     Shroud,
+    Intel,
     All,
     House(InternedId),
-    Page(usize),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct Layout {
     origin: [f32; 2],
     scale: f32,
-    page: usize,
-    rows: usize,
-    pages: usize,
     open: bool,
+    intel: bool,
+    intel_offset: usize,
+    strip_width: i32,
+    strip_height: i32,
+    card_heights: [i32; STRIP_PLAYERS],
 }
 
 impl Layout {
@@ -345,27 +351,36 @@ impl Layout {
         tactical: [u32; 4],
         density: f32,
         open: bool,
-        page: usize,
         count: usize,
+        intel: bool,
+        intel_offset: usize,
     ) -> Option<Self> {
         let [x, y, w, h] = tactical;
         let available_height = h.saturating_sub(16) as f32;
         let scale = density
             .min(w.saturating_sub(16) as f32 / WIDTH as f32)
-            .min(available_height / (ROW_TOP + ROW + FOOTER) as f32);
+            .min(available_height / (STRIP_HEIGHT + 100) as f32);
         if scale < 0.5 {
             return None;
         }
-        let usable_h = (available_height / scale) as i32;
-        let rows = ((usable_h - ROW_TOP - FOOTER) / ROW).clamp(1, MAX_ROWS as i32) as usize;
-        let pages = count.div_ceil(rows).max(1);
         Some(Self {
-            origin: [x as f32 + 8.0, y as f32 + 8.0],
+            origin: [
+                x as f32 + 8.0,
+                y as f32
+                    + 8.0
+                    + if intel {
+                        STRIP_HEIGHT as f32 * scale
+                    } else {
+                        0.0
+                    },
+            ],
             scale,
-            page: page.min(pages - 1),
-            rows,
-            pages,
             open,
+            intel,
+            intel_offset: intel_offset.min(count.saturating_sub(STRIP_PLAYERS)),
+            strip_width: (w.saturating_sub(16) as f32 / scale) as i32,
+            strip_height: STRIP_HEIGHT,
+            card_heights: [STRIP_HEIGHT; STRIP_PLAYERS],
         })
     }
 
@@ -377,40 +392,37 @@ impl Layout {
         }
     }
 
-    fn row_start(self) -> usize {
-        self.page * self.rows
-    }
-
-    fn page_rows(self, rows: &[PlayerRow]) -> &[PlayerRow] {
-        let start = self.row_start().min(rows.len());
-        &rows[start..(start + self.rows).min(rows.len())]
-    }
-
     fn hit(self, point: [f32; 2], rows: &[PlayerRow]) -> Option<Control> {
         let [x, y] =
             [0, 1].map(|axis| ((point[axis] - self.origin[axis]) / self.scale).floor() as i32);
+        if self.intel && x >= 0 && x < self.strip_width && (-self.strip_height..0).contains(&y) {
+            let width = (self.strip_width / STRIP_PLAYERS as i32).max(1);
+            let index = (x / width) as usize;
+            if index >= STRIP_PLAYERS || y >= -self.strip_height + self.card_heights[index] {
+                return None;
+            }
+            if x % width >= width - 20
+                && y < -self.strip_height + 20
+                && let Some(player) = rows.get(self.intel_offset + index)
+            {
+                return Some(Control::House(player.id));
+            }
+            return Some(Control::Background);
+        }
         if y < 0 || x < 0 {
             return None;
         }
         if !self.open {
             return (x < 126 && y < TITLE).then_some(Control::Open);
         }
-        let shown = self.page_rows(rows);
-        let footer = ROW_TOP + shown.len() as i32 * ROW;
-        if x >= WIDTH || y >= footer + FOOTER {
+        if x >= WIDTH || y >= 96 {
             return None;
         }
         Some(match (x, y) {
             (346..=383, 0..=31) => Control::Open,
             (10..=193, 38..=62) => Control::Shroud,
             (202..=373, 38..=62) => Control::All,
-            (328..=374, y) if (ROW_TOP..footer).contains(&y) => {
-                Control::House(shown[((y - ROW_TOP) / ROW) as usize].id)
-            }
-            (10..=86, y) if y >= footer && self.page > 0 => Control::Page(self.page - 1),
-            (297..=373, y) if y >= footer && self.page + 1 < self.pages => {
-                Control::Page(self.page + 1)
-            }
+            (10..=193, 65..=89) => Control::Intel,
             _ => Control::Background,
         })
     }
@@ -440,12 +452,40 @@ fn layout(state: &AppState) -> Option<(Layout, ScissorRect)> {
     let density = state.platform.window.scale_factor() as f32;
     Layout::new(
         [clip.x, clip.y, clip.w, clip.h],
-        density.clamp(1.0, 2.0),
+        (density * 0.85).clamp(0.75, 1.7),
         assistant.open,
-        assistant.page,
         assistant.rows.len(),
+        assistant.intel_open,
+        assistant.intel_offset,
     )
-    .map(|layout| (layout, clip))
+    .map(|mut layout| {
+        if layout.intel {
+            let font = &state.renderer.bit_font;
+            let width = (layout.strip_width / STRIP_PLAYERS as i32).max(1);
+            let max_height = ((clip.h as f32 / layout.scale) as i32 - 110).max(40);
+            let mut height = 0;
+            for (index, row) in assistant
+                .rows
+                .iter()
+                .skip(layout.intel_offset)
+                .take(STRIP_PLAYERS)
+                .enumerate()
+            {
+                let card = card_height(font, row, width).min(max_height);
+                layout.card_heights[index] = card;
+                height = height.max(card);
+            }
+            layout.strip_height = height.max(1);
+            layout.origin[1] += (layout.strip_height - STRIP_HEIGHT) as f32 * layout.scale;
+        }
+        (layout, clip)
+    })
+}
+
+pub(crate) fn marker_text_scale(state: &AppState) -> f32 {
+    layout(state).map_or(STRIP_TEXT_SCALE, |(layout, _)| {
+        layout.scale * STRIP_TEXT_SCALE
+    })
 }
 
 fn cursor(state: &AppState) -> [f32; 2] {
@@ -485,25 +525,33 @@ pub(crate) fn pointer(state: &mut AppState, button: MouseButton, pressed: bool) 
 }
 
 pub(crate) fn wheel(state: &mut AppState, lines: f32) -> bool {
-    let Some((layout, _)) = layout(state).filter(|(layout, _)| layout.open) else {
+    let Some((layout, _)) = layout(state) else {
         return false;
     };
     let position = cursor(state);
     let assistant = &mut state.match_state.match_presentation.yuri_assistant;
-    if layout.hit(position, &assistant.rows).is_none() {
-        return false;
+    let local_y = (position[1] - layout.origin[1]) / layout.scale;
+    if layout.intel
+        && (-(layout.strip_height as f32)..0.0).contains(&local_y)
+        && position[0] >= layout.origin[0]
+        && position[0] < layout.origin[0] + layout.strip_width as f32 * layout.scale
+    {
+        let max = assistant.rows.len().saturating_sub(STRIP_PLAYERS);
+        let next = if lines > 0.0 {
+            assistant.intel_offset.saturating_sub(1)
+        } else if lines < 0.0 {
+            (assistant.intel_offset + 1).min(max)
+        } else {
+            assistant.intel_offset
+        };
+        if next != assistant.intel_offset {
+            assistant.intel_offset = next;
+            assistant.changed();
+            state.platform.window.request_redraw();
+        }
+        return true;
     }
-    let page = if lines > 0.0 {
-        layout.page.saturating_sub(1)
-    } else if lines < 0.0 {
-        (layout.page + 1).min(layout.pages - 1)
-    } else {
-        layout.page
-    };
-    if page != layout.page {
-        activate(state, Control::Page(page));
-    }
-    true
+    false
 }
 
 pub(crate) fn toggle_panel(state: &mut AppState) -> bool {
@@ -529,9 +577,14 @@ fn activate(state: &mut AppState, control: Control) {
         Control::Shroud => {
             super::yuri_shroud::toggle(state);
         }
+        Control::Intel => {
+            assistant.intel_open = !assistant.intel_open;
+            assistant.next_sample = None;
+            assistant.changed();
+            capture(state);
+        }
         Control::All => assistant.toggle_markers(),
         Control::House(house) => assistant.toggle_house(house),
-        Control::Page(page) => assistant.page = page,
     }
     state.platform.window.request_redraw();
 }
@@ -590,6 +643,48 @@ fn draw(state: &AppState, pass: &mut WindowPass<'_>, layout: Layout, clip: Sciss
     }
 }
 
+fn strip_line_height(font: &BitFont) -> i32 {
+    (font.cell_height() * STRIP_TEXT_SCALE).ceil() as i32 + 1
+}
+
+fn strip_line_width(width: i32) -> u32 {
+    (width.max(1) as f32 / STRIP_TEXT_SCALE) as u32
+}
+
+fn card_stats(row: &PlayerRow) -> String {
+    format!(
+        "{} {}  {} {}  {} {}",
+        crate::i18n::tr("VERA:YuriCredits"),
+        row.credits,
+        crate::i18n::tr("VERA:YuriPower"),
+        row.power,
+        crate::i18n::tr("VERA:YuriMiners"),
+        row.miners
+    )
+}
+
+fn card_height(font: &BitFont, row: &PlayerRow, width: i32) -> i32 {
+    let line_height = strip_line_height(font);
+    let name_lines = font
+        .wrap_layout(&row.name, strip_line_width(width - 25))
+        .lines
+        .len() as i32;
+    let stats_lines = font
+        .wrap_layout(&card_stats(row), strip_line_width(width - 10))
+        .lines
+        .len() as i32;
+    let production = if row.production.is_empty() {
+        crate::i18n::tr("VERA:YuriIdle")
+    } else {
+        row.production.clone()
+    };
+    let production_lines = font
+        .wrap_layout(&production, strip_line_width(width - 10))
+        .lines
+        .len() as i32;
+    (3 + name_lines * line_height).max(20) + (stats_lines + production_lines) * line_height + 3
+}
+
 fn panel_instances(
     font: &BitFont,
     assistant: &YuriAssistant,
@@ -599,6 +694,7 @@ fn panel_instances(
     let restore = font.set_raster(raster);
     let mut fill = Vec::new();
     let mut text = Vec::new();
+    let mut queue_text = Vec::new();
     let mut rect = |[x, y, w, h]: [i32; 4], tint: [f32; 3], alpha| {
         fill.push(raster.quad(SpriteInstance {
             position: [x as f32, y as f32],
@@ -616,17 +712,72 @@ fn panel_instances(
         }));
     };
     let tr = crate::i18n::tr;
+    if layout.intel {
+        let width = (layout.strip_width / STRIP_PLAYERS as i32).max(1);
+        let top = -layout.strip_height;
+        let line_height = strip_line_height(font);
+        for (index, row) in assistant
+            .rows
+            .iter()
+            .skip(layout.intel_offset)
+            .take(STRIP_PLAYERS)
+            .enumerate()
+        {
+            let x = index as i32 * width;
+            let height = layout.card_heights[index];
+            let color = row.color.map(|value| f32::from(value) / 255.0);
+            rect([x, top, width, height], [0.036, 0.071, 0.061], 0.72);
+            rect([x, top, 2, height], color, 0.9);
+            checkbox(
+                &mut rect,
+                x + width - 17,
+                top + 3,
+                assistant.enemies.get(&row.id).copied().unwrap_or(false),
+            );
+            let stats = card_stats(row);
+            let idle = tr("VERA:YuriIdle");
+            let production = if row.production.is_empty() {
+                &idle
+            } else {
+                &row.production
+            };
+            let mut y = top + 3;
+            for (value, available_width, tint) in [
+                (&row.name, width - 25, color),
+                (&stats, width - 10, TEXT),
+                (production, width - 10, SUBTLE),
+            ] {
+                let line_width = strip_line_width(available_width);
+                for span in font.wrap_layout(value, line_width).lines {
+                    if y + line_height > top + height {
+                        break;
+                    }
+                    queue_text.extend(font.build_text(
+                        &value[span.start_byte..span.end_byte],
+                        (x + 5) as f32,
+                        y as f32,
+                        STRIP_TEXT_SCALE,
+                        0.0,
+                        tint,
+                        [0.0; 2],
+                    ));
+                    y += line_height;
+                }
+                if std::ptr::eq(value, &row.name) {
+                    y = y.max(top + 20);
+                }
+            }
+        }
+    }
     if !layout.open {
         rect([0, 0, 126, TITLE], [0.09, 0.16, 0.13], 0.94);
         rect([0, 0, 2, TITLE], ACCENT, 1.0);
         label(&tr("VERA:YuriPanel"), 10, 7, 106, ACCENT);
     } else {
-        let rows = layout.page_rows(&assistant.rows);
-        let footer = ROW_TOP + rows.len() as i32 * ROW;
-        rect([0, 0, WIDTH, footer + FOOTER], [0.036, 0.071, 0.061], 0.96);
-        rect([0, 0, WIDTH, TITLE], [0.09, 0.16, 0.13], 1.0);
+        rect([0, 0, WIDTH, 96], [0.036, 0.071, 0.061], 0.72);
+        rect([0, 0, WIDTH, TITLE], [0.09, 0.16, 0.13], 0.75);
         rect([0, TITLE, WIDTH, 1], ACCENT, 0.8);
-        label(&tr("VERA:YuriIntel"), 10, 7, 290, ACCENT);
+        label(&tr("VERA:YuriPanel"), 10, 7, 290, ACCENT);
         label("×", 357, 7, 20, TEXT);
         for (at, active, key) in [
             (10, assistant.shroud_disabled, "VERA:YuriShroud"),
@@ -635,65 +786,16 @@ fn panel_instances(
             rect(
                 [at, 38, if at == 10 { 184 } else { 172 }, 25],
                 [0.11, 0.19, 0.16],
-                1.0,
+                0.68,
             );
             checkbox(&mut rect, at + 8, 44, active);
             label(&tr(key), at + 27, 42, 137, TEXT);
         }
-        for (key, x, width) in [
-            ("VERA:YuriPlayer", 17, 106),
-            ("VERA:YuriTeam", 132, 43),
-            ("VERA:YuriCredits", 181, 55),
-            ("VERA:YuriPower", 244, 46),
-            ("VERA:YuriMiners", 293, 36),
-            ("VERA:YuriMark", 334, 38),
-        ] {
-            label(&tr(key), x, 66, width, SUBTLE);
-        }
-        let idle = tr("VERA:YuriIdle");
-        for (index, row) in rows.iter().enumerate() {
-            let y = ROW_TOP + index as i32 * ROW;
-            let color = row.color.map(|value| f32::from(value) / 255.0);
-            rect(
-                [10, y, 364, ROW - 2],
-                [0.12, 0.18, 0.15],
-                if index % 2 == 0 { 0.8 } else { 0.46 },
-            );
-            rect([10, y, 3, ROW - 2], color, 1.0);
-            label(&row.name, 17, y + 2, 109, color);
-            if let Some(team) = row.team {
-                let team = super::super_timer_groups::TeamKey::Named(team);
-                label(&team.label(0), 135, y + 2, 37, TEXT);
-            }
-            label(&row.credits.to_string(), 181, y + 2, 57, TEXT);
-            label(&row.power.to_string(), 244, y + 2, 43, TEXT);
-            label(&row.miners.to_string(), 295, y + 2, 32, TEXT);
-            if let Some(marked) = assistant.enemies.get(&row.id) {
-                checkbox(&mut rect, 344, y + 5, *marked);
-            }
-            let production = if row.production.is_empty() {
-                &idle
-            } else {
-                &row.production
-            };
-            label(production, 17, y + 21, 340, SUBTLE);
-        }
-        if layout.pages > 1 {
-            if layout.page != 0 {
-                label(&tr("VERA:YuriPrev"), 15, footer + 3, 75, ACCENT);
-            }
-            if layout.page + 1 < layout.pages {
-                label(&tr("VERA:YuriNext"), 302, footer + 3, 66, ACCENT);
-            }
-            label(
-                &format!("{} / {}", layout.page + 1, layout.pages),
-                167,
-                footer + 3,
-                70,
-                SUBTLE,
-            );
-        }
+        rect([10, 65, 184, 25], [0.11, 0.19, 0.16], 0.68);
+        checkbox(&mut rect, 18, 71, assistant.intel_open);
+        label(&tr("VERA:YuriIntel"), 37, 69, 137, TEXT);
     }
+    text.extend(queue_text);
     font.set_raster(restore);
     (fill, text)
 }
@@ -732,6 +834,9 @@ mod tests {
         assistant.refresh_enemies(&sim, Some(local));
         assert!(assistant.marks(one) && assistant.marks(two));
         assert!(!assistant.marks(local) && !assistant.marks(ally) && !assistant.marks(neutral));
+        assistant.toggle_house(local);
+        assistant.toggle_house(ally);
+        assert!(assistant.marks(local) && assistant.marks(ally));
         assistant.toggle_house(one);
         assert!(!assistant.refresh_enemies(&sim, Some(local)));
         assistant.toggle_markers();
@@ -744,8 +849,19 @@ mod tests {
     }
 
     #[test]
-    fn the_player_rows_page_in_the_same_window_coordinates_as_clicks() {
-        let players: Vec<_> = (1..=30)
+    fn production_counts_each_type_in_first_seen_order() {
+        let a = InternedId::from_index(1);
+        let b = InternedId::from_index(2);
+        let mut builds = Production::default();
+        for id in [a, b, a, a, a, a] {
+            builds.add(id);
+        }
+        assert_eq!(builds.current, vec![(a, 5), (b, 1)]);
+    }
+
+    #[test]
+    fn strip_checkbox_targets_the_scrolled_player() {
+        let players: Vec<_> = (1..=12)
             .map(|id| PlayerRow {
                 id: InternedId::from_index(id),
                 name: String::new(),
@@ -757,17 +873,16 @@ mod tests {
                 production: String::new(),
             })
             .collect();
-        let layout =
-            Layout::new([100, 60, 880, 540], 1.5, true, usize::MAX, players.len()).unwrap();
-        let point = layout.raster().point([350.0, ROW_TOP as f32 + 8.0]);
+        let layout = Layout::new([100, 60, 880, 540], 1.5, true, players.len(), true, 3).unwrap();
+        let width = layout.strip_width / 8;
+        let point = layout.raster().point([(width - 10) as f32, -92.0]);
         assert_eq!(
             layout.hit(point, &players),
-            Some(Control::House(players[layout.row_start()].id))
+            Some(Control::House(players[3].id))
         );
         assert_eq!(
-            layout.page_rows(&players).last().map(|row| row.id),
-            players.last().map(|row| row.id)
+            layout.hit(layout.raster().point([5.0, -75.0]), &players),
+            Some(Control::Background)
         );
-        assert!(layout.hit([99.0, 59.0], &players).is_none());
     }
 }

@@ -1,4 +1,4 @@
-//! Enemy markers over the bodies the tactical renderer already planned.
+//! Player markers over the bodies the tactical renderer already planned.
 
 use std::ops::Range;
 
@@ -17,7 +17,7 @@ pub(crate) const TEXT: &str = "yuri_marker_text";
 
 // Work stays bounded even when the entire tactical view is packed with units.
 const MAX_MARKERS: usize = 512;
-const MAX_NAMES: usize = 128;
+const MAX_NAMES: usize = MAX_MARKERS;
 const NAME_WIDTH: u32 = 96;
 
 #[derive(Default)]
@@ -28,8 +28,9 @@ pub(crate) struct MarkerInstances {
     // and reuse one layout for every visible instance of the same type.
     glyphs: Vec<SpriteInstance>,
     names: LookupMap<(EntityCategory, InternedId), NameRun>,
-    occupied_name_cells: LookupSet<(i32, i32)>,
     colors: LookupMap<InternedId, [f32; 3]>,
+    name_offsets: LookupMap<u64, [f32; 2]>,
+    visible_ids: LookupSet<u64>,
 }
 
 struct NameRun {
@@ -44,6 +45,8 @@ struct MarkerView {
     // UI camera translation.
     clip: [f32; 4],
     ui_translation: [f32; 2],
+    size: f32,
+    text_size: f32,
 }
 
 impl MarkerView {
@@ -66,6 +69,8 @@ impl MarkerView {
                 origin[1] + (y + height) as f32 * scale,
             ],
             ui_translation: if raster.is_some() { [0.0; 2] } else { camera },
+            size: (height as f32 * scale / 720.0).clamp(1.25, 2.5),
+            text_size: super::yuri_assistant::marker_text_scale(state),
         }
     }
 
@@ -125,8 +130,8 @@ pub(crate) fn build(state: &AppState, planned: &PlannedObjects, full_visibility:
     let old_raster = font.set_raster(TextRaster::NATIVE);
     out.glyphs.clear();
     out.names.clear();
-    out.occupied_name_cells.clear();
     out.colors.clear();
+    out.visible_ids.clear();
     let mut drawn = 0;
     let mut named = 0;
     for parent in planned.iter() {
@@ -181,8 +186,18 @@ pub(crate) fn build(state: &AppState, planned: &PlannedObjects, full_visibility:
             hp,
             kind.map_or(hp, |kind| kind.strength),
         );
+        let (anchor_x, anchor_y) = crate::render::locomotor_visual::screen_position(entity);
+        let anchor = view.projection.point([anchor_x, anchor_y]);
+        let offset = *out.name_offsets.entry(parent.parent.id).or_insert([
+            ((outline[0] + outline[2]) * 0.5 - anchor[0]) / view.projection.scale,
+            (outline[1] - anchor[1]) / view.projection.scale,
+        ]);
+        out.visible_ids.insert(parent.parent.id);
+        let name_center = anchor[0] + offset[0] * view.projection.scale;
+        let name_top = anchor[1] + offset[1] * view.projection.scale;
+        let name_outline = [name_center, name_top, name_center, outline[3]];
         if named < MAX_NAMES
-            && out.name(font, view, outline, (category, type_ref), || {
+            && out.name(font, view, name_outline, (category, type_ref), || {
                 kind.and_then(|kind| kind.ui_name.as_deref())
                     .and_then(|key| state.process_assets.csf.as_ref()?.get(key))
                     .unwrap_or_else(|| sim.interner().resolve(type_ref))
@@ -195,6 +210,12 @@ pub(crate) fn build(state: &AppState, planned: &PlannedObjects, full_visibility:
             break;
         }
     }
+    let MarkerInstances {
+        name_offsets,
+        visible_ids,
+        ..
+    } = &mut *out;
+    name_offsets.retain(|id, _| visible_ids.contains(id));
     font.set_raster(old_raster);
 }
 
@@ -251,8 +272,10 @@ impl MarkerInstances {
     ) {
         let width = right - left;
         let height = bottom - top;
-        let arm = (width.min(height) * 0.25).round().clamp(2.0, 9.0);
-        let line = 1.0;
+        let arm = (width.min(height) * 0.25)
+            .round()
+            .clamp(4.0 * view.size, 9.0 * view.size);
+        let line = view.size.round();
         for (x, horizontal) in [(left, left), (right - line, right - arm)] {
             for (y, vertical) in [(top, top + line), (bottom - line, bottom - arm)] {
                 self.shapes
@@ -261,7 +284,7 @@ impl MarkerInstances {
                     .push(view.solid([x, vertical, line, arm - line], color, 1.0));
             }
         }
-        let bar_width = width.clamp(8.0, 40.0);
+        let bar_width = width.clamp(16.0 * view.size, 40.0 * view.size);
         let x = ((left + right - bar_width) * 0.5).round();
         let ratio = (hp as f32 / strength.max(1) as f32).clamp(0.0, 1.0);
         let fill = if ratio < 0.25 {
@@ -272,9 +295,18 @@ impl MarkerInstances {
             [0.38, 0.88, 0.52]
         };
         self.shapes.extend([
-            view.solid([x, top - 4.0, bar_width, 3.0], [0.04, 0.08, 0.07], 0.92),
             view.solid(
-                [x + 1.0, top - 3.0, (bar_width - 2.0) * ratio, 1.0],
+                [x, top - 5.0 * view.size, bar_width, 4.0 * view.size],
+                [0.04, 0.08, 0.07],
+                0.92,
+            ),
+            view.solid(
+                [
+                    x + view.size,
+                    top - 4.0 * view.size,
+                    (bar_width - 2.0 * view.size) * ratio,
+                    2.0 * view.size,
+                ],
                 fill,
                 1.0,
             ),
@@ -289,23 +321,13 @@ impl MarkerInstances {
         kind: (EntityCategory, InternedId),
         label: impl FnOnce() -> &'a str,
     ) -> bool {
-        let height = font.cell_height() + 2.0;
-        let y = top - 6.0 - height;
+        let height = (font.cell_height() + 2.0) * view.text_size;
+        let preferred_y = top - 6.0 * view.size - height;
         let center = (left + right) * 0.5;
-        if y < view.clip[1] || center < view.clip[0] || center > view.clip[2] {
+        if center < view.clip[0] || center > view.clip[2] || height > view.clip[3] - view.clip[1] {
             return false;
         }
-        // Keep the name cells anchored to the map at the current scale, so
-        // camera panning does not continually replace labels within a group.
-        let [camera_x, camera_y] = view.projection.camera;
-        let [origin_x, origin_y] = view.projection.origin;
-        let map_offset_x = camera_x * view.projection.scale - origin_x;
-        let map_offset_y = camera_y * view.projection.scale - origin_y;
-        let col = |x: f32| ((x + map_offset_x) / 24.0).floor() as i32;
-        let row = |y: f32| ((y + map_offset_y) / 16.0).floor() as i32;
-        if self.occupied_name_cells.contains(&(col(center), row(y)))
-            || (self.names.len() >= MAX_NAMES && !self.names.contains_key(&kind))
-        {
+        if self.names.len() >= MAX_NAMES && !self.names.contains_key(&kind) {
             return false;
         }
         let run = self.names.entry(kind).or_insert_with(|| {
@@ -330,33 +352,37 @@ impl MarkerInstances {
                 glyphs: start..self.glyphs.len(),
             }
         });
-        let x = (center - run.width * 0.5).round();
-        if run.glyphs.is_empty() || x < view.clip[0] || x + run.width > view.clip[2] {
+        let width = run.width * view.text_size;
+        if run.glyphs.is_empty() || width > view.clip[2] - view.clip[0] {
             return false;
         }
-        // Coarse screen cells suppress colliding labels in tightly packed
-        // armies while still showing each admitted unit's corners and HP.
-        let cols = col(x)..=col(x + run.width);
-        let rows = row(y)..=row(y + height);
-        let cells = || {
-            rows.clone()
-                .flat_map(|row| cols.clone().map(move |col| (col, row)))
-        };
-        if cells().any(|cell| self.occupied_name_cells.contains(&cell)) {
+        let x = (center - width * 0.5).round();
+        let y = preferred_y.round();
+        if x >= view.clip[2]
+            || x + width <= view.clip[0]
+            || y >= view.clip[3]
+            || y + height <= view.clip[1]
+        {
             return false;
         }
-        self.occupied_name_cells.extend(cells());
         self.shapes
-            .push(view.solid([x, y, run.width, height], [0.04, 0.08, 0.07], 0.82));
+            .push(view.solid([x, y, width, height], [0.04, 0.08, 0.07], 0.82));
         let offset = [
-            x + view.ui_translation[0] + 3.0,
-            y + view.ui_translation[1] + 1.0,
+            x + view.ui_translation[0] + 3.0 * view.text_size,
+            y + view.ui_translation[1] + view.text_size,
         ];
         self.text.extend(
             self.glyphs[run.glyphs.clone()]
                 .iter()
                 .map(|glyph| SpriteInstance {
-                    position: [glyph.position[0] + offset[0], glyph.position[1] + offset[1]],
+                    position: [
+                        glyph.position[0] * view.text_size + offset[0],
+                        glyph.position[1] * view.text_size + offset[1],
+                    ],
+                    size: [
+                        glyph.size[0] * view.text_size,
+                        glyph.size[1] * view.text_size,
+                    ],
                     ..*glyph
                 }),
         );
@@ -371,6 +397,27 @@ mod tests {
     use crate::render::tactical_draw_plan::{
         BlitPolicy, ObjectDraw, RenderZPolicy, SpriteEncoding, TacticalLayer,
     };
+
+    #[test]
+    fn nearby_units_keep_names_at_their_anchors_even_when_overlapping() {
+        let font = crate::render::bit_font::tests::make_test_font(&[(b'A' as u16, 7)], 4);
+        let view = MarkerView {
+            projection: TextRaster::NATIVE,
+            clip: [0.0, 0.0, 300.0, 300.0],
+            ui_translation: [0.0; 2],
+            size: 1.0,
+            text_size: 1.0,
+        };
+        let mut markers = MarkerInstances::default();
+        let kind = (EntityCategory::Infantry, InternedId::from_index(1));
+        assert!(markers.name(&font, view, [100.0, 150.0, 100.0, 160.0], kind, || "AAA"));
+        assert!(markers.name(&font, view, [105.0, 150.0, 105.0, 160.0], kind, || "AAA"));
+        assert_eq!(markers.shapes[0].position[1], markers.shapes[1].position[1]);
+        assert_eq!(
+            markers.shapes[1].position[0] - markers.shapes[0].position[0],
+            5.0
+        );
+    }
 
     #[test]
     fn aircraft_marker_uses_the_body_and_never_the_displaced_shadow() {
@@ -413,6 +460,8 @@ mod tests {
             },
             clip: [10.0, 20.0, 310.0, 220.0],
             ui_translation: [0.0; 2],
+            size: 1.0,
+            text_size: 1.0,
         };
         assert_eq!(
             view.outline([100.0, 110.0, 120.0, 125.0]),
