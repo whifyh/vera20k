@@ -1328,6 +1328,33 @@ fn only_an_unkept_picture_only_impact_is_a_presentation_anim() {
 }
 
 #[test]
+fn an_attached_presentation_anim_stays_out_of_pointer_expiry() {
+    let rules = runtime_rules("[PUFF]\nEnd=8\n", &[("PUFF", 8)]);
+    let mut sim = Simulation::new();
+    sim.present_effect_anims();
+    let owner = 100;
+    sim.substrate
+        .entities
+        .insert(GameEntity::test_default(owner, "MTNK", "Americans", 10, 10));
+    let type_id = sim.interner.intern("PUFF");
+    // Keep enough shared anims for the next refresh to use the touch log.
+    for _ in 0..2 {
+        sim.spawn_anim_object(&rules, runtime_descriptor(type_id, 0))
+            .unwrap();
+    }
+    let point = crate::sim::projectile::ProjectileCoord::new(1000, 1000, 0);
+    let packet = crate::sim::combat::detonation_anim::placed_effect(type_id, point);
+    crate::sim::world::damage_consequences::admit_explosion_effect(&mut sim, &rules, packet);
+    let local = sim.presentation_anims().next().unwrap().0;
+    sim.notify_pointer_expired(owner, crate::sim::world::UninitContext::new(&rules));
+
+    assert!(sim.set_anim_owner_object(local, Some(owner), &rules));
+    sim.notify_pointer_expired(owner, crate::sim::world::UninitContext::new(&rules));
+
+    assert_eq!(sim.anim(local).unwrap().owner_entity, Some(owner));
+}
+
+#[test]
 fn signed_impact_packet_keeps_exact_xy_through_explosion_admission() {
     // Sticky= keeps it an ordinary anim (`ArtRegistry::anim_presentation_only`).
     let rules = runtime_rules("[TWLT036]\nEnd=8\nSticky=yes\n", &[("TWLT036", 8)]);
