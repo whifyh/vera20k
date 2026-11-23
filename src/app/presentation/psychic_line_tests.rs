@@ -123,7 +123,26 @@ fn battlefield_assist_extends_psychic_lines_beyond_sensor_range() {
         resources,
     }));
     assert!(host_lines(&mut host).is_empty());
-    host.toggle_enemy_actions();
+    let local = host
+        .runtime()
+        .unwrap()
+        .simulation
+        .interner()
+        .get("Americans")
+        .unwrap();
+    host.toggle_enemy_actions_for(local);
+    assert!(
+        host_lines(&mut host).is_empty(),
+        "another player's selection must not reveal this tank"
+    );
+    host.toggle_enemy_actions_for(
+        host.runtime()
+            .unwrap()
+            .simulation
+            .interner()
+            .get("Russians")
+            .unwrap(),
+    );
     let extended = host_lines(&mut host);
     assert_eq!(extended.len(), 3);
     assert_eq!(extended[2].gate(), StoreGate::ANonzero);
@@ -134,7 +153,14 @@ fn battlefield_assist_extends_psychic_lines_beyond_sensor_range() {
         .attack_target
         .set_for_test(Some(TargetKind::Cell(18, 18)));
     let assisted_in_range = host_lines(&mut host);
-    host.toggle_enemy_actions();
+    host.toggle_enemy_actions_for(
+        host.runtime()
+            .unwrap()
+            .simulation
+            .interner()
+            .get("Russians")
+            .unwrap(),
+    );
     let stock_in_range = host_lines(&mut host);
     assert_eq!(stock_in_range.len(), 3);
     assert_eq!(assisted_in_range, stock_in_range);
@@ -177,7 +203,14 @@ fn battlefield_assist_shows_a_human_enemys_move_over_its_old_attack_target() {
         resources: Arc::new(SimResources::new(rules)),
     }));
     assert!(host_lines(&mut host).is_empty());
-    host.toggle_enemy_actions();
+    host.toggle_enemy_actions_for(
+        host.runtime()
+            .unwrap()
+            .simulation
+            .interner()
+            .get("Russians")
+            .unwrap(),
+    );
     assert_eq!(host_lines(&mut host).len(), 3);
     let frame = host.frame().unwrap();
     let line = frame.enemy_action_line(tank).unwrap();
@@ -188,5 +221,5 @@ fn battlefield_assist_shows_a_human_enemys_move_over_its_old_attack_target() {
         "AMERICANS".into(),
         ["RUSSIANS".into()].into_iter().collect(),
     );
-    assert!(host_lines(&mut host).is_empty());
+    assert_eq!(host_lines(&mut host).len(), 3);
 }

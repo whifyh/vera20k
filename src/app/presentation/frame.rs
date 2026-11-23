@@ -1500,7 +1500,7 @@ impl PresentationFrame {
             &LocalLooks::new(),
             false,
             HighTerrainLift::Native,
-            false,
+            &Default::default(),
         )
     }
 
@@ -1515,7 +1515,7 @@ impl PresentationFrame {
         local_looks: &LocalLooks,
         status_amounts: bool,
         high_terrain: HighTerrainLift,
-        enemy_actions: bool,
+        enemy_actions: &std::collections::HashSet<InternedId>,
     ) -> Self {
         let sim = &runtime.simulation;
         let observer_id = sim.session().current_house();
@@ -1579,9 +1579,9 @@ impl PresentationFrame {
                 })
             },
             || {
-                if let Some(viewer) = observer_id.filter(|_| enemy_actions) {
+                if !enemy_actions.is_empty() {
                     enemy_action_lines =
-                        super::yuri_assistant::capture_enemy_action_lines(&at, viewer);
+                        super::yuri_assistant::capture_enemy_action_lines(&at, enemy_actions);
                 }
                 scene = Some(crate::app::presentation::frame_scene::SceneFrame::capture(
                     &at,
