@@ -29,7 +29,7 @@ pub(crate) struct MarkerInstances {
     glyphs: Vec<SpriteInstance>,
     names: LookupMap<(EntityCategory, InternedId), NameRun>,
     colors: LookupMap<InternedId, [f32; 3]>,
-    name_offsets: LookupMap<u64, [f32; 2]>,
+    marker_offsets: LookupMap<u64, [f32; 3]>,
     visible_ids: LookupSet<u64>,
 }
 
@@ -179,25 +179,39 @@ pub(crate) fn build(state: &AppState, planned: &PlannedObjects, full_visibility:
             category.into(),
             &runtime.resources.rules,
         );
+        let (anchor_x, anchor_y) = crate::render::locomotor_visual::screen_position(entity);
+        let anchor = view.projection.point([anchor_x, anchor_y]);
+        // A short first animation frame can lie well inside a tall building.
+        // The building bar geometry supplies a stable roof-height floor.
+        let roof_y = if category == EntityCategory::Structure {
+            kind.map(|kind| {
+                let geometry =
+                    super::ui_overlays::BuildingBarGeometry::new(&runtime.resources.rules, kind);
+                view.projection
+                    .point([anchor_x, geometry.first_pip(anchor_x, anchor_y).1])[1]
+            })
+        } else {
+            None
+        };
+        let offset = *out
+            .marker_offsets
+            .entry(parent.parent.id)
+            .or_insert_with(|| marker_offset(outline, anchor, view.projection.scale, roof_y));
+        out.visible_ids.insert(parent.parent.id);
+        let center = anchor[0] + offset[0] * view.projection.scale;
+        let top = anchor[1] + offset[1] * view.projection.scale;
+        let width = offset[2] * view.projection.scale;
+        let stable_outline = [center - width * 0.5, top, center + width * 0.5, outline[3]];
         out.corners_and_health(
             view,
             outline,
+            stable_outline,
             color,
             hp,
             kind.map_or(hp, |kind| kind.strength),
         );
-        let (anchor_x, anchor_y) = crate::render::locomotor_visual::screen_position(entity);
-        let anchor = view.projection.point([anchor_x, anchor_y]);
-        let offset = *out.name_offsets.entry(parent.parent.id).or_insert([
-            ((outline[0] + outline[2]) * 0.5 - anchor[0]) / view.projection.scale,
-            (outline[1] - anchor[1]) / view.projection.scale,
-        ]);
-        out.visible_ids.insert(parent.parent.id);
-        let name_center = anchor[0] + offset[0] * view.projection.scale;
-        let name_top = anchor[1] + offset[1] * view.projection.scale;
-        let name_outline = [name_center, name_top, name_center, outline[3]];
         if named < MAX_NAMES
-            && out.name(font, view, name_outline, (category, type_ref), || {
+            && out.name(font, view, stable_outline, (category, type_ref), || {
                 kind.and_then(|kind| kind.ui_name.as_deref())
                     .and_then(|key| state.process_assets.csf.as_ref()?.get(key))
                     .unwrap_or_else(|| sim.interner().resolve(type_ref))
@@ -211,12 +225,24 @@ pub(crate) fn build(state: &AppState, planned: &PlannedObjects, full_visibility:
         }
     }
     let MarkerInstances {
-        name_offsets,
+        marker_offsets,
         visible_ids,
         ..
     } = &mut *out;
-    name_offsets.retain(|id, _| visible_ids.contains(id));
+    marker_offsets.retain(|id, _| visible_ids.contains(id));
     font.set_raster(old_raster);
+}
+
+// Retain one anchor and width per visible object, in world pixels, so zoom
+// and camera movement still project normally while animation frames change.
+fn marker_offset(outline: [f32; 4], anchor: [f32; 2], scale: f32, roof_y: Option<f32>) -> [f32; 3] {
+    let top = outline[1].min(anchor[1] - 40.0 * scale);
+    let top = roof_y.map_or(top, |roof| top.min(roof - 8.0 * scale));
+    [
+        ((outline[0] + outline[2]) * 0.5 - anchor[0]) / scale,
+        (top - anchor[1]) / scale,
+        (outline[2] - outline[0]) / scale,
+    ]
 }
 
 /// The body sprite's actual current position includes building offsets,
@@ -266,6 +292,7 @@ impl MarkerInstances {
         &mut self,
         view: MarkerView,
         [left, top, right, bottom]: [f32; 4],
+        [bar_left, bar_top, bar_right, _]: [f32; 4],
         color: [f32; 3],
         hp: i32,
         strength: i32,
@@ -284,8 +311,8 @@ impl MarkerInstances {
                     .push(view.solid([x, vertical, line, arm - line], color, 1.0));
             }
         }
-        let bar_width = width.clamp(16.0 * view.size, 40.0 * view.size);
-        let x = ((left + right - bar_width) * 0.5).round();
+        let bar_width = (bar_right - bar_left).clamp(16.0 * view.size, 40.0 * view.size);
+        let x = ((bar_left + bar_right - bar_width) * 0.5).round();
         let ratio = (hp as f32 / strength.max(1) as f32).clamp(0.0, 1.0);
         let fill = if ratio < 0.25 {
             [0.98, 0.34, 0.3]
@@ -296,14 +323,14 @@ impl MarkerInstances {
         };
         self.shapes.extend([
             view.solid(
-                [x, top - 5.0 * view.size, bar_width, 4.0 * view.size],
+                [x, bar_top - 5.0 * view.size, bar_width, 4.0 * view.size],
                 [0.04, 0.08, 0.07],
                 0.92,
             ),
             view.solid(
                 [
                     x + view.size,
-                    top - 4.0 * view.size,
+                    bar_top - 4.0 * view.size,
                     (bar_width - 2.0 * view.size) * ratio,
                     2.0 * view.size,
                 ],
@@ -417,6 +444,36 @@ mod tests {
             markers.shapes[1].position[0] - markers.shapes[0].position[0],
             5.0
         );
+    }
+
+    #[test]
+    fn short_first_frame_keeps_label_above_the_building_roof() {
+        let offset = marker_offset(
+            [90.0, 195.0, 110.0, 215.0],
+            [100.0, 200.0],
+            1.0,
+            Some(110.0),
+        );
+        assert_eq!(offset[1], -98.0);
+    }
+
+    #[test]
+    fn health_bar_uses_the_stable_anchor_across_animation_frames() {
+        let view = MarkerView {
+            projection: TextRaster::NATIVE,
+            clip: [0.0, 0.0, 300.0, 300.0],
+            ui_translation: [0.0; 2],
+            size: 1.0,
+            text_size: 1.0,
+        };
+        let mut markers = MarkerInstances::default();
+        let stable = [90.0, 100.0, 110.0, 160.0];
+        markers.corners_and_health(view, [90.0, 120.0, 110.0, 160.0], stable, [1.0; 3], 50, 100);
+        let first = markers.shapes[8].position;
+        markers.shapes.clear();
+        markers.corners_and_health(view, [85.0, 135.0, 115.0, 160.0], stable, [1.0; 3], 50, 100);
+        assert_eq!(markers.shapes[8].position, first);
+        assert_eq!(first[1], 95.0);
     }
 
     #[test]
