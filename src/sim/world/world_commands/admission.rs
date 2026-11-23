@@ -36,6 +36,42 @@ impl Simulation {
             .then_some((source, primary))
     }
 
+    /// The campaign or skirmish player who may use the offline battle controls.
+    pub fn local_battlefield_assist_source(&self) -> Option<(i8, InternedId)> {
+        if self.session.watcher() {
+            return None;
+        }
+        let source = self.local_admitted_command_source()?;
+        Some((source, self.battlefield_assist_source_house(source)?))
+    }
+
+    pub(super) fn battlefield_assist_source_house(&self, source: i8) -> Option<InternedId> {
+        if !self.battlefield_assist_mode() {
+            return None;
+        }
+        let house = self.command_sender_owner(source)?;
+        self.houses.get(&house).filter(|state| {
+            self.session.current_house() == Some(house)
+                && state.event_dispatch_eligible()
+                && !state.is_defeated()
+        })?;
+        Some(house)
+    }
+
+    pub(in crate::sim::world) fn forced_command_source(
+        &self,
+        command_owner: &str,
+        source: i8,
+    ) -> Option<(i8, InternedId)> {
+        if !self.battlefield_assist_force(source) {
+            return None;
+        }
+        let house = self.battlefield_assist_source_house(source)?;
+        command_owner
+            .eq_ignore_ascii_case(self.interner.resolve(house))
+            .then_some((source, house))
+    }
+
     pub(super) fn admitted_grant_source_owner(&self, source: i8) -> Option<InternedId> {
         if !self.session.execution_topology().is_lockstep()
             || !self.session.has_custom_control_grants()
@@ -100,12 +136,17 @@ impl Simulation {
             .entities
             .get(stable_id)
             .is_some_and(|entity| {
-                self.command_house_allowed(
-                    command_owner,
-                    granted_source,
-                    entity.owner(),
-                    capability,
-                )
+                (capability == CommandCapability::Tactical
+                    && granted_source.is_some_and(|(source, _)| {
+                        !self.session.execution_topology().is_lockstep()
+                            && self.battlefield_assist_force(source)
+                    }))
+                    || self.command_house_allowed(
+                        command_owner,
+                        granted_source,
+                        entity.owner(),
+                        capability,
+                    )
             })
     }
 

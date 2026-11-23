@@ -192,6 +192,7 @@ impl Simulation {
             ore_growth_config: crate::sim::ore_growth::OreGrowthConfig::disabled(),
             ore_growth_state: crate::sim::ore_growth::OreGrowthState::new(0, 0),
             session,
+            battlefield_assist: Default::default(),
             #[cfg(feature = "debug-tools")]
             debug_tools: Default::default(),
             frame_profiling: false,

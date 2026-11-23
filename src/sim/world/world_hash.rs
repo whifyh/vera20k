@@ -304,6 +304,9 @@ impl Simulation {
         self.session.tick().hash(hasher);
         self.session.binary_frame().hash(hasher);
         self.planning.hash_state(hasher);
+        if let Some(assist) = self.battlefield_assist_digest() {
+            assist.hash(hasher);
+        }
         self.hash_ion_blasts(hasher);
         #[cfg(feature = "phobos")]
         self.warhead_anim_runtime.hash_state(hasher);

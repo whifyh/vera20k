@@ -763,6 +763,7 @@ impl Simulation {
         self.unregister_logic_object(stable_id);
         let removed = match kind {
             Some(ObjectKind::Entity) => {
+                self.forget_battlefield_assist_loan(stable_id);
                 let entity = self.substrate.entities.remove(stable_id);
                 if entity
                     .as_ref()

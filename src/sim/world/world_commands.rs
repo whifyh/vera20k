@@ -342,6 +342,9 @@ impl Simulation {
         };
         let granted_source =
             sender.and_then(|source| self.resolve_command_grant_source(command_owner, source));
+        let actor_source = granted_source.or_else(|| {
+            sender.and_then(|source| self.forced_command_source(command_owner, source))
+        });
         if (has_grants && sender.is_some() && granted_source.is_none())
             || self.network_command_actor_foreign(command_owner, granted_source, cmd, rules, None)
         {
@@ -422,6 +425,25 @@ impl Simulation {
                 self.apply_planning_record(sender, command_owner, record, rules)
             }
             Command::SynchronizedRecord { record } => {
+                if let Some(action) = crate::sim::command::BattlefieldAssistRecord::decode(record) {
+                    let Some(source) = sender.filter(|source| *source == record.house_id()) else {
+                        return false;
+                    };
+                    let Some(house) = self.battlefield_assist_source_house(source) else {
+                        return false;
+                    };
+                    if !command_owner.eq_ignore_ascii_case(self.interner.resolve(house)) {
+                        return false;
+                    }
+                    return self.apply_battlefield_assist(
+                        source,
+                        house,
+                        action,
+                        rules,
+                        overlay_registry,
+                        frame_effects,
+                    );
+                }
                 if let Some((owner, command)) = self.superweapon_command_from_record(record, rules)
                 {
                     return self.apply_superweapon_command_for_house(
@@ -788,7 +810,7 @@ impl Simulation {
             Command::ToggleInfantryDeploy { entity_id } => {
                 if !self.command_entity_allowed(
                     command_owner,
-                    granted_source,
+                    actor_source,
                     *entity_id,
                     CommandCapability::Tactical,
                 ) {
@@ -1223,7 +1245,7 @@ impl Simulation {
             Command::UnloadPassengers { transport_id } => {
                 if !self.command_entity_allowed(
                     command_owner,
-                    granted_source,
+                    actor_source,
                     *transport_id,
                     CommandCapability::Tactical,
                 ) {
@@ -1363,7 +1385,7 @@ impl Simulation {
             } => {
                 if !self.command_entity_allowed(
                     command_owner,
-                    granted_source,
+                    actor_source,
                     *attacker_id,
                     CommandCapability::Tactical,
                 ) {
@@ -1449,7 +1471,7 @@ impl Simulation {
             } => {
                 if !self.command_entity_allowed(
                     command_owner,
-                    granted_source,
+                    actor_source,
                     *engineer_id,
                     CommandCapability::Tactical,
                 ) {

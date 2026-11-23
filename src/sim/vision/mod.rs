@@ -2044,6 +2044,23 @@ impl FogState {
             .is_some_and(|s| s.is_gap_covered(rx, ry))
     }
 
+    /// Whether a cell shows another House's objects to this viewer. Standard
+    /// YR keeps explored cells open. FogOfWar requires current sight there.
+    pub fn cell_shows_objects(
+        &self,
+        viewer: InternedId,
+        rx: u16,
+        ry: u16,
+        current_sight_only: bool,
+    ) -> bool {
+        let lit = if current_sight_only {
+            self.is_cell_visible(viewer, rx, ry)
+        } else {
+            self.is_cell_revealed(viewer, rx, ry)
+        };
+        lit && !self.is_cell_gap_covered(viewer, rx, ry)
+    }
+
     /// Returns true if the cell is covered by a friendly gap generator for this owner.
     pub fn is_cell_gap_fog(&self, owner: InternedId, rx: u16, ry: u16) -> bool {
         self.by_owner

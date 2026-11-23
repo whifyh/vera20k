@@ -68,6 +68,7 @@ pub fn traced_snapshot_layout() -> u32 {
 }
 
 const SNAPSHOT_PRODUCT_MAGIC: [u8; 8] = *b"VERA20K\0";
+const BATTLEFIELD_ASSIST_TRAILER: &[u8] = b"VERA20K Battlefield Assist\x01";
 const SNAPSHOT_ENVELOPE_VERSION: u32 = 2;
 
 /// Neutral type identity shared by the retained sidebar and its save envelope.
@@ -776,7 +777,12 @@ impl GameSnapshot {
                     kamikaze_timer: sim.kamikaze.saved_continuation_timer(),
                 }),
         };
-        save_codec::serialize(&snapshot)
+        let mut bytes = save_codec::serialize(&snapshot)?;
+        if let Some(assist) = sim.battlefield_assist_state_for_save() {
+            bytes.extend_from_slice(BATTLEFIELD_ASSIST_TRAILER);
+            bytes.extend(save_codec::serialize(assist)?);
+        }
+        Ok(bytes)
     }
 
     /// Serialize a headless save with metadata owned by the active session.
@@ -1005,7 +1011,7 @@ impl GameSnapshot {
     #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn load_unchecked(bytes: &[u8]) -> Result<GameSnapshot, SnapshotError> {
         let _ = Self::read_header(bytes)?;
-        Ok(save_codec::deserialize(bytes)?)
+        Self::deserialize_body(bytes)
     }
 
     /// Compatibility alias for existing unit fixtures that intentionally use
@@ -1075,8 +1081,17 @@ impl GameSnapshot {
         Ok(snapshot)
     }
 
+    fn deserialize_body(bytes: &[u8]) -> Result<GameSnapshot, SnapshotError> {
+        let (mut snapshot, trailing): (GameSnapshot, _) = save_codec::deserialize_prefix(bytes)?;
+        if let Some(data) = trailing.strip_prefix(BATTLEFIELD_ASSIST_TRAILER) {
+            let assist = save_codec::deserialize(data)?;
+            snapshot.sim.restore_battlefield_assist(assist);
+        }
+        Ok(snapshot)
+    }
+
     fn deserialize_admitted(bytes: &[u8]) -> Result<GameSnapshot, SnapshotError> {
-        let mut snapshot: GameSnapshot = save_codec::deserialize(bytes)?;
+        let mut snapshot = Self::deserialize_body(bytes)?;
         if snapshot.tick != snapshot.sim.session.tick() {
             return Err(SnapshotError::TickMetadataMismatch {
                 header_tick: snapshot.tick,

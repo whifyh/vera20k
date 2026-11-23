@@ -1111,6 +1111,38 @@ pub(crate) fn try_schedule_command(
     )
 }
 
+/// Queue offline Battlefield Assist actions through the ordinary OutList.
+/// Replay consumes the recorded events at the same simulation boundary.
+pub(crate) fn queue_battlefield_assist(
+    state: &mut AppState,
+    actions: impl IntoIterator<Item = crate::sim::world::BattlefieldAssistAction>,
+) -> bool {
+    if state.match_state.match_diagnostics.is_replay_playback() {
+        return false;
+    }
+    let Some(runtime) = state.match_state.sim_runtime.write_sim(SimWrite::Command) else {
+        return false;
+    };
+    let sim = &mut runtime.simulation;
+    let Some((source, _)) = sim.local_battlefield_assist_source() else {
+        return false;
+    };
+    if sim.session().input_locked() {
+        return false;
+    }
+    let frame = sim.session().binary_frame() as i32;
+    let tick = sim.session().tick();
+    let accepted = sim.issue_local_commands(actions.into_iter().filter_map(|action| {
+        let record =
+            crate::sim::command::BattlefieldAssistRecord::encode(source, frame, action).ok()?;
+        Some(CommandEnvelope::synchronized(record, tick))
+    }));
+    if !accepted {
+        crate::app::input::messages::post_command_backpressure(state);
+    }
+    accepted
+}
+
 /// Frames past the relay's head, or past MaxAhead, that a command sent now
 /// may still take to execute: its trip to the relay and back.
 const EXECUTE_MARGIN: u64 = 90;

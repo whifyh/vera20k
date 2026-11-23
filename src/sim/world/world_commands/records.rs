@@ -363,7 +363,7 @@ impl Simulation {
         target: MegaMissionTarget,
     ) -> Option<CommandRecord> {
         let actor = self.substrate.entities.get(entity_id)?;
-        let sender = self.subject_command_sender(actor.owner(), CommandCapability::Tactical)?;
+        let sender = self.tactical_subject_command_sender(actor.owner())?;
         let mut record =
             self.encode_source_header_event(sender, crate::sim::command::ARCHIVE_OPCODE)?;
         ArchiveRecord {
@@ -727,7 +727,7 @@ impl Simulation {
         (x, y): (u16, u16),
     ) -> Option<CommandRecord> {
         let owner = self.substrate.entities.get(source_id)?.owner();
-        let house_id = self.subject_command_sender(owner, CommandCapability::Tactical)?;
+        let house_id = self.tactical_subject_command_sender(owner)?;
         crate::sim::command::AresTrenchRedirectRecord::encode_cell(
             house_id,
             self.session.binary_frame() as i32,
@@ -828,6 +828,16 @@ impl Simulation {
             &[],
         )
         .ok()
+    }
+
+    fn tactical_subject_command_sender(&self, owner: InternedId) -> Option<i8> {
+        if self.battlefield_assist_has_control_settings()
+            && let Some((source, _)) = self.local_battlefield_assist_source()
+            && self.battlefield_assist_force(source)
+        {
+            return Some(source);
+        }
+        self.subject_command_sender(owner, CommandCapability::Tactical)
     }
 
     /// For stock ARCHIVE and DETONATE the subject contributes the header.
@@ -1012,6 +1022,9 @@ impl Simulation {
                     bunker_id: entity_id,
                 },
             });
+        }
+        if crate::sim::command::BattlefieldAssistRecord::decode(record).is_some() {
+            return raw();
         }
         if let Some(event) = CycleProducerRecord::decode(record) {
             return envelope(Command::CycleProducerFocus {

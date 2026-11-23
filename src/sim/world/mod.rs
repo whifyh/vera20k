@@ -24,6 +24,9 @@
 //! - `sim_frame_upkeep.rs` — vision and fog, building-down visits, wakes, hash cadence
 
 pub(crate) mod authored_load_host;
+mod battlefield_assist;
+pub use battlefield_assist::BattlefieldAssistAction;
+pub(crate) use battlefield_assist::BattlefieldAssist;
 mod bounce_terrain;
 pub mod bridge_orchestrator;
 #[cfg(any(test, feature = "test-support"))]
@@ -629,6 +632,10 @@ pub struct Simulation {
     /// from the app-layer descriptor; serialized + hashed except for that
     /// diagnostic accumulator. See `sim::scenario_session`.
     pub(crate) session: ScenarioSession,
+    /// Saved as an optional snapshot supplement so stock snapshots keep their
+    /// layout. The command receiver owns all live changes to this state.
+    #[serde(skip)]
+    battlefield_assist: BattlefieldAssist,
     /// Opt-in trainer state. No save, checksum, or normal-build representation.
     #[cfg(feature = "debug-tools")]
     #[serde(skip)]

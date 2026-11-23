@@ -73,13 +73,21 @@ pub(crate) fn in_game_key_edge(
     }
     let is_escape = matches!(edge.logical, Key::Named(NamedKey::Escape));
     let locked = crate::app::input::campaign_input::is_locked(state);
+    let modifiers = state.match_state.input.hotkey_modifiers;
+    if !locked
+        && !paused_at_event
+        && edge.state.is_pressed()
+        && modifiers.is_empty()
+        && crate::app::presentation::yuri_assistant::loan_key(state, edge.physical, edge.repeat)
+    {
+        return;
+    }
     let binding_key = hotkeys::binding_logical_key(edge.logical, edge.unmodified, edge.location);
     let mut resolution = state.match_state.input.hotkey_bindings.resolve_event(
         binding_key,
         edge.location,
         state.match_state.input.hotkey_modifiers,
     );
-    let modifiers = state.match_state.input.hotkey_modifiers;
     let assistant_handled = !locked
         && !paused_at_event
         && edge.state.is_pressed()

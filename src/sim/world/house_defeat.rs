@@ -529,6 +529,9 @@ impl Simulation {
                 })
             },
         )
+        // A live loan still has an original House to return to. Apply normal
+        // elimination once its owner regains it or the object is lost.
+        && !self.has_live_loan_from(owner)
     }
 
     /// `HouseClass::MPlayer_Defeated @ 0x004FC0B0`, the represented part:

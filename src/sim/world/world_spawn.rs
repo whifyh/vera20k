@@ -2992,6 +2992,7 @@ impl Simulation {
         // 0x00739971..0x007399B2: the building takes the unit's voice handle
         // and latch, so a line the unit is speaking plays on.
         self.move_unit_voice(stable_id, new_sid);
+        self.move_battlefield_assist_loan(stable_id, new_sid);
         self.uninit_with_context(
             stable_id,
             super::UninitContext::new(rules).with_effects(frame_effects),
@@ -3257,6 +3258,7 @@ impl Simulation {
         for targeter in targeters {
             let _ = self.assign_target_represented(targeter, target, rules, frame_effects);
         }
+        self.move_battlefield_assist_loan(sid, new_sid);
         self.uninit_with_context(
             sid,
             super::UninitContext::new(rules).with_effects(frame_effects),

@@ -79,7 +79,16 @@ pub fn serialize<T: Serialize + ?Sized>(value: &T) -> Result<Vec<u8>, Error> {
 
 /// Decode a `T` from the start of `bytes`; any bytes after it are ignored.
 pub fn deserialize<'de, T: serde::Deserialize<'de>>(bytes: &'de [u8]) -> Result<T, Error> {
-    T::deserialize(&mut Deserializer { input: bytes })
+    deserialize_prefix(bytes).map(|(value, _)| value)
+}
+
+/// Decode one value and make the unread suffix available to an outer format.
+pub(crate) fn deserialize_prefix<'de, T: serde::Deserialize<'de>>(
+    bytes: &'de [u8],
+) -> Result<(T, &'de [u8]), Error> {
+    let mut deserializer = Deserializer { input: bytes };
+    let value = T::deserialize(&mut deserializer)?;
+    Ok((value, deserializer.input))
 }
 
 struct Serializer {

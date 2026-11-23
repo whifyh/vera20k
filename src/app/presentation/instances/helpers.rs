@@ -611,13 +611,7 @@ pub(crate) fn cell_shows_objects(
     ry: u16,
     current_sight_only: bool,
 ) -> bool {
-    let lit = if current_sight_only {
-        fog.is_cell_visible(viewer, rx, ry)
-    } else {
-        // Standard YR has no fog-of-war layer: explored ground stays visible.
-        fog.is_cell_revealed(viewer, rx, ry)
-    };
-    lit && !fog.is_cell_gap_covered(viewer, rx, ry)
+    fog.cell_shows_objects(viewer, rx, ry, current_sight_only)
 }
 
 /// VERA's translucent fog removes the A buffer's native concealment, so what

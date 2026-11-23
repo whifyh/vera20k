@@ -1,4 +1,4 @@
-//! Player markers over the bodies the tactical renderer already planned.
+//! Player markers and object status badges over the tactical draw plan.
 
 use std::ops::Range;
 
@@ -19,6 +19,35 @@ pub(crate) const TEXT: &str = "yuri_marker_text";
 const MAX_MARKERS: usize = 512;
 const MAX_NAMES: usize = MAX_MARKERS;
 const NAME_WIDTH: u32 = 96;
+
+#[derive(Clone, Copy)]
+enum StatusBadge {
+    Borrowed,
+}
+
+struct BadgeStyle {
+    color: [f32; 3],
+    strokes: &'static [[f32; 4]],
+}
+
+impl StatusBadge {
+    fn style(self) -> BadgeStyle {
+        match self {
+            Self::Borrowed => BadgeStyle {
+                color: [0.47, 0.97, 0.93],
+                // Two arrows pointing in opposite directions.
+                strokes: &[
+                    [2.0, 2.0, 5.0, 1.0],
+                    [6.0, 1.0, 1.0, 3.0],
+                    [7.0, 2.0, 1.0, 1.0],
+                    [2.0, 5.0, 5.0, 1.0],
+                    [2.0, 4.0, 1.0, 3.0],
+                    [1.0, 5.0, 1.0, 1.0],
+                ],
+            },
+        }
+    }
+}
 
 #[derive(Default)]
 pub(crate) struct MarkerInstances {
@@ -107,17 +136,23 @@ pub(crate) fn build(state: &AppState, planned: &PlannedObjects, full_visibility:
     let mut out = assistant.marker_instances.borrow_mut();
     out.shapes.clear();
     out.text.clear();
-    if !assistant.markers_active()
-        || !super::yuri_shroud::available(state)
-        || presentation.chrono_screen.overrides_tactical_draw()
+    if !super::yuri_shroud::available(state) || presentation.chrono_screen.overrides_tactical_draw()
     {
         return;
     }
     let host = &state.match_state.sim_runtime;
-    let (Some(runtime), Some(frame)) = (host.presentation(), host.frame()) else {
+    let Some(runtime) = host.presentation() else {
         return;
     };
     let sim = &runtime.simulation;
+    let player_markers = assistant.markers_active();
+    let borrowed_markers = sim.battlefield_assist_has_loans();
+    if !player_markers && !borrowed_markers {
+        return;
+    }
+    let Some(frame) = host.frame() else {
+        return;
+    };
     let Some(viewer) = sim.session().current_house() else {
         return;
     };
@@ -137,7 +172,10 @@ pub(crate) fn build(state: &AppState, planned: &PlannedObjects, full_visibility:
         };
         let hp = entity.health.current();
         let owner = entity.owner();
-        if !assistant.marks(owner)
+        let marks_house = player_markers && drawn < MAX_MARKERS && assistant.marks(owner);
+        let borrowed =
+            borrowed_markers && sim.battlefield_assist_is_borrowed(parent.parent.id, owner);
+        if (!marks_house && !borrowed)
             || hp <= 0
             || !entity.is_object_alive()
             || entity.in_limbo()
@@ -162,6 +200,12 @@ pub(crate) fn build(state: &AppState, planned: &PlannedObjects, full_visibility:
                 current_sight_only,
             )
         {
+            continue;
+        }
+        if borrowed {
+            out.status_badges(view, outline, [StatusBadge::Borrowed]);
+        }
+        if !marks_house {
             continue;
         }
         let color = *out.colors.entry(owner).or_insert_with(|| {
@@ -193,7 +237,7 @@ pub(crate) fn build(state: &AppState, planned: &PlannedObjects, full_visibility:
             named += 1;
         }
         drawn += 1;
-        if drawn == MAX_MARKERS {
+        if drawn == MAX_MARKERS && !borrowed_markers {
             break;
         }
     }
@@ -243,6 +287,40 @@ fn body_bounds(plan: &PlannedObjects, parent: &PlannedObjectInstance) -> Option<
 }
 
 impl MarkerInstances {
+    fn status_badges(
+        &mut self,
+        view: MarkerView,
+        [_, top, right, _]: [f32; 4],
+        badges: impl IntoIterator<Item = StatusBadge>,
+    ) {
+        let pixel = view.size.round();
+        let width = 9.0 * pixel;
+        let height = 8.0 * pixel;
+        let [clip_left, clip_top, clip_right, clip_bottom] = view.clip;
+        if width > clip_right - clip_left || height > clip_bottom - clip_top {
+            return;
+        }
+        let y = (top + 3.0 * pixel).clamp(clip_top, clip_bottom - height);
+        let mut x = (right - width - pixel).clamp(clip_left, clip_right - width);
+        for badge in badges {
+            if x < clip_left {
+                break;
+            }
+            let style = badge.style();
+            self.shapes
+                .push(view.solid([x, y, width, height], [0.04, 0.08, 0.07], 0.95));
+            self.shapes
+                .extend(style.strokes.iter().map(|&[dx, dy, w, h]| {
+                    view.solid(
+                        [x + dx * pixel, y + dy * pixel, w * pixel, h * pixel],
+                        style.color,
+                        1.0,
+                    )
+                }));
+            x -= width + pixel;
+        }
+    }
+
     fn corners_and_health(
         &mut self,
         view: MarkerView,

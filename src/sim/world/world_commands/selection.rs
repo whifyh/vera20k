@@ -148,7 +148,9 @@ impl Simulation {
         };
         !entity.lifecycle.in_limbo()
             && self.object_is_selectable(stable_id, rules)
-            && !(entity.is_mission_only() && self.local_techno_controllable(stable_id, rules))
+            && (!entity.is_mission_only()
+                || self.control_projection().assist_selects_foreign()
+                || !self.local_techno_controllable(stable_id, rules))
             && !entity.is_warped_out()
     }
 
@@ -177,14 +179,14 @@ impl Simulation {
     /// ([`Self::techno_select`]) and each Select the app's input ledger
     /// resolves, planning partners included.
     pub fn techno_select_admits(&self, stable_id: u64) -> bool {
+        let control = self.control_projection();
         self.substrate
             .entities
             .get(stable_id)
             .is_some_and(|entity| {
-                entity.seldom.discovery.discovered_by_current_house()
-                    || self
-                        .control_projection()
-                        .native_current_player(entity.owner())
+                control.assist_selects_foreign()
+                    || entity.seldom.discovery.discovered_by_current_house()
+                    || control.native_current_player(entity.owner())
             })
     }
 
@@ -201,7 +203,7 @@ impl Simulation {
             self.substrate
                 .entities
                 .get(id)
-                .is_some_and(|entity| control.can_order(entity.owner()))
+                .is_some_and(|entity| control.can_select_for_band(entity.owner()))
         };
         !joins_selection(first) || !joins_selection(new)
     }

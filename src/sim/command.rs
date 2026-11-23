@@ -547,6 +547,74 @@ pub const VERA_PAID_SUPER_OPCODE: u8 = 0x30;
 pub const VERA_CYCLE_PRODUCER_OPCODE: u8 = 0x32;
 pub const VERA_PAID_SUPER_PAYLOAD_LEN: u8 = 21;
 pub const TARGET_HOUSE_OPCODE: u8 = 0x33;
+pub const BATTLEFIELD_ASSIST_OPCODE: u8 = 0x34;
+pub const BATTLEFIELD_ASSIST_PAYLOAD_LEN: u8 = 9;
+
+/// Offline Battlefield Assist actions in the local command queue and replay.
+pub struct BattlefieldAssistRecord;
+
+impl BattlefieldAssistRecord {
+    pub fn encode(
+        source: i8,
+        frame: i32,
+        action: crate::sim::world::BattlefieldAssistAction,
+    ) -> Result<CommandRecord, CommandRecordError> {
+        use crate::sim::world::BattlefieldAssistAction::*;
+        let (kind, value): (u8, u64) = match action {
+            SetForce(enabled) => (0, u64::from(enabled)),
+            SetBorrow(enabled) => (1, u64::from(enabled)),
+            ToggleUnit {
+                id,
+                returning: false,
+            } => (2, id),
+            ToggleBuilding {
+                id,
+                returning: false,
+            } => (3, id),
+            ReturnAll => (4, 0),
+            ToggleUnit {
+                id,
+                returning: true,
+            } => (5, id),
+            ToggleBuilding {
+                id,
+                returning: true,
+            } => (6, id),
+        };
+        let mut payload = [0; BATTLEFIELD_ASSIST_PAYLOAD_LEN as usize];
+        payload[0] = kind;
+        payload[1..].copy_from_slice(&value.to_le_bytes());
+        CommandRecord::encode(
+            BATTLEFIELD_ASSIST_OPCODE,
+            i32::from(source),
+            frame,
+            &payload,
+        )
+    }
+
+    pub fn decode(record: &CommandRecord) -> Option<crate::sim::world::BattlefieldAssistAction> {
+        use crate::sim::world::BattlefieldAssistAction::*;
+        if record.opcode() != BATTLEFIELD_ASSIST_OPCODE || record.house_id() < 0 {
+            return None;
+        }
+        let value = u64::from_le_bytes(record.payload_field::<1, 8>());
+        match record.payload()[0] {
+            0 if value <= 1 => Some(SetForce(value != 0)),
+            1 if value <= 1 => Some(SetBorrow(value != 0)),
+            2 | 5 => Some(ToggleUnit {
+                id: value,
+                returning: record.payload()[0] == 5,
+            }),
+            3 | 6 => Some(ToggleBuilding {
+                id: value,
+                returning: record.payload()[0] == 6,
+            }),
+            4 if value == 0 => Some(ReturnAll),
+            _ => None,
+        }
+    }
+}
+
 pub const TARGET_HOUSE_PAYLOAD_LEN: u8 = 2 + VERA_PAID_SUPER_PAYLOAD_LEN;
 
 /// An explicit third-party House for a VERA economic event. The enclosing

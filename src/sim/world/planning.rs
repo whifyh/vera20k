@@ -670,10 +670,10 @@ impl Simulation {
     /// <=128. Prune and node deletion do not release accounting; a connected
     /// path does not charge it. It cannot be recomputed from nonempty paths.
     pub fn planning_selection_has_capacity(&self, owner: InternedId, selected: &[u64]) -> bool {
-        if self.session.has_custom_control_grants() {
-            let Some(authority) = self.local_planning_authority(owner) else {
-                return false;
-            };
+        let Some(authority) = self.local_planning_authority(owner) else {
+            return false;
+        };
+        if matches!(authority, PlanningAuthority::Source(_)) {
             let mut charges = self.planning.house_charges;
             for &actor in selected {
                 if !authority.permits(self, actor)
@@ -902,8 +902,8 @@ impl Simulation {
                 positions.entry((actor, node)).or_insert(index);
             }
         }
-        let custom = self.session.has_custom_control_grants();
         let control = self.control_projection();
+        let custom = self.session.has_custom_control_grants() || control.force_orders();
         let visible = |actor: u64| {
             self.substrate.entities.get(actor).is_some_and(|entity| {
                 self.house_alliances
@@ -1236,6 +1236,13 @@ impl Simulation {
     }
 
     fn local_planning_authority(&self, owner: InternedId) -> Option<PlanningAuthority> {
+        if self.battlefield_assist_has_control_settings()
+            && let Some((source, primary)) = self.local_battlefield_assist_source()
+            && primary == owner
+            && self.battlefield_assist_force(source)
+        {
+            return Some(PlanningAuthority::Source((source, primary)));
+        }
         if self.session.has_custom_control_grants() {
             self.local_grant_source()
                 .filter(|&(_, primary)| primary == owner)
@@ -1246,8 +1253,9 @@ impl Simulation {
     }
 
     fn planning_input_refusal_node(&self, selected: &[u64], point: [i32; 2]) -> Option<u64> {
-        if self.session.has_custom_control_grants() {
-            let owner = self.control_projection().local_command_house()?;
+        let control = self.control_projection();
+        if self.session.has_custom_control_grants() || control.force_orders() {
+            let owner = control.local_command_house()?;
             self.planning_input_node_at_screen(owner, selected.first().copied(), point)
         } else {
             self.planning_node_id_at_screen(None, point)
@@ -1674,10 +1682,14 @@ impl Simulation {
         let Some(owner) = self.interner.get(owner_name) else {
             return false;
         };
-        let authority = if self.session.has_custom_control_grants() {
-            let Some(source) = sender
-                .filter(|&source| source == record.house_id())
-                .and_then(|source| self.resolve_command_grant_source(owner_name, source))
+        let source = sender.filter(|&source| source == record.house_id());
+        let authority = if let Some(forced) =
+            source.and_then(|source| self.forced_command_source(owner_name, source))
+        {
+            PlanningAuthority::Source(forced)
+        } else if self.session.has_custom_control_grants() {
+            let Some(source) =
+                source.and_then(|source| self.resolve_command_grant_source(owner_name, source))
             else {
                 return false;
             };

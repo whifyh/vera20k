@@ -1675,3 +1675,45 @@ fn ares_blowup_returns_a_captured_tech_building_to_its_passive_owner() {
         }
     }
 }
+
+#[test]
+fn loan_of_the_last_building_keeps_the_lender_in_a_short_game() {
+    use crate::sim::command::{BattlefieldAssistRecord, Command};
+    use crate::sim::scenario_session::ScenarioGameMode;
+    use crate::sim::world::{BattlefieldAssistAction, FrameEffects};
+
+    let rules = rules(usize::MAX);
+    let mut sim = Simulation::new();
+    sim.install_session_mode(ScenarioGameMode::Skirmish);
+    sim.session.game_options_mut_for_test().short_game = true;
+    let local = sim.intern("Local");
+    let donor = sim.intern("Donor");
+    sim.register_house(HouseState::new(local, 0, None, true, 0, 10));
+    sim.register_house(HouseState::new(donor, 1, None, false, 0, 10));
+    sim.session.set_current_house_for_test(Some(local));
+    let building = sim
+        .spawn_object("NAREFN", "Donor", 10, 10, 0, &rules)
+        .unwrap();
+    sim.fog.mark_visible_for_owner(local, 10, 10);
+
+    for action in [
+        BattlefieldAssistAction::SetBorrow(true),
+        BattlefieldAssistAction::ToggleBuilding {
+            id: building,
+            returning: false,
+        },
+    ] {
+        let record = BattlefieldAssistRecord::encode(0, 0, action).unwrap();
+        assert!(sim.apply_command_with_overlays(
+            Some(0),
+            "Local",
+            &Command::SynchronizedRecord { record },
+            &rules,
+            Some(rules.overlay_registry()),
+            &mut FrameEffects::default(),
+        ));
+    }
+    assert!(!sim.house_holds_nothing(donor, &rules));
+    sim.uninit_with_rules(building, &rules);
+    assert!(sim.house_holds_nothing(donor, &rules));
+}

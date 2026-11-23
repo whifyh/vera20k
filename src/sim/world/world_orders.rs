@@ -26,6 +26,8 @@ pub struct ControlProjection<'a> {
     session: &'a ScenarioSession,
     houses: &'a Houses,
     source: Option<(i8, InternedId)>,
+    force_orders: bool,
+    borrow_selection: bool,
 }
 
 impl<'a> ControlProjection<'a> {
@@ -35,6 +37,8 @@ impl<'a> ControlProjection<'a> {
             session,
             houses,
             source: None,
+            force_orders: false,
+            borrow_selection: false,
         }
     }
 
@@ -97,14 +101,21 @@ impl<'a> ControlProjection<'a> {
 
     /// Native object-order queries used IsHumanPlayer in the stock case.
     pub fn can_order(&self, owner: InternedId) -> bool {
+        self.force_orders || self.can_order_house(owner)
+    }
+
+    /// Authority over a House-owned action, such as detonating its bomb.
+    pub(crate) fn can_order_house(&self, owner: InternedId) -> bool {
         self.permits(owner, CommandCapability::Tactical)
             .unwrap_or_else(|| self.native_current_player(owner))
     }
 
     /// Orders whose stock producer compares the acting object's exact owner.
     pub fn can_order_from(&self, owner: InternedId, player: InternedId) -> bool {
-        self.permits(owner, CommandCapability::Tactical)
-            .unwrap_or(owner == player)
+        self.force_orders
+            || self
+                .permits(owner, CommandCapability::Tactical)
+                .unwrap_or(owner == player)
     }
 
     /// Authority for an input feature scoped to the sender's own production queue.
@@ -129,19 +140,35 @@ impl<'a> ControlProjection<'a> {
     /// Unselect_If_Not_Owned 6DA770 read PlayerControl in mode 0. Other
     /// modes use HouseClass::IsHumanPlayer. Delegated actors use Tactical.
     pub fn can_select(&self, owner: InternedId) -> bool {
-        self.permits(owner, CommandCapability::Tactical)
-            .unwrap_or_else(|| match self.session.native_player_identity() {
-                NativePlayerIdentity::PlayerPointer => self.native_current_player(owner),
-                NativePlayerIdentity::HouseFlags => self
-                    .houses
-                    .get(&owner)
-                    .is_some_and(|house| house.player_control()),
-            })
+        self.assist_selects_foreign()
+            || self
+                .permits(owner, CommandCapability::Tactical)
+                .unwrap_or_else(|| match self.session.native_player_identity() {
+                    NativePlayerIdentity::PlayerPointer => self.native_current_player(owner),
+                    NativePlayerIdentity::HouseFlags => self
+                        .houses
+                        .get(&owner)
+                        .is_some_and(|house| house.player_control()),
+                })
+    }
+
+    pub(crate) fn force_orders(&self) -> bool {
+        self.force_orders
+    }
+
+    pub fn assist_selects_foreign(&self) -> bool {
+        self.force_orders || self.borrow_selection
+    }
+
+    pub fn can_select_for_band(&self, owner: InternedId) -> bool {
+        self.borrow_selection || self.can_order(owner)
     }
 
     fn can_order_as_native_owner(&self, owner: InternedId, player: InternedId) -> bool {
-        self.permits(owner, CommandCapability::Tactical)
-            .unwrap_or_else(|| owner == player && self.native_current_player(owner))
+        self.force_orders
+            || self
+                .permits(owner, CommandCapability::Tactical)
+                .unwrap_or_else(|| owner == player && self.native_current_player(owner))
     }
 }
 
@@ -1254,10 +1281,18 @@ impl Simulation {
             .has_custom_control_grants()
             .then(|| self.local_grant_source())
             .flatten();
+        let assist_source = self
+            .battlefield_assist_has_control_settings()
+            .then(|| self.local_battlefield_assist_source())
+            .flatten()
+            .map(|(source, _)| source);
         ControlProjection {
             session: &self.session,
             houses: &self.houses,
             source,
+            force_orders: assist_source.is_some_and(|source| self.battlefield_assist_force(source)),
+            borrow_selection: assist_source
+                .is_some_and(|source| self.battlefield_assist_borrow(source)),
         }
     }
 

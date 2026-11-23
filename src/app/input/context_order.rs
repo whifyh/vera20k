@@ -45,7 +45,8 @@ fn context_order_receiver(
     control: &ControlProjection<'_>,
     actor: u64,
 ) -> bool {
-    !sim.session().has_custom_control_grants() || projected_actor_can_order(sim, control, actor)
+    (!sim.session().has_custom_control_grants() && !control.assist_selects_foreign())
+        || projected_actor_can_order(sim, control, actor)
 }
 
 pub(super) fn projected_actor_can_order(
@@ -67,7 +68,8 @@ pub(super) fn projected_order_selection<'a>(
     target: Option<u64>,
 ) -> std::borrow::Cow<'a, [u64]> {
     use std::borrow::Cow;
-    if !sim.session().has_custom_control_grants()
+    let control = sim.control_projection();
+    if (!sim.session().has_custom_control_grants() && !control.assist_selects_foreign())
         || rules
             .zip(target)
             .is_some_and(|(rules, target)| self_detonates(sim, rules, selected, target))
@@ -75,7 +77,6 @@ pub(super) fn projected_order_selection<'a>(
         return Cow::Borrowed(selected);
     }
 
-    let control = sim.control_projection();
     let can_order = |actor| projected_actor_can_order(sim, &control, actor);
     let Some(first_denied) = selected.iter().position(|&actor| !can_order(actor)) else {
         return Cow::Borrowed(selected);
