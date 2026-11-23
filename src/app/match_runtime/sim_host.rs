@@ -120,6 +120,8 @@ pub(crate) struct SimHost {
     status_rows: bool,
     /// Battlefield Assist's match-local request for enemy action lines.
     enemy_actions: std::collections::HashSet<crate::sim::intern::InternedId>,
+    enemy_action_houses: std::collections::HashSet<crate::sim::intern::InternedId>,
+    enemy_actions_on: bool,
     /// Global B04474 and its comparison timer (`FrameChecksumState`):
     /// process state that launch and load retain, written and compared only
     /// inside a multiplayer tick.
@@ -411,11 +413,16 @@ impl SimHost {
         let runtime = self.runtime.as_ref()?;
         Some(self.frame.get_or_init(|| {
             let started = Instant::now();
+            let no_enemy_actions = Default::default();
             let frame = Box::new(PresentationFrame::capture_with_enemy_actions(
                 runtime,
                 &self.sidebar_types,
                 self.status_rows,
-                &self.enemy_actions,
+                if self.enemy_actions_on {
+                    &self.enemy_actions
+                } else {
+                    &no_enemy_actions
+                },
             ));
             let mut costs = self.snapshot_costs.get();
             costs.capture += started.elapsed();
@@ -454,7 +461,33 @@ impl SimHost {
     }
 
     pub(crate) fn enemy_actions_enabled(&self) -> bool {
-        !self.enemy_actions.is_empty()
+        self.enemy_actions_on && !self.enemy_actions.is_empty()
+    }
+
+    pub(crate) fn enemy_actions_on(&self) -> bool {
+        self.enemy_actions_on
+    }
+
+    pub(crate) fn toggle_enemy_actions(&mut self) {
+        self.enemy_actions_on = !self.enemy_actions_on;
+        if !self.lent {
+            self.forget_frame();
+        }
+    }
+
+    /// Initialize new active houses once, preserving the player's selections.
+    pub(crate) fn sync_enemy_action_houses(
+        &mut self,
+        houses: &[(crate::sim::intern::InternedId, bool)],
+    ) {
+        for &(house, is_enemy) in houses {
+            if self.enemy_action_houses.insert(house) && is_enemy {
+                self.enemy_actions.insert(house);
+                if !self.lent {
+                    self.forget_frame();
+                }
+            }
+        }
     }
 
     pub(crate) fn shows_enemy_actions(&self, house: crate::sim::intern::InternedId) -> bool {
@@ -524,6 +557,8 @@ impl SimHost {
         self.forget_frame();
         self.sidebar_types = SidebarTypes::default();
         self.enemy_actions.clear();
+        self.enemy_action_houses.clear();
+        self.enemy_actions_on = false;
         self.spare = None;
         // The first copy of the world is a whole one, tens of milliseconds
         // at 20,000 objects. Taken while the scenario loads, the first lent
@@ -545,6 +580,8 @@ impl SimHost {
         self.forget_frame();
         self.sidebar_types = SidebarTypes::default();
         self.enemy_actions.clear();
+        self.enemy_action_houses.clear();
+        self.enemy_actions_on = false;
         self.spare = None;
         self.runtime.take()
     }

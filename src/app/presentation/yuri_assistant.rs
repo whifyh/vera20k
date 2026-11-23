@@ -38,6 +38,7 @@ pub(crate) struct YuriAssistant {
     shroud_disabled: bool,
     intel_open: bool,
     intel_offset: usize,
+    markers_disabled: bool,
     dropdown: Option<Dropdown>,
     dropdown_offset: usize,
     pointer: [Option<Control>; 3],
@@ -55,11 +56,11 @@ pub(crate) struct YuriAssistant {
 
 impl YuriAssistant {
     pub(crate) fn markers_active(&self) -> bool {
-        self.enemies.values().any(|enabled| *enabled)
+        !self.markers_disabled && self.enemies.values().any(|enabled| *enabled)
     }
 
     pub(crate) fn marks(&self, house: InternedId) -> bool {
-        self.enemies.get(&house).copied().unwrap_or(false)
+        !self.markers_disabled && self.enemies.get(&house).copied().unwrap_or(false)
     }
 
     pub(crate) fn shroud_disabled(&self) -> bool {
@@ -135,6 +136,7 @@ struct PlayerRow {
     id: InternedId,
     name: String,
     team: Option<u8>,
+    affiliation: String,
     color: [u8; 3],
     credits: i32,
     power: i32,
@@ -167,17 +169,27 @@ pub(crate) fn capture(state: &mut AppState) {
     let sim = &runtime.simulation;
     let viewer = sim.session().current_house();
     let now = sim.session().tick();
+    let houses: Vec<_> = sim
+        .houses()
+        .in_order()
+        .filter(|house| active_house(sim, house))
+        .map(|house| (house.name(), enemy(sim, viewer, house.name())))
+        .collect();
     let assistant = &mut state.match_state.match_presentation.yuri_assistant;
     let changed = assistant.refresh_enemies(sim, viewer);
     let catalog = crate::i18n::catalog_revision();
-    if !assistant.open && !assistant.intel_open
-        || (!changed
-            && assistant.next_sample.is_some_and(|next| now < next)
-            && assistant.sample_language == catalog)
-    {
+    let sample = (assistant.open || assistant.intel_open)
+        && (changed
+            || assistant.next_sample.is_none_or(|next| now >= next)
+            || assistant.sample_language != catalog);
+    let rows = sample.then(|| player_rows(state, sim, &runtime.resources.rules, viewer));
+    state
+        .match_state
+        .sim_runtime
+        .sync_enemy_action_houses(&houses);
+    let Some(rows) = rows else {
         return;
-    }
-    let rows = player_rows(state, sim, &runtime.resources.rules, viewer);
+    };
     let assistant = &mut state.match_state.match_presentation.yuri_assistant;
     assistant.next_sample = Some(now.saturating_add(SAMPLE_FRAMES));
     assistant.sample_language = catalog;
@@ -317,6 +329,17 @@ fn player_rows(
                 id,
                 name,
                 team: teams.get(&id).copied(),
+                affiliation: {
+                    if let Some(&team) = teams.get(&id) {
+                        let letter = crate::app::frontend::skirmish_shell_render::combo_item_label(
+                            state,
+                            crate::ui::skirmish_shell::SkirmishComboItem::Team(i32::from(team)),
+                        );
+                        crate::i18n::tr("VERA:TeamGroup").replace("{letter}", &letter)
+                    } else {
+                        crate::i18n::tr("VERA:YuriNoTeam")
+                    }
+                },
                 color: names.text_rgb(sim, id),
                 credits: crate::sim::production::credits_for_owner(sim, owner),
                 power: output.saturating_sub(drain),
@@ -352,6 +375,7 @@ enum Control {
     Shroud,
     Intel,
     Dropdown(Dropdown),
+    Switch(Dropdown),
     House(Dropdown, InternedId),
 }
 
@@ -439,9 +463,9 @@ impl Layout {
         if let Some(dropdown) = self.dropdown
             && (202..374).contains(&x)
             && y >= 96
-            && y < 96 + self.dropdown_count as i32 * 24
+            && y < 96 + self.dropdown_count as i32 * 36
         {
-            let index = self.dropdown_offset + ((y - 96) / 24) as usize;
+            let index = self.dropdown_offset + ((y - 96) / 36) as usize;
             return rows.get(index).map(|row| Control::House(dropdown, row.id));
         }
         if x >= WIDTH || y >= 96 {
@@ -450,9 +474,11 @@ impl Layout {
         Some(match (x, y) {
             (346..=383, 0..=31) => Control::Open,
             (10..=193, 38..=62) => Control::Shroud,
-            (202..=373, 38..=62) => Control::Dropdown(Dropdown::Markers),
+            (202..=225, 38..=62) => Control::Switch(Dropdown::Markers),
+            (226..=373, 38..=62) => Control::Dropdown(Dropdown::Markers),
             (10..=193, 65..=89) => Control::Intel,
-            (202..=373, 65..=89) => Control::Dropdown(Dropdown::Psychic),
+            (202..=225, 65..=89) => Control::Switch(Dropdown::Psychic),
+            (226..=373, 65..=89) => Control::Dropdown(Dropdown::Psychic),
             _ => Control::Background,
         })
     }
@@ -492,7 +518,7 @@ fn layout(state: &AppState) -> Option<(Layout, ScissorRect)> {
         if layout.intel {
             let font = &state.renderer.bit_font;
             let width = (layout.strip_width / STRIP_PLAYERS as i32).max(1);
-            let max_height = ((clip.h as f32 / layout.scale) as i32 - 144).max(40);
+            let max_height = ((clip.h as f32 / layout.scale) as i32 - 156).max(40);
             let mut height = 0;
             for (index, row) in assistant
                 .rows
@@ -511,7 +537,7 @@ fn layout(state: &AppState) -> Option<(Layout, ScissorRect)> {
         layout.dropdown = assistant.dropdown.filter(|_| layout.open);
         layout.dropdown_count =
             (((clip.y + clip.h) as f32 - layout.origin[1]) / layout.scale - 96.0).max(0.0) as usize
-                / 24;
+                / 36;
         layout.dropdown_count = layout.dropdown_count.min(8).min(assistant.rows.len());
         layout.dropdown_offset = assistant
             .dropdown_offset
@@ -572,7 +598,7 @@ pub(crate) fn wheel(state: &mut AppState, lines: f32) -> bool {
     let local_x = (position[0] - layout.origin[0]) / layout.scale;
     if layout.dropdown.is_some()
         && (202.0..374.0).contains(&local_x)
-        && (96.0..96.0 + layout.dropdown_count as f32 * 24.0).contains(&local_y)
+        && (96.0..96.0 + layout.dropdown_count as f32 * 36.0).contains(&local_y)
     {
         let max = assistant.rows.len().saturating_sub(layout.dropdown_count);
         assistant.dropdown_offset = if lines > 0.0 {
@@ -645,6 +671,14 @@ fn activate(state: &mut AppState, control: Control) {
                 Some(dropdown)
             };
             assistant.dropdown_offset = 0;
+            assistant.changed();
+        }
+        Control::Switch(Dropdown::Markers) => {
+            assistant.markers_disabled = !assistant.markers_disabled;
+            assistant.changed();
+        }
+        Control::Switch(Dropdown::Psychic) => {
+            state.match_state.sim_runtime.toggle_enemy_actions();
             assistant.changed();
         }
         Control::House(Dropdown::Markers, house) => assistant.toggle_house(house),
@@ -739,6 +773,10 @@ fn card_height(font: &BitFont, row: &PlayerRow, width: i32) -> i32 {
         .wrap_layout(&row.name, strip_line_width(width - 10))
         .lines
         .len() as i32;
+    let affiliation_lines = font
+        .wrap_layout(&row.affiliation, strip_line_width(width - 10))
+        .lines
+        .len() as i32;
     let stats_lines = font
         .wrap_layout(&card_stats(row), strip_line_width(width - 10))
         .lines
@@ -752,7 +790,9 @@ fn card_height(font: &BitFont, row: &PlayerRow, width: i32) -> i32 {
         .wrap_layout(&production, strip_line_width(width - 10))
         .lines
         .len() as i32;
-    (3 + name_lines * line_height).max(20) + (stats_lines + production_lines) * line_height + 3
+    (3 + name_lines * line_height).max(20)
+        + (affiliation_lines + stats_lines + production_lines) * line_height
+        + 3
 }
 
 fn panel_instances(
@@ -809,6 +849,7 @@ fn panel_instances(
             let mut y = top + 3;
             for (value, available_width, tint) in [
                 (&row.name, width - 10, color),
+                (&row.affiliation, width - 10, SUBTLE),
                 (&stats, width - 10, TEXT),
                 (production, width - 10, SUBTLE),
             ] {
@@ -852,9 +893,13 @@ fn panel_instances(
             checkbox(&mut rect, x + 8, y + 6, active);
             label(&tr(key), x + 27, y + 4, 137, TEXT);
         }
-        for (y, key) in [(38, "VERA:YuriMarkers"), (65, "VERA:YuriPsychicDetection")] {
+        for (y, active, key) in [
+            (38, !assistant.markers_disabled, "VERA:YuriMarkers"),
+            (65, host.enemy_actions_on(), "VERA:YuriPsychicDetection"),
+        ] {
             rect([202, y, 172, 25], [0.11, 0.19, 0.16], 0.68);
-            label(&tr(key), 210, y + 4, 135, TEXT);
+            checkbox(&mut rect, 210, y + 6, active);
+            label(&tr(key), 229, y + 4, 122, TEXT);
             label("v", 355, y + 4, 15, TEXT);
         }
         if let Some(dropdown) = layout.dropdown {
@@ -865,10 +910,10 @@ fn panel_instances(
                 .take(layout.dropdown_count)
                 .enumerate()
             {
-                let y = 96 + index as i32 * 24;
-                rect([202, y, 172, 24], [0.06, 0.12, 0.10], 0.97);
+                let y = 96 + index as i32 * 36;
+                rect([202, y, 172, 36], [0.06, 0.12, 0.10], 0.97);
                 let selected = match dropdown {
-                    Dropdown::Markers => assistant.marks(row.id),
+                    Dropdown::Markers => assistant.enemies.get(&row.id).copied().unwrap_or(false),
                     Dropdown::Psychic => host.shows_enemy_actions(row.id),
                 };
                 checkbox(&mut rect, 210, y + 5, selected);
@@ -879,9 +924,10 @@ fn panel_instances(
                     140,
                     row.color.map(|v| f32::from(v) / 255.0),
                 );
+                label(&row.affiliation, 229, y + 18, 137, SUBTLE);
             }
             if assistant.rows.len() > layout.dropdown_count && layout.dropdown_count > 0 {
-                let height = layout.dropdown_count as i32 * 24;
+                let height = layout.dropdown_count as i32 * 36;
                 let thumb =
                     (height * layout.dropdown_count as i32 / assistant.rows.len() as i32).max(4);
                 let travel = height - thumb;
@@ -943,6 +989,28 @@ mod tests {
     }
 
     #[test]
+    fn psychic_defaults_to_enemies_and_switch_preserves_selection() {
+        let mut host = crate::app::match_runtime::sim_host::SimHost::default();
+        let ally = InternedId::from_index(1);
+        let enemy = InternedId::from_index(2);
+        host.sync_enemy_action_houses(&[(ally, false), (enemy, true)]);
+        assert!(!host.enemy_actions_on());
+        assert!(!host.shows_enemy_actions(ally));
+        assert!(host.shows_enemy_actions(enemy));
+        host.toggle_enemy_actions();
+        assert!(host.enemy_actions_enabled());
+        host.toggle_enemy_actions_for(enemy);
+        host.sync_enemy_action_houses(&[(ally, false), (enemy, true)]);
+        assert!(!host.shows_enemy_actions(enemy));
+        host.toggle_enemy_actions_for(ally);
+        host.toggle_enemy_actions();
+        assert!(!host.enemy_actions_enabled());
+        assert!(host.shows_enemy_actions(ally));
+        host.toggle_enemy_actions();
+        assert!(host.enemy_actions_enabled());
+    }
+
+    #[test]
     fn production_counts_each_type_in_first_seen_order() {
         let a = InternedId::from_index(1);
         let b = InternedId::from_index(2);
@@ -960,6 +1028,7 @@ mod tests {
                 id: InternedId::from_index(id),
                 name: String::new(),
                 team: None,
+                affiliation: String::new(),
                 color: [0; 3],
                 credits: 0,
                 power: 0,
@@ -976,6 +1045,14 @@ mod tests {
         assert_eq!(
             layout.hit(point, &players),
             Some(Control::House(Dropdown::Markers, players[3].id))
+        );
+        assert_eq!(
+            layout.hit(layout.raster().point([211.0, 45.0]), &players),
+            Some(Control::Switch(Dropdown::Markers))
+        );
+        assert_eq!(
+            layout.hit(layout.raster().point([240.0, 45.0]), &players),
+            Some(Control::Dropdown(Dropdown::Markers))
         );
         assert_eq!(
             layout.hit(layout.raster().point([5.0, -75.0]), &players),

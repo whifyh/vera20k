@@ -129,6 +129,7 @@ fn battlefield_assist_extends_psychic_lines_beyond_sensor_range() {
         .interner()
         .get("Americans")
         .unwrap();
+    host.toggle_enemy_actions();
     host.toggle_enemy_actions_for(local);
     assert!(
         host_lines(&mut host).is_empty(),
@@ -202,6 +203,7 @@ fn battlefield_assist_shows_a_human_enemys_move_over_its_old_attack_target() {
         resources: Arc::new(SimResources::new(rules)),
     }));
     assert!(host_lines(&mut host).is_empty());
+    host.toggle_enemy_actions();
     host.toggle_enemy_actions_for(
         host.runtime()
             .unwrap()
