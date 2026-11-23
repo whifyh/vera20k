@@ -3,11 +3,11 @@
 //! lost at startup or while playing, and a start on the system's software renderer, whose
 //! window stays blank for minutes. A Windows
 //! release build has no console and the app bundle and AppImage none either,
-//! so without these the game would vanish with only the log knowing why. The
-//! first-launch game folder questions (`app_bundle`) use the same macOS alert
-//! and Linux dialog tool.
+//! so without these the game would vanish with only the log knowing why.
+//! On macOS, `app_bundle` also uses this module's AppKit alert to ask for the
+//! game folder at first launch.
 //!
-//! Windows shows `MessageBoxW`, macOS an `NSAlert` and Linux `zenity` or
+//! Windows shows `MessageBoxW`, macOS a `CFUserNotification` and Linux `zenity` or
 //! `kdialog`, whichever is installed; without either, stderr is all there is.
 //!
 //! Their words come from VERA's language files (`crate::i18n`), in the
@@ -315,17 +315,38 @@ fn show_error(title: &str, message: &str) {
     }
 }
 
-/// Show an error box and wait until the player closes it. AppKit runs it on
-/// the main thread only; elsewhere the log and stderr have to do.
+/// Wait for the system alert without running the game's event loop again.
 #[cfg(target_os = "macos")]
 fn show_error(title: &str, message: &str) {
-    if let Some(mtm) = objc2::MainThreadMarker::new() {
-        alert(
-            mtm,
-            objc2_app_kit::NSAlertStyle::Critical,
-            title,
-            message,
-            &[],
+    use objc2_core_foundation::{CFString, CFUserNotification, kCFUserNotificationStopAlertLevel};
+
+    // NSAlert::runModal pumps winit's run-loop observers. After run_app
+    // re-raises a panic, those observers' weak panic state has already expired.
+    let header = CFString::from_str(title);
+    let body = CFString::from_str(message);
+    let mut response = 0;
+    // SAFETY: both required strings and the response flag live through the
+    // call. Apple documents null URLs and button titles as defaults.
+    let status = unsafe {
+        CFUserNotification::display_alert(
+            0.0,
+            kCFUserNotificationStopAlertLevel,
+            None,
+            None,
+            None,
+            Some(&header),
+            Some(&body),
+            None,
+            None,
+            None,
+            &mut response,
+        )
+    };
+    if status != 0 {
+        use std::io::Write;
+        let _ = writeln!(
+            std::io::stderr().lock(),
+            "{title}\n\n{message}\nCould not show the system alert ({status})"
         );
     }
 }

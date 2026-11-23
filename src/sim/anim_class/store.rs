@@ -12,8 +12,8 @@ use crate::sim::intern::InternedId;
 use crate::sim::touch_log::{TouchLogs, Touched};
 use crate::util::lookup_hash::LookupMap;
 
-/// Animation objects by id. Every `&mut AnimObject` goes through the store,
-/// which notes it in a touch log for each [`AnimTouchReader`].
+/// Animation objects by id. The store logs mutable access to shared anims
+/// for each [`AnimTouchReader`].
 pub struct AnimStore {
     pub(super) anims: BTreeMap<AnimId, AnimObject>,
     /// VERA-only: how many stored anims name each owner at `+0xCC`
@@ -23,8 +23,10 @@ pub struct AnimStore {
     /// [`Self::set_owner_entity`] is the owners' one writer. Rebuilt on load,
     /// never saved, compared or hashed; only looked up.
     owner_counts: LookupMap<u64, u32>,
-    /// Which anims may have changed since each reader last took its log
-    /// ([`Self::take_touched`]). Transient: never saved, compared or hashed.
+    /// Which shared anims may have changed since each reader last took its
+    /// log ([`Self::take_touched`]). The pointer-expiry broadcast
+    /// (`DispatchPointerExpiredCleanup @ 0x007258D0`) sees this same roster
+    /// through [`Self::iter`]. Never saved, compared or hashed.
     touched: TouchLogs<{ AnimTouchReader::COUNT }>,
     /// Which anims may draw differently since the presentation last took the
     /// log ([`Self::take_looks`]): stored, or given a new colour remap or, by
@@ -94,12 +96,11 @@ impl AnimStore {
     }
 
     pub fn get_mut(&mut self, id: AnimId) -> Option<&mut AnimObject> {
+        if is_local_anim_id(id) {
+            return self.local.get_mut(&id);
+        }
         let stored = self.anims.len();
-        let anim = if is_local_anim_id(id) {
-            self.local.get_mut(&id)?
-        } else {
-            self.anims.get_mut(&id)?
-        };
+        let anim = self.anims.get_mut(&id)?;
         self.touched.note(id, stored);
         Some(anim)
     }
@@ -137,12 +138,12 @@ impl AnimStore {
     }
 
     pub(crate) fn insert(&mut self, object: AnimObject) -> Option<AnimObject> {
-        self.touched.note(object.stable_id, self.anims.len());
         self.looks.note(object.stable_id, self.anims.len());
         if is_local_anim_id(object.stable_id) {
             debug_assert!(object.owner_entity.is_none());
             return self.local.insert(object.stable_id, object);
         }
+        self.touched.note(object.stable_id, self.anims.len());
         count_owner(&mut self.owner_counts, object.owner_entity);
         let replaced = self.anims.insert(object.stable_id, object);
         if let Some(replaced) = &replaced {
@@ -153,11 +154,7 @@ impl AnimStore {
 
     pub(crate) fn remove(&mut self, id: AnimId) -> Option<AnimObject> {
         if is_local_anim_id(id) {
-            let removed = self.local.remove(&id);
-            if removed.is_some() {
-                self.touched.note(id, self.anims.len());
-            }
-            return removed;
+            return self.local.remove(&id);
         }
         let removed = self.anims.remove(&id);
         if let Some(removed) = &removed {

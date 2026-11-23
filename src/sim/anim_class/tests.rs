@@ -888,6 +888,65 @@ fn a_ground_presentation_anim_sorts_among_the_ground_members() {
 }
 
 #[test]
+fn an_attached_presentation_anim_stays_out_of_pointer_expiry() {
+    let rules = runtime_rules("[PUFF]\nEnd=8\n", &[("PUFF", 8)]);
+    let mut sim = Simulation::new();
+    present_effect_anims(&mut sim.effect_anims);
+    let owner = 100;
+    sim.substrate
+        .entities
+        .insert(GameEntity::test_default(owner, "MTNK", "Americans", 10, 10));
+    let type_id = sim.interner.intern("PUFF");
+    // Keep enough shared anims for the next refresh to use the touch log.
+    for _ in 0..2 {
+        sim.spawn_anim_object(&rules, runtime_descriptor(type_id, 0))
+            .unwrap();
+    }
+    let point = crate::sim::projectile::ProjectileCoord::new(1000, 1000, 0);
+    let packet = crate::sim::combat::detonation_anim::placed_effect(type_id, point);
+    crate::sim::world::damage_consequences::admit_explosion_effect(
+        sim.object_placement_scope_depth(),
+        &mut sim.substrate,
+        &mut sim.interner,
+        &mut sim.terrain_objects,
+        &sim.ore_growth_config,
+        &mut sim.ore_growth_state,
+        &sim.session,
+        &mut sim.scenario_rng,
+        &mut sim.native_unique_ids,
+        &mut sim.lifecycle_test_events,
+        &mut sim.sound_events,
+        &mut sim.projectiles,
+        &mut sim.waves,
+        &mut sim.houses,
+        &sim.effect_anims,
+        &mut sim.map.resolved_terrain,
+        &sim.map.shared_cell_dummy,
+        &mut sim.map.overlay_grid,
+        &mut sim.map.smudge_grid,
+        &mut sim.dirty_cells,
+        &mut sim.alpha_shapes,
+        &rules,
+        packet,
+    );
+    let local = presentation_anims(&sim.substrate.anims).next().unwrap().0;
+    sim.notify_pointer_expired(owner, crate::sim::world::UninitContext::new(&rules));
+
+    assert!(set_anim_owner_object(
+        &mut sim.substrate,
+        &sim.interner,
+        &mut sim.terrain_objects,
+        sim.map.resolved_terrain.as_ref(),
+        local,
+        Some(owner),
+        &rules,
+    ));
+    sim.notify_pointer_expired(owner, crate::sim::world::UninitContext::new(&rules));
+
+    assert_eq!(sim.substrate.anims.get(local).unwrap().owner_entity, Some(owner));
+}
+
+#[test]
 fn gsi_13_04_draw_and_terrain_attachment_state_roundtrip_and_hash() {
     let rules = runtime_rules("[DRAW]\nRate=900\nEnd=1\n", &[("DRAW", 1)]);
     let mut sim = Simulation::new();
