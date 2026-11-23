@@ -395,6 +395,7 @@ fn built(row: &Value) -> (Vec<SurfaceStroke>, TacticalViewport) {
         &HouseColorMap::new(),
         0,
         view,
+        false,
         None,
     );
     (strokes, view)
@@ -518,6 +519,7 @@ fn original_unit_attack_line_pixels_and_read_only_coordinate_queries() {
             &HouseColorMap::new(),
             0,
             view,
+            false,
             None,
         );
         assert_native_pixels(&raster(&strokes, view), &words(row), [160, 120], 0, row);
@@ -789,6 +791,7 @@ fn move_line_query_leaves_the_simulation_dummy_unchanged() {
         &HouseColorMap::new(),
         0,
         view,
+        false,
         None,
     );
     assert_eq!(query.dummy().snapshot().coord, before);

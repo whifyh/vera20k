@@ -1210,6 +1210,9 @@ pub(crate) struct PresentationFrame {
     pub(crate) scene: crate::app::presentation::frame_scene::SceneFrame,
     /// Whether the current house has psychic detection sites.
     pub(crate) psychic_detection: bool,
+    /// Only enemy objects with a line take space. Empty while assist is off.
+    enemy_action_lines:
+        crate::util::lookup_hash::LookupMap<u64, super::target_lines::SelectedActionLine>,
 }
 
 /// The resources a frame was captured under; none for a default frame.
@@ -1230,13 +1233,22 @@ impl PresentationFrame {
         crate::sim::parallel::drop_on_pool(self);
     }
 
-    /// The records of `runtime`'s objects, as its local player (the
-    /// scenario's current house) sees them, with the sidebar's answers for
-    /// `sidebar_types`.
+    #[cfg(test)]
     pub(crate) fn capture(
         runtime: &SimRuntime,
         sidebar_types: &crate::app::sidebar_projection::SidebarTypes,
         status_rows: bool,
+    ) -> Self {
+        Self::capture_with_enemy_actions(runtime, sidebar_types, status_rows, false)
+    }
+
+    /// Capture the local player's object records and sidebar answers from
+    /// the same committed world. Enemy orders are queried only when requested.
+    pub(crate) fn capture_with_enemy_actions(
+        runtime: &SimRuntime,
+        sidebar_types: &crate::app::sidebar_projection::SidebarTypes,
+        status_rows: bool,
+        enemy_actions: bool,
     ) -> Self {
         let sim = &runtime.simulation;
         let observer_id = sim.session().current_house();
@@ -1259,9 +1271,10 @@ impl PresentationFrame {
                 (!sites.is_empty()).then_some((viewer, sites))
             }),
         };
-        // The scene frame reads no record, so it is captured beside them.
+        // The scene and enemy orders read the same world beside the records.
         let mut objects = Vec::new();
         let mut scene = None;
+        let mut enemy_action_lines = crate::util::lookup_hash::LookupMap::default();
         crate::sim::parallel::alongside(
             || {
                 objects = sim
@@ -1269,6 +1282,10 @@ impl PresentationFrame {
                     .par_map(|_, entity| ObjectRecord::capture(entity, &at));
             },
             || {
+                if let Some(viewer) = observer_id.filter(|_| enemy_actions) {
+                    enemy_action_lines =
+                        super::yuri_assistant::capture_enemy_action_lines(&at, viewer);
+                }
                 scene = Some(crate::app::presentation::frame_scene::SceneFrame::capture(
                     &at,
                 ))
@@ -1298,7 +1315,7 @@ impl PresentationFrame {
             if object.category() == EntityCategory::Structure {
                 structures.push(slot);
             }
-            if object.may_draw_a_line() {
+            if object.may_draw_a_line() || enemy_action_lines.contains_key(&object.id) {
                 line_sources.push(slot);
             }
         }
@@ -1315,6 +1332,7 @@ impl PresentationFrame {
             parachute_animations,
             scene,
             psychic_detection,
+            enemy_action_lines,
         }
     }
 
@@ -1403,6 +1421,13 @@ impl PresentationFrame {
     /// [`Self::objects`] the line passes visit, without reading the others.
     pub(crate) fn line_sources(&self) -> impl ExactSizeIterator<Item = &ObjectRecord> {
         self.line_sources.iter().map(|&slot| &self.objects[slot])
+    }
+
+    pub(super) fn enemy_action_line(
+        &self,
+        object: u64,
+    ) -> Option<super::target_lines::SelectedActionLine> {
+        self.enemy_action_lines.get(&object).copied()
     }
 }
 

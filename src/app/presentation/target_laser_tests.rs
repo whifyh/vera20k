@@ -114,9 +114,8 @@ fn the_players_apocalypse_marks_its_target_for_fourteen_frames() {
     );
 
     let word = action_line_word(&palette, 8);
-    let [start, end] = attack_line_points(entity, &sim, rules)
-        .unwrap()
-        .map(|p| [p.x as i32 + 1000, p.y as i32]);
+    let line = action_line_endpoints(entity, &sim, Some(rules), None).unwrap();
+    let [start, end] = [line.start, line.end].map(|p| [p.x as i32 + 1000, p.y as i32]);
     let lit = |frame| {
         let draws = at(frame);
         assert_eq!(
@@ -211,7 +210,9 @@ fn an_infantry_attack_line_starts_where_its_shot_leaves() {
     }
     let muzzle = muzzle.expect("the GI fires at the Rhino");
     let entity = sim.entities().get(gi).unwrap();
-    let [start, _] = attack_line_points(entity, &sim, rules).unwrap();
+    let start = action_line_endpoints(entity, &sim, Some(rules), None)
+        .unwrap()
+        .start;
     let at = |x, y, z| -> ScreenPoint {
         crate::util::lepton::absolute_leptons_to_screen(x, y, z).into()
     };

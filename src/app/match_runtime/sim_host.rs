@@ -118,6 +118,8 @@ pub(crate) struct SimHost {
     /// Whether frames capture VERA's Convenience Help status rows
     /// ([`Self::show_status_rows`]); off, the capture skips them.
     status_rows: bool,
+    /// Battlefield Assist's match-local request for enemy action lines.
+    enemy_actions: bool,
     /// Global B04474 and its comparison timer (`FrameChecksumState`):
     /// process state that launch and load retain, written and compared only
     /// inside a multiplayer tick.
@@ -409,10 +411,11 @@ impl SimHost {
         let runtime = self.runtime.as_ref()?;
         Some(self.frame.get_or_init(|| {
             let started = Instant::now();
-            let frame = Box::new(PresentationFrame::capture(
+            let frame = Box::new(PresentationFrame::capture_with_enemy_actions(
                 runtime,
                 &self.sidebar_types,
                 self.status_rows,
+                self.enemy_actions,
             ));
             let mut costs = self.snapshot_costs.get();
             costs.capture += started.elapsed();
@@ -445,6 +448,17 @@ impl SimHost {
             return;
         }
         self.status_rows = on;
+        if !self.lent {
+            self.forget_frame();
+        }
+    }
+
+    pub(crate) fn enemy_actions_enabled(&self) -> bool {
+        self.enemy_actions
+    }
+
+    pub(crate) fn toggle_enemy_actions(&mut self) {
+        self.enemy_actions = !self.enemy_actions;
         if !self.lent {
             self.forget_frame();
         }
@@ -503,6 +517,7 @@ impl SimHost {
         self.runtime = runtime;
         self.forget_frame();
         self.sidebar_types = SidebarTypes::default();
+        self.enemy_actions = false;
         self.spare = None;
         // The first copy of the world is a whole one, tens of milliseconds
         // at 20,000 objects. Taken while the scenario loads, the first lent
@@ -523,6 +538,7 @@ impl SimHost {
         self.lend_cost = None;
         self.forget_frame();
         self.sidebar_types = SidebarTypes::default();
+        self.enemy_actions = false;
         self.spare = None;
         self.runtime.take()
     }

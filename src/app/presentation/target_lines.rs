@@ -122,6 +122,7 @@ pub(crate) fn build_target_line_strokes(
     house_colors: &HouseColorMap,
     wall_ms: u32,
     viewport: TacticalViewport,
+    show_enemy_actions: bool,
     mut after_entity: Option<&mut dyn FnMut(u64, &mut Vec<SurfaceStroke>)>,
 ) -> Vec<SurfaceStroke> {
     let (Some(sim), Some(frame)) = (sim, frame) else {
@@ -132,7 +133,7 @@ pub(crate) fn build_target_line_strokes(
     // per-Techno 43B150 walk when the player has no operational detector.
     // Collect the player's detectors once for the frame's Techno walk.
     // The frame captured the walk (`Place::psychically_detected`).
-    let psychic = rules.filter(|_| frame.psychic_detection);
+    let psychic = rules.filter(|_| frame.psychic_detection || show_enemy_actions);
     let project = |p: ScreenPoint| {
         [
             p.x as i32 - viewport.camera[0],
@@ -143,17 +144,22 @@ pub(crate) fn build_target_line_strokes(
         let Some(rules) = psychic else {
             return;
         };
-        if sim.house_is_human_player(entity.owner())
-            || !matches!(
-                entity.category(),
-                EntityCategory::Unit | EntityCategory::Infantry | EntityCategory::Aircraft
-            )
-            || entity.lifecycle.in_limbo()
-            || !entity.place.psychically_detected
-        {
-            return;
-        }
-        let Some(line) = entity.place.action_line else {
+        let assisted = show_enemy_actions
+            .then(|| frame.enemy_action_line(entity.stable_id()))
+            .flatten();
+        // Tactical6D4764..6D478E admits sensed Feet. Battlefield Assist
+        // can supply an enemy order to the same Foot4DC340 stroke.
+        let native = || {
+            if !entity.place.psychically_detected
+                || entity.category() == EntityCategory::Structure
+                || entity.lifecycle.in_limbo()
+                || sim.house_is_human_player(entity.owner())
+            {
+                return None;
+            }
+            entity.place.action_line
+        };
+        let Some(line) = assisted.or_else(native) else {
             return;
         };
         let owner = sim.interner().resolve(entity.owner());
@@ -399,14 +405,8 @@ pub(crate) fn action_line_endpoints(
     rules: Option<&RuleSet>,
     cells: Option<&NativeCellQuery<'_>>,
 ) -> Option<SelectedActionLine> {
-    let project = |x, y, z| crate::util::lepton::absolute_leptons_to_screen(x, y, z).into();
-    if entity.attack_target.target().is_some() {
-        let [start, end] = attack_line_points(entity, sim, rules?)?;
-        return Some(SelectedActionLine {
-            start,
-            end,
-            kind: SelectedLineKind::Attack,
-        });
+    if let Some(attack) = entity.attack_target.target() {
+        return attack_line(entity, sim, rules?, attack);
     }
 
     let _nav_com = entity.navigation.nav_com()?;
@@ -416,11 +416,76 @@ pub(crate) fn action_line_endpoints(
         .last()
         .copied()
         .or(entity.navigation.nav_com())?;
+    move_line(entity, sim, cells, nav_target.into())
+}
+
+/// Battlefield Assist reads the current order. A plain Move can retain an
+/// attack target, and idle missions can retain a stale destination.
+pub(super) fn enemy_action_line(
+    entity: &crate::sim::game_entity::GameEntity,
+    sim: &Simulation,
+    rules: &RuleSet,
+    cells: Option<&NativeCellQuery<'_>>,
+) -> Option<SelectedActionLine> {
+    use crate::rules::mission_data::MissionType;
+    let on_map = |object: &crate::sim::game_entity::GameEntity| {
+        object.is_active() && object.is_alive() && !object.in_limbo()
+    };
+    if !on_map(entity) {
+        return None;
+    }
+    let valid = |target: &TargetKind| match *target {
+        TargetKind::Entity(id) => {
+            id != entity.stable_id() && sim.entities().get(id).is_some_and(on_map)
+        }
+        TargetKind::Cell(x, y) => sim.map_cell_in_bounds((x as i16, y as i16)),
+    };
+    let mission = entity.mission.current().known();
+    let destination = entity
+        .navigation
+        .nav_com()
+        .map(TargetKind::from)
+        .filter(|target| {
+            entity.category() != EntityCategory::Structure
+                && mission.is_some_and(|mission| {
+                    !matches!(
+                        mission,
+                        MissionType::Sleep
+                            | MissionType::Guard
+                            | MissionType::Sticky
+                            | MissionType::AreaGuard
+                            | MissionType::Stop
+                            | MissionType::Construction
+                            | MissionType::Selling
+                            | MissionType::Harmless
+                            | MissionType::Deliberate
+                    )
+                })
+                && *target != TargetKind::Cell(entity.position.rx(), entity.position.ry())
+                && valid(target)
+        });
+    if mission == Some(MissionType::Move)
+        && let Some(destination) = destination
+    {
+        return move_line(entity, sim, cells, destination);
+    }
+    if let Some(attack) = entity.attack_target.target().filter(valid) {
+        return attack_line(entity, sim, rules, attack);
+    }
+    move_line(entity, sim, cells, destination?)
+}
+
+fn move_line(
+    entity: &crate::sim::game_entity::GameEntity,
+    sim: &Simulation,
+    cells: Option<&NativeCellQuery<'_>>,
+    nav_target: TargetKind,
+) -> Option<SelectedActionLine> {
     use crate::sim::movement::ground_pose::{
         object_location, query_ground_height, target_get_coords,
     };
     let terrain = sim.resolved_terrain();
-    let mut end = target_get_coords(TargetKind::from(nav_target), sim, cells)?;
+    let mut end = target_get_coords(nav_target, sim, cells)?;
     let end_cell = (
         crate::util::lepton::lepton_to_cell_packed(end.x),
         crate::util::lepton::lepton_to_cell_packed(end.y),
@@ -436,9 +501,12 @@ pub(crate) fn action_line_endpoints(
             .wrapping_add(crate::util::lepton::BRIDGE_DECK_HEIGHT_LEPTONS);
     }
     let start = object_location(entity, terrain);
+    let project = |p: crate::sim::components::DriveCoord| {
+        crate::util::lepton::absolute_leptons_to_screen(p.x, p.y, p.z).into()
+    };
     Some(SelectedActionLine {
-        start: project(start.x, start.y, start.z),
-        end: project(end.x, end.y, end.z),
+        start: project(start),
+        end: project(end),
         kind: SelectedLineKind::Move,
     })
 }
@@ -447,12 +515,12 @@ pub(crate) fn action_line_endpoints(
 /// to 70BCB0's lead coordinate, projected: Foot4DC0C6/4DC0DF and the target
 /// laser's Techno6FF983/6FF9A4. FireAt shares the lead query; no presentation
 /// copy.
-fn attack_line_points(
+fn attack_line(
     entity: &crate::sim::game_entity::GameEntity,
     sim: &Simulation,
     rules: &RuleSet,
-) -> Option<[ScreenPoint; 2]> {
-    let attack = entity.attack_target.target()?;
+    attack: TargetKind,
+) -> Option<SelectedActionLine> {
     let start = crate::sim::combat::fire_coord::turret_pivot_coordinate(sim, rules, entity, 0)?;
     let end = crate::sim::combat::aim_coord::led_target_coordinate(
         sim,
@@ -460,9 +528,13 @@ fn attack_line_points(
         entity.stable_id(),
         Some(attack),
     );
-    Some(
-        [start, end].map(|p| crate::util::lepton::absolute_leptons_to_screen(p.x, p.y, p.z).into()),
-    )
+    let [start, end] =
+        [start, end].map(|p| crate::util::lepton::absolute_leptons_to_screen(p.x, p.y, p.z).into());
+    Some(SelectedActionLine {
+        start,
+        end,
+        kind: SelectedLineKind::Attack,
+    })
 }
 
 /// The owner's house colour as the rally line's surface word.
@@ -773,6 +845,7 @@ mod tests {
                 &HouseColorMap::new(),
                 0,
                 test_viewport(),
+                false,
                 Some(&mut callback),
             )
             .is_empty()
@@ -795,6 +868,7 @@ mod tests {
                 &HouseColorMap::new(),
                 0,
                 test_viewport(),
+                false,
                 Some(&mut callback),
             )
             .is_empty()

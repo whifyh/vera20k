@@ -1,6 +1,10 @@
 //! Tactical6D4764..6D478E -> Foot4DC340 through the production line builder.
 
 use super::*;
+use crate::app::match_runtime::sim_host::{SimHost, SimWrite};
+use crate::app::presentation::frame::PresentationFrame;
+use crate::sim::runtime::{SimResources, SimRuntime};
+use std::sync::Arc;
 
 fn view() -> TacticalViewport {
     TacticalViewport {
@@ -10,17 +14,43 @@ fn view() -> TacticalViewport {
 }
 
 fn lines(sim: &Simulation, rules: &RuleSet, planning: bool, time: u32) -> Vec<SurfaceStroke> {
+    let frame = PresentationFrame::of_test(sim, rules);
+    captured_lines(sim, &frame, rules, planning, time, false)
+}
+
+fn captured_lines(
+    sim: &Simulation,
+    frame: &PresentationFrame,
+    rules: &RuleSet,
+    planning: bool,
+    time: u32,
+    show_enemy_actions: bool,
+) -> Vec<SurfaceStroke> {
     build_target_line_strokes(
         &TargetLineState::default(),
         planning,
         Some(sim),
-        Some(&crate::app::presentation::frame::PresentationFrame::of_test(sim, rules)),
+        Some(frame),
         Some(rules),
         None,
         &HouseColorMap::new(),
         time,
         view(),
+        show_enemy_actions,
         None,
+    )
+}
+
+fn host_lines(host: &mut SimHost) -> Vec<SurfaceStroke> {
+    host.ensure_frame();
+    let runtime = host.presentation().unwrap();
+    captured_lines(
+        &runtime.simulation,
+        host.frame().unwrap(),
+        &runtime.resources.rules,
+        false,
+        0x200,
+        host.enemy_actions_enabled(),
     )
 }
 
@@ -73,4 +103,89 @@ fn an_enemy_tank_sensed_by_a_psychic_sensor_draws_its_detection_line() {
         .attack_target
         .set_for_test(Some(crate::sim::combat::TargetKind::Cell(30, 30)));
     assert!(lines(&sim, &rules, false, 0x200).is_empty(), "out of range");
+}
+
+#[test]
+fn battlefield_assist_extends_psychic_lines_beyond_sensor_range() {
+    let Some(rules) = crate::rules::retail_ini_fixture::retail_unlayered_rules_with_art() else {
+        return;
+    };
+    let (mut sim, tank, _) = crate::sim::psychic_detection::psychic_sensor_watch_fixture(&rules);
+    let mut host = SimHost::default();
+    let resources = Arc::new(SimResources::new(rules));
+    sim.entity_mut_for_test(tank)
+        .unwrap()
+        .attack_target
+        .set_for_test(Some(TargetKind::Cell(29, 30)));
+    host.install(Some(SimRuntime {
+        simulation: sim,
+        resources,
+    }));
+    assert!(host_lines(&mut host).is_empty());
+    host.toggle_enemy_actions();
+    let extended = host_lines(&mut host);
+    assert_eq!(extended.len(), 3);
+    assert_eq!(extended[2].gate(), StoreGate::ANonzero);
+
+    let sim = &mut host.write_sim(SimWrite::Debug).unwrap().simulation;
+    sim.entity_mut_for_test(tank)
+        .unwrap()
+        .attack_target
+        .set_for_test(Some(TargetKind::Cell(18, 18)));
+    let assisted_in_range = host_lines(&mut host);
+    host.toggle_enemy_actions();
+    let stock_in_range = host_lines(&mut host);
+    assert_eq!(stock_in_range.len(), 3);
+    assert_eq!(assisted_in_range, stock_in_range);
+}
+
+#[test]
+fn battlefield_assist_shows_a_human_enemys_move_over_its_old_attack_target() {
+    use crate::sim::command::Command;
+    use crate::sim::mission::MissionType;
+
+    let Some(rules) = crate::rules::retail_ini_fixture::retail_unlayered_rules_with_art() else {
+        return;
+    };
+    let (mut sim, tank, _) = crate::sim::psychic_detection::psychic_sensor_watch_fixture(&rules);
+    let russians = sim.interner().get("Russians").unwrap();
+    let house = sim.houses_mut_for_test().get_mut(&russians).unwrap();
+    house.set_is_human_for_test(true);
+    house.set_player_control_for_test(true);
+    assert!(sim.house_is_human_player(russians));
+    assert!(sim.apply_command(
+        "Russians",
+        &Command::Move {
+            entity_id: tank,
+            target_rx: 21,
+            target_ry: 21
+        },
+        Some(&rules),
+    ));
+    let due = sim.take_due_commands();
+    sim.advance_tick(&due, Some(&rules), None, None, 33);
+    let actor = sim.entity_mut_for_test(tank).unwrap();
+    assert_eq!(actor.mission.current().known(), Some(MissionType::Move));
+    actor
+        .attack_target
+        .set_for_test(Some(TargetKind::Cell(18, 18)));
+
+    let mut host = SimHost::default();
+    host.install(Some(SimRuntime {
+        simulation: sim,
+        resources: Arc::new(SimResources::new(rules)),
+    }));
+    assert!(host_lines(&mut host).is_empty());
+    host.toggle_enemy_actions();
+    assert_eq!(host_lines(&mut host).len(), 3);
+    let frame = host.frame().unwrap();
+    let line = frame.enemy_action_line(tank).unwrap();
+    assert_eq!(line.kind, SelectedLineKind::Move);
+
+    let sim = &mut host.write_sim(SimWrite::Debug).unwrap().simulation;
+    sim.house_alliances_mut_for_test().insert(
+        "AMERICANS".into(),
+        ["RUSSIANS".into()].into_iter().collect(),
+    );
+    assert!(host_lines(&mut host).is_empty());
 }

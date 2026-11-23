@@ -208,6 +208,31 @@ fn enemy(
     })
 }
 
+pub(super) fn capture_enemy_action_lines(
+    at: &super::frame::Capture<'_>,
+    viewer: InternedId,
+) -> crate::util::lookup_hash::LookupMap<u64, super::target_lines::SelectedActionLine> {
+    let sim = at.sim;
+    let enemies: HashSet<_> = sim
+        .houses()
+        .in_order()
+        .filter(|house| active_house(sim, house) && enemy(sim, Some(viewer), house.name()))
+        .map(|house| house.name())
+        .collect();
+    if enemies.is_empty() {
+        return Default::default();
+    }
+    sim.entities()
+        .values()
+        .filter(|entity| enemies.contains(&entity.owner()))
+        .filter_map(|entity| {
+            let line =
+                super::target_lines::enemy_action_line(entity, sim, at.rules(), at.cells.as_ref())?;
+            Some((entity.stable_id(), line))
+        })
+        .collect()
+}
+
 fn player_rows(
     state: &AppState,
     sim: &crate::sim::world::Simulation,
@@ -330,6 +355,7 @@ enum Control {
     Open,
     Shroud,
     Intel,
+    EnemyActions,
     All,
     House(InternedId),
 }
@@ -423,6 +449,7 @@ impl Layout {
             (10..=193, 38..=62) => Control::Shroud,
             (202..=373, 38..=62) => Control::All,
             (10..=193, 65..=89) => Control::Intel,
+            (202..=373, 65..=89) => Control::EnemyActions,
             _ => Control::Background,
         })
     }
@@ -583,6 +610,10 @@ fn activate(state: &mut AppState, control: Control) {
             assistant.changed();
             capture(state);
         }
+        Control::EnemyActions => {
+            state.match_state.sim_runtime.toggle_enemy_actions();
+            assistant.changed();
+        }
         Control::All => assistant.toggle_markers(),
         Control::House(house) => assistant.toggle_house(house),
     }
@@ -628,7 +659,8 @@ fn draw(state: &AppState, pass: &mut WindowPass<'_>, layout: Layout, clip: Sciss
         || paint.atlas.as_ref() != Some(&atlas.bind_group)
         || paint.language != language
     {
-        let (fill, text) = panel_instances(font, assistant, layout);
+        let enemy_actions = state.match_state.sim_runtime.enemy_actions_enabled();
+        let (fill, text) = panel_instances(font, assistant, layout, enemy_actions);
         paint.pool.upload(&state.renderer.gpu, FILL_KEY, &fill);
         paint.pool.upload(&state.renderer.gpu, TEXT_KEY, &text);
         paint.layout = Some(layout);
@@ -689,6 +721,7 @@ fn panel_instances(
     font: &BitFont,
     assistant: &YuriAssistant,
     layout: Layout,
+    enemy_actions: bool,
 ) -> (Vec<SpriteInstance>, Vec<SpriteInstance>) {
     let raster = layout.raster();
     let restore = font.set_raster(raster);
@@ -779,21 +812,22 @@ fn panel_instances(
         rect([0, TITLE, WIDTH, 1], ACCENT, 0.8);
         label(&tr("VERA:YuriPanel"), 10, 7, 290, ACCENT);
         label("×", 357, 7, 20, TEXT);
-        for (at, active, key) in [
-            (10, assistant.shroud_disabled, "VERA:YuriShroud"),
-            (202, !assistant.markers_disabled, "VERA:YuriMarkers"),
+        for (x, y, width, active, key) in [
+            (10, 38, 184, assistant.shroud_disabled, "VERA:YuriShroud"),
+            (
+                202,
+                38,
+                172,
+                !assistant.markers_disabled,
+                "VERA:YuriMarkers",
+            ),
+            (10, 65, 184, assistant.intel_open, "VERA:YuriIntel"),
+            (202, 65, 172, enemy_actions, "VERA:YuriPsychicDetection"),
         ] {
-            rect(
-                [at, 38, if at == 10 { 184 } else { 172 }, 25],
-                [0.11, 0.19, 0.16],
-                0.68,
-            );
-            checkbox(&mut rect, at + 8, 44, active);
-            label(&tr(key), at + 27, 42, 137, TEXT);
+            rect([x, y, width, 25], [0.11, 0.19, 0.16], 0.68);
+            checkbox(&mut rect, x + 8, y + 6, active);
+            label(&tr(key), x + 27, y + 4, 137, TEXT);
         }
-        rect([10, 65, 184, 25], [0.11, 0.19, 0.16], 0.68);
-        checkbox(&mut rect, 18, 71, assistant.intel_open);
-        label(&tr("VERA:YuriIntel"), 37, 69, 137, TEXT);
     }
     text.extend(queue_text);
     font.set_raster(restore);

@@ -1191,6 +1191,8 @@ pub(super) fn build_ui_instances(
         &state.match_state.match_presentation.house_color_map,
         wall_ms,
         view,
+        state.match_state.sim_runtime.enemy_actions_enabled()
+            && crate::app::presentation::yuri_shroud::available(state),
         if interleave_enabled {
             Some(&mut after_entity)
         } else {
