@@ -187,6 +187,7 @@ pub(crate) struct MatchPresentationState {
     pub(crate) message_hud: crate::app::presentation::text_hud::TextHud,
     /// The timer lines' drawing tree.
     pub(crate) super_timer_hud: crate::app::presentation::text_hud::TextHud,
+    pub(crate) yuri_assistant: super::yuri_assistant::YuriAssistant,
     pub(crate) combat_lights: crate::app::presentation::combat_lights::CombatLightRuntime,
     /// The sole client owner of native GScreenClass shake offsets; input
     /// events decay it and Simulation only sends ordered axis writes.

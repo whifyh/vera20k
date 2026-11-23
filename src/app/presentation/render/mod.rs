@@ -455,7 +455,7 @@ pub(crate) fn render_game(
 
     let local_owner = preferred_local_owner_name(&state.match_state);
     let translucent_fog = state.config.translucent_fog_enabled();
-    let sandbox = state.match_state.sandbox_full_visibility;
+    let full_visibility = super::yuri_shroud::full_visibility(state);
     // Effective viewport in world pixels — zoom shrinks what's visible.
     let z = state.match_state.input.zoom_level;
     let vsw = sw / z;
@@ -574,6 +574,7 @@ pub(crate) fn render_game(
         vsh,
         bracket_palette,
         &cursor_targets,
+        full_visibility,
     );
     // The skip table the bodies just built name, before any of this picture's
     // command buffers (`PassSubmission` submits inside the draw passes).
@@ -607,7 +608,7 @@ pub(crate) fn render_game(
     // holds `&mut state.shroud_buffer`, so it keeps the field chain and views
     // the runtime directly for split borrows.
     if let Some(ref mut shroud_buf) = state.match_state.match_presentation.shroud_buffer
-        && !state.match_state.sandbox_full_visibility
+        && !full_visibility
         && let (Some(rt), Some(owner)) =
             (state.match_state.sim_runtime.presentation(), &local_owner)
     {
@@ -654,10 +655,11 @@ pub(crate) fn render_game(
 
     // One A plane feeds the world palette blitters, surface lines and A-gated
     // surface stores. Its view identity is stable until resize/map replacement;
-    // sandbox uses neutral A without rebuilding or copying the live plane.
-    let shroud = (!state.match_state.sandbox_full_visibility)
-        .then_some(state.match_state.match_presentation.shroud_buffer.as_ref())
-        .flatten();
+    // full-map presentation uses neutral A without rebuilding the live plane.
+    let shroud = super::yuri_shroud::a_plane(
+        state.match_state.match_presentation.shroud_buffer.as_ref(),
+        full_visibility,
+    );
     state
         .renderer
         .batch_renderer
@@ -772,6 +774,7 @@ pub(crate) fn render_game(
         &state.renderer,
         &mut state.match_state,
         local_owner.as_deref(),
+        full_visibility,
     );
     let after_sidebar = render_started.map(|_| Instant::now());
 
@@ -942,7 +945,7 @@ pub(crate) fn render_game(
     let effect_hidden = |x: i32, y: i32| {
         let (rx, ry) = crate::app::presentation::instances::lepton_cell(x, y);
         translucent_fog
-            && !sandbox
+            && !full_visibility
             && sim.is_some_and(|sim| {
                 crate::app::presentation::instances::translucent_fog_conceals_cell(
                     viewer,
@@ -977,7 +980,7 @@ pub(crate) fn render_game(
         presentation.line_trails.composite(
             |id| Some(sim?.projectiles().get(id)?.position()),
             |owner, coord| {
-                if !translucent_fog || sandbox {
+                if !translucent_fog || full_visibility {
                     return true;
                 }
                 let Some(sim) = sim else {
@@ -1146,6 +1149,7 @@ pub(crate) fn render_game(
         encoder,
         &composition_view,
         &draw_passes::DrawPassData {
+            full_visibility,
             cell_body_draws: &world.cell_body_draws,
             terrain: &world.terrain.normal,
             smudge: &world.smudge,
@@ -1725,6 +1729,18 @@ fn upload_to_gpu(
     }
 
     // UI overlays
+    {
+        use super::yuri_markers::{SHAPES, TEXT};
+
+        let markers = state
+            .match_state
+            .match_presentation
+            .yuri_assistant
+            .marker_instances
+            .borrow();
+        pool.upload(SHAPES, &markers.shapes);
+        pool.upload(TEXT, &markers.text);
+    }
     for (house, beacons) in ui.beacons.iter().enumerate() {
         pool.upload_page("beacons", house, beacons);
     }
@@ -1734,7 +1750,7 @@ fn upload_to_gpu(
     pool.upload("drag", &ui.drag);
     pool.upload("ground_marks", &ui.ground_marks);
     pool.upload_strokes("ground_strokes", &ui.ground_strokes);
-    pool.upload("software_cursor", &software_cursor);
+    pool.upload("software_cursor", software_cursor.as_slice());
     pool.upload("placement", &ui.placement);
     #[cfg(feature = "phobos")]
     pool.upload("placement_ghost", &ui.placement_ghost);

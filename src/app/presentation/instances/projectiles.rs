@@ -76,6 +76,7 @@ pub(crate) fn projectile_visitor<'a>(
     renderer: &'a RendererState,
     screen: &'a GameScreen,
     match_state: &'a MatchState,
+    full_visibility: bool,
     process_assets: &'a ProcessAssets,
     settings: &'a RetailOptionsProfile,
     order: &'a NativeDisplayOrder,
@@ -101,6 +102,7 @@ pub(crate) fn projectile_visitor<'a>(
     let viewer = local_owner
         .as_deref()
         .and_then(|name| sim.interner().get(name));
+    let translucent_fog = config.translucent_fog_enabled() && !full_visibility;
     let scheme_rgb = match_state
         .match_presentation
         .lighting
@@ -139,8 +141,7 @@ pub(crate) fn projectile_visitor<'a>(
         // VERA's translucent fog: enemy bullets and their trails would outline
         // an unseen firing position. Superweapon impact visuals are separate
         // effect owners and stay visible.
-        if config.translucent_fog_enabled()
-            && !match_state.sandbox_full_visibility
+        if translucent_fog
             && super::helpers::translucent_fog_conceals_bullet(
                 sim,
                 frame,

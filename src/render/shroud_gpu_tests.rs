@@ -492,8 +492,12 @@ fn production_world_a_sampling_matches_cpu_source_at_fractional_scroll_and_zoom(
                 ..Default::default()
             };
             let data = buffer(&gpu, &[instance]);
-            for disabled in [false, true] {
-                batch.bind_shroud(&gpu.device, if disabled { None } else { Some(&source) });
+            // Toggle off and on without replacing the explored A plane.
+            for disabled in [false, true, false] {
+                batch.bind_shroud(
+                    &gpu.device,
+                    crate::app::presentation::yuri_shroud::a_plane(Some(&source), disabled),
+                );
                 for route in ["batch", "tmp", "voxel"] {
                     let mut encoder = gpu.device.create_command_encoder(&Default::default());
                     clear(

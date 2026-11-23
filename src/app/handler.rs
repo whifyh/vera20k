@@ -159,6 +159,7 @@ impl App {
     /// was lost).
     pub(crate) fn release_in_game_pointer_state(match_state: &mut MatchState) {
         match_state.input.tactical_mouse.reset_on_focus_loss();
+        crate::app::presentation::yuri_assistant::cancel_pointer(match_state);
         match_state.input.selection_state.cancel_drag();
         // VERA right-click orders: a double-click cannot span a focus change.
         match_state.input.last_selection_click = None;
@@ -2216,14 +2217,16 @@ impl App {
                 if !state.match_state.paused()
                     && !crate::app::input::campaign_input::is_locked(&state.match_state) =>
             {
-                if crate::app::presentation::super_timers::wheel(
-                    &state.platform,
-                    &state.renderer,
-                    &state.frontend.screen,
-                    &mut state.match_state,
-                    &state.settings,
-                    lines,
-                ) {
+                if crate::app::presentation::yuri_assistant::wheel(state, lines)
+                    || crate::app::presentation::super_timers::wheel(
+                        &state.platform,
+                        &state.renderer,
+                        &state.frontend.screen,
+                        &mut state.match_state,
+                        &state.settings,
+                        lines,
+                    )
+                {
                     return;
                 }
                 // Optional player setting: over the battlefield the wheel
@@ -3024,6 +3027,9 @@ impl ApplicationHandler for App {
                             )
                         {
                             // Escape and Tab are the watcher's own.
+                            if code == KeyCode::Tab && pressed && !event.repeat {
+                                crate::app::presentation::yuri_assistant::capture(state);
+                            }
                         } else if matches!(
                             code,
                             KeyCode::ArrowLeft
@@ -3083,6 +3089,8 @@ impl ApplicationHandler for App {
                         state,
                         *button,
                         button_state.is_pressed(),
+                    ) && !crate::app::presentation::yuri_assistant::pointer(
+                        state, *button, button_state.is_pressed(),
                     ) && observer_mouse
                     {
                         if state.frontend.replays.playing()
@@ -3119,6 +3127,9 @@ impl ApplicationHandler for App {
                             (position.y as f32 / 30.0).clamp(-3.0, 3.0)
                         }
                     };
+                    if crate::app::presentation::yuri_assistant::wheel(state, lines) {
+                        return;
+                    }
                     if replay_observer {
                         crate::app::input::chrome_input::scroll_sidebar(
                             &state.platform,

@@ -2583,6 +2583,7 @@ impl App {
                 );
                 #[cfg(not(feature = "video"))]
                 let (hide_ui, hide_cursor) = (false, false);
+                let zoomed = state.renderer.upscale_pass.is_some();
                 let game_output = if let Some(up) = state.renderer.upscale_pass.as_ref() {
                     // The frame's rect in the window: the game draws its
                     // composition at the window's pixels with that rect's
@@ -2599,40 +2600,40 @@ impl App {
                         renderer.game_frame_texture(),
                         &output.texture,
                     );
-                    if !hide_ui {
-                        crate::app::presentation::window_ui::draw_battlefield(
-                            &state.platform,
-                            &mut state.renderer,
-                            &state.frontend.screen,
-                            &state.match_state,
-                            &state.settings,
-                            &mut encoder,
-                            &view,
-                            if hide_cursor {
-                                None
-                            } else {
-                                render_output.software_cursor
-                            },
-                        );
-                    }
                     render_output
                 } else {
                     let render_output = render::render_game(state, &mut encoder, times, cadence)?;
                     state
                         .renderer
                         .copy_game_frame_to(&mut encoder, &output.texture);
-                    if !hide_cursor {
-                        render::draw_software_cursor(
-                            &state.renderer,
-                            &state.frontend.screen,
-                            &state.match_state.match_presentation,
-                            &mut encoder,
-                            &view,
-                            render_output.software_cursor,
-                        );
-                    }
                     render_output
                 };
+                if !hide_ui {
+                    crate::app::presentation::window_ui::draw_battlefield(
+                        &state.platform,
+                        &mut state.renderer,
+                        &state.frontend.screen,
+                        &state.match_state,
+                        &state.settings,
+                        &mut encoder,
+                        &view,
+                        if zoomed && !hide_cursor {
+                            game_output.software_cursor
+                        } else {
+                            None
+                        },
+                    );
+                }
+                if !zoomed && !hide_cursor {
+                    render::draw_software_cursor(
+                        &state.renderer,
+                        &state.frontend.screen,
+                        &state.match_state.match_presentation,
+                        &mut encoder,
+                        &view,
+                        game_output.software_cursor,
+                    );
+                }
                 game_render_output = Some(game_output);
             }
             GameScreen::MissionResult { title, detail } => {

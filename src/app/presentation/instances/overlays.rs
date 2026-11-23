@@ -1273,6 +1273,7 @@ fn terrain_object_window(
 pub(crate) fn build_overlay_instances(
     config: &crate::app::config::Config,
     match_state: &MatchState,
+    full_visibility: bool,
     rules: Option<&crate::rules::ruleset::RuleSet>,
     overlay_registry: Option<&crate::rules::overlay_types::OverlayTypeRegistry>,
     sw: f32,
@@ -1303,9 +1304,7 @@ pub(crate) fn build_overlay_instances(
                     .as_deref()
                     .and_then(|name| sim.interner().get(name));
                 (
-                    viewer.filter(|_| {
-                        config.translucent_fog_enabled() && !match_state.sandbox_full_visibility
-                    }),
+                    viewer.filter(|_| config.translucent_fog_enabled() && !full_visibility),
                     Some(sim.fog()),
                     sim.session().game_options().fog_of_war,
                 )

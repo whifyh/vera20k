@@ -59,6 +59,7 @@ fn draw_placement_ghost_pass(
 /// because they're computed fresh each frame and (for the merge passes) need CPU-side
 /// depth values that match the uploaded GPU buffers.
 pub(super) struct DrawPassData<'a> {
+    pub full_visibility: bool,
     pub cell_body_draws: &'a [CellBodyDraw],
     /// The ground's instances, as uploaded to the `terrain` and `smudge`
     /// streams.
@@ -471,10 +472,14 @@ pub(super) fn dispatch_draw_passes(
             settings,
         ),
     );
+    let a_plane = crate::app::presentation::yuri_shroud::a_plane(
+        match_state.match_presentation.shroud_buffer.as_ref(),
+        data.full_visibility,
+    );
     let ground = GroundFrame {
         terrain: data.terrain,
         smudge: data.smudge,
-        a_plane: match_state.match_presentation.shroud_buffer.as_ref(),
+        a_plane,
     };
     let terrain_step = {
         let presentation = &match_state.match_presentation;
@@ -484,10 +489,7 @@ pub(super) fn dispatch_draw_passes(
             streams: TERRAIN_STREAMS.map(|stream| pool.generation(stream)),
             camera: batch.camera_uniform(),
             camera_group: batch.camera_bind_group().clone(),
-            a_plane: presentation
-                .shroud_buffer
-                .as_ref()
-                .map_or(0, |shroud| shroud.generation()),
+            a_plane: a_plane.map_or(0, |shroud| shroud.generation()),
             tactical: [tac_x, tac_y, tac_w, tac_h],
             fogged_sources: fogged_sources(presentation, batch, &data.fogged_objects.runs),
             atlases: [
@@ -1183,9 +1185,7 @@ pub(super) fn dispatch_draw_passes(
             renderer.batch_renderer.create_frame_world_cameras(
                 renderer.gpu.device(),
                 renderer.batch_renderer.camera_uniform().zoom,
-                (!match_state.sandbox_full_visibility)
-                    .then_some(match_state.match_presentation.shroud_buffer.as_ref())
-                    .flatten(),
+                a_plane,
             )
         });
     let mut pass = begin_main_load_pass(encoder, view, frame_depth);
@@ -1212,6 +1212,23 @@ pub(super) fn dispatch_draw_passes(
         match_state,
     )
     .is_none();
+    if text_in_frame && !replay_hide_ui {
+        use crate::app::presentation::yuri_markers::{SHAPES, TEXT};
+        draw_pooled_ui_passthrough(
+            &mut pass,
+            &renderer.batch_renderer,
+            pool,
+            match_state.match_presentation.selection_overlay.as_ref().map(|overlay| overlay.white_texture()),
+            SHAPES,
+        );
+        draw_pooled_ui_passthrough(
+            &mut pass,
+            &renderer.batch_renderer,
+            pool,
+            Some(renderer.bit_font.atlas()),
+            TEXT,
+        );
+    }
     // --- Step 10.6: timer lines ---
     // TacticalClass::Draw's Scenario, Super and blackout timers
     // (`0x006D4941..0x006D4B25`) follow the sparkles: black boxes, then text,
@@ -1591,7 +1608,7 @@ pub(super) fn dispatch_draw_passes(
     // Active YR ScreenCaptureCommandClass::Execute (0x00537BC0) hides
     // WWMouse while copying the already-presented client. This frame keeps
     // every completed UI/sidebar surface and no cursor: the cursor goes over
-    // its copies (`draw_software_cursor`, `window_ui::draw_battlefield`).
+    // its window copy (`window_ui::draw_battlefield`).
     drop(pass);
     renderer
         .retail_screenshot_frame_cache

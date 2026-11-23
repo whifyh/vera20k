@@ -664,6 +664,7 @@ pub(crate) fn build_unit_instances(
         renderer,
         frontend,
         match_state,
+        match_state.sandbox_full_visibility,
         rules,
         process_assets,
         settings,
@@ -685,6 +686,7 @@ pub(crate) fn unit_visitor<'a>(
     renderer: &'a RendererState,
     frontend: &'a FrontendState,
     match_state: &'a MatchState,
+    full_visibility: bool,
     rules: Option<&'a crate::rules::ruleset::RuleSet>,
     process_assets: &'a ProcessAssets,
     settings: &'a RetailOptionsProfile,
@@ -724,7 +726,6 @@ pub(crate) fn unit_visitor<'a>(
     );
     let local_owner = crate::app::input::commands::preferred_local_owner_name(match_state);
     let local_owner_id = local_owner.as_deref().and_then(|o| sim.interner().get(o));
-    let ignore_visibility = match_state.sandbox_full_visibility;
     let art_reg: Option<&crate::rules::art_data::ArtRegistry> = rules.map(|rules| rules.art());
     // VERA-only, experimental (docs/en/picture-model-art.md): the rules when a
     // type declares a model, else None and no draw looks for one.
@@ -832,7 +833,7 @@ pub(crate) fn unit_visitor<'a>(
                     object_type,
                     (carried.is_none() && entity.is_voxel()).then_some(motion),
                     || {
-                        ignore_visibility
+                        full_visibility
                             || local_owner_id.is_none_or(|viewer| {
                                 super::helpers::cell_revealed(
                                     sim.fog(),
@@ -928,7 +929,7 @@ pub(crate) fn unit_visitor<'a>(
                         entity,
                         local_owner_id,
                         sim.fog(),
-                        ignore_visibility,
+                        full_visibility,
                         sim.session().binary_frame(),
                         house_color_to_remap_row(hc),
                         observer,

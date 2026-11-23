@@ -506,6 +506,7 @@ impl TacticalCaptureSession {
         diag: &DiagnosticsState,
         match_state: &MatchState,
         gpu: &crate::render::gpu::GpuContext,
+        full_visibility: bool,
         output: &GameRenderOutput,
     ) -> Result<()> {
         let profile = &self
@@ -551,7 +552,7 @@ impl TacticalCaptureSession {
         let terrain_render: Vec<_> = profile
             .terrain_cells()
             .iter()
-            .map(|&[rx, ry]| terrain_render_observation(match_state, gpu, rx, ry))
+            .map(|&[rx, ry]| terrain_render_observation(match_state, gpu, full_visibility, rx, ry))
             .collect();
         let map = self.map_state_mut()?;
         if let Some(effects) = electric {

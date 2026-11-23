@@ -235,6 +235,7 @@ pub(super) fn build_world_instances(
     sh: f32,
     bracket_palette: Option<[u16; 2]>,
     cursor: &crate::app::input::cursor::CursorTargets,
+    full_visibility: bool,
 ) -> WorldInstances {
     let hover = cursor.hover;
     let terrain_started = Instant::now();
@@ -317,6 +318,7 @@ pub(super) fn build_world_instances(
     instances::build_overlay_instances(
         config,
         match_state,
+        full_visibility,
         crate::app::shell_rules::active_rules(rules_source, shell_rules, &match_state.sim_runtime),
         crate::app::shell_rules::active_overlays(shell_rules, &match_state.sim_runtime),
         sw,
@@ -341,6 +343,7 @@ pub(super) fn build_world_instances(
         renderer,
         frontend,
         match_state,
+        full_visibility,
         crate::app::shell_rules::active_rules(rules_source, shell_rules, &match_state.sim_runtime),
         crate::app::shell_rules::active_overlays(shell_rules, &match_state.sim_runtime),
         settings,
@@ -378,6 +381,7 @@ pub(super) fn build_world_instances(
             renderer,
             frontend,
             match_state,
+            full_visibility,
             crate::app::shell_rules::active_rules(
                 rules_source,
                 shell_rules,
@@ -392,6 +396,7 @@ pub(super) fn build_world_instances(
             renderer,
             frontend,
             match_state,
+            full_visibility,
             crate::app::shell_rules::active_rules(
                 rules_source,
                 shell_rules,
@@ -419,6 +424,7 @@ pub(super) fn build_world_instances(
             renderer,
             &frontend.screen,
             match_state,
+            full_visibility,
             process_assets,
             settings,
             display_order,
@@ -610,6 +616,7 @@ pub(super) fn build_world_instances(
         renderer,
         frontend,
         match_state,
+        full_visibility,
         crate::app::shell_rules::active_rules(rules_source, shell_rules, &match_state.sim_runtime),
         settings,
         local_owner.as_deref(),
@@ -658,7 +665,7 @@ pub(super) fn build_world_instances(
                         camera: [match_state.input.camera_x, match_state.input.camera_y],
                         size: [sw, sh],
                         zoom: match_state.input.zoom_level,
-                        ignore_visibility: match_state.sandbox_full_visibility,
+                        ignore_visibility: full_visibility,
                     },
                     settings.health_bars(),
                 );
@@ -743,7 +750,7 @@ pub(super) fn build_world_instances(
                                 camera: [match_state.input.camera_x, match_state.input.camera_y],
                                 size: [sw, sh],
                                 zoom: match_state.input.zoom_level,
-                                ignore_visibility: match_state.sandbox_full_visibility,
+                                ignore_visibility: full_visibility,
                             },
                             true,
                         );
@@ -807,7 +814,7 @@ pub(super) fn build_world_instances(
         match_state.sim_runtime.frame(),
     ) {
         let sim = &rt.simulation;
-        if let Some(viewer) = instances::translucent_fog_viewer(config, match_state, sim) {
+        if !full_visibility && let Some(viewer) = instances::translucent_fog_viewer(config, match_state, sim) {
             let rules = &rt.resources.rules;
             let fog_of_war = sim.session().game_options().fog_of_war;
             let concealed = |entity: &crate::app::presentation::frame::ObjectRecord| {
@@ -899,12 +906,16 @@ pub(super) fn build_world_instances(
             &rt.simulation,
         );
     }
+    crate::app::presentation::yuri_markers::build(
+        platform, renderer, &frontend.screen, match_state, strings, settings, &planned_objects, full_visibility,
+    );
     let mut object_layers = super::draw_plan_lowering::lower_object_instances(planned_objects);
     let mut fogged_objects = instances::build_fogged_instances(
         platform,
         renderer,
         &frontend.screen,
         match_state,
+        full_visibility,
         settings,
         config.high_terrain_building_lift(),
     );
@@ -936,6 +947,7 @@ pub(super) fn build_world_instances(
     let mut pixel_fx = std::mem::take(&mut match_state.match_presentation.pixel_fx);
     let cell_sparkles: Vec<SpriteInstance> = build_pixel_fx_sparkle_instances(
         match_state,
+        full_visibility,
         crate::app::shell_rules::active_overlays(shell_rules, &match_state.sim_runtime),
         &mut pixel_fx,
         sw,
@@ -986,7 +998,7 @@ pub(super) fn build_world_instances(
                     camera: [match_state.input.camera_x, match_state.input.camera_y],
                     size: [sw, sh],
                     zoom: match_state.input.zoom_level,
-                    ignore_visibility: match_state.sandbox_full_visibility,
+                    ignore_visibility: full_visibility,
                 },
             };
             crate::app::ui_modules::field::build(ui, &view, &renderer.bit_font)
@@ -1029,6 +1041,7 @@ fn pixel_fx_enabled_for_detail_level(detail_level: u32) -> bool {
 
 fn build_pixel_fx_sparkle_instances(
     match_state: &MatchState,
+    full_visibility: bool,
     overlay_registry: Option<&crate::rules::overlay_types::OverlayTypeRegistry>,
     cells: &mut crate::render::pixel_fx_sparkles::PixelFxCells,
     sw: f32,
@@ -1073,7 +1086,7 @@ fn build_pixel_fx_sparkle_instances(
         );
 
     let local_owner_name = crate::app::input::commands::preferred_local_owner_name(match_state);
-    let local_owner_id = match (match_state.sandbox_full_visibility, &local_owner_name) {
+    let local_owner_id = match (full_visibility, &local_owner_name) {
         (false, Some(owner)) => sim.interner().get(owner),
         _ => None,
     };
@@ -1082,7 +1095,7 @@ fn build_pixel_fx_sparkle_instances(
         wall_ms: crate::app::match_runtime::frame_pacer::wall_clock_ms() as u32,
         enable_extra_animations,
         local_owner_id,
-        sandbox_full_visibility: match_state.sandbox_full_visibility,
+        sandbox_full_visibility: full_visibility,
         resolved_terrain: resolved,
         overlays,
         overlay_registry,
@@ -1307,8 +1320,8 @@ pub(super) fn update_minimap(
     renderer: &RendererState,
     match_state: &mut MatchState,
     local_owner: Option<&str>,
+    full_visibility: bool,
 ) {
-    let full_visibility = match_state.sandbox_full_visibility;
     let beacon_draws = crate::app::match_runtime::beacons::draws(match_state);
     let presentation = &mut match_state.match_presentation;
     if let (Some(minimap), Some(runtime), Some(frame)) = (

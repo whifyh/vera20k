@@ -1087,7 +1087,12 @@ impl TacticalCaptureSession {
     ) -> Result<bool> {
         self.render_frames = self.render_frames.saturating_add(1);
         if self.request.map_profile().is_some() {
-            self.observe_map_draw(diag, match_state, &renderer.gpu, output)?;
+            let full_visibility = crate::app::presentation::yuri_shroud::full_visibility_for(
+                platform,
+                &frontend.screen,
+                match_state,
+            );
+            self.observe_map_draw(diag, match_state, &renderer.gpu, full_visibility, output)?;
         }
         if !self.controller.initialized() {
             return Ok(false);

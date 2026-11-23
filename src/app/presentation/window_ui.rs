@@ -20,8 +20,8 @@
 //!
 //! The screenshot key's copy of the previous frame (`render::screenshot`)
 //! takes this frame's draws here, all but the cursor's
-//! ([`WindowUi::draw_screenshot_text`]). Outside a zoomed match, at the
-//! Normal Sidebar size, the frame is the window and everything stays in it.
+//! ([`WindowUi::draw_screenshot_text`]). The assistant uses window pixels at
+//! every zoom, sharing the software cursor's final pass.
 
 use crate::app::input::state::MatchInputState;
 use crate::app::match_runtime::state::MatchState;
@@ -341,9 +341,12 @@ pub(crate) fn draw_battlefield(
     view: &wgpu::TextureView,
     software_cursor: Option<crate::app::presentation::ui_overlays::SoftwareCursorDraw>,
 ) {
-    let Some(zoom) = zoom_raster(renderer, screen, &match_state.input) else {
+    let zoom = zoom_raster(renderer, screen, &match_state.input);
+    if zoom.is_none()
+        && !super::yuri_assistant::visible(platform, renderer, screen, match_state, settings)
+    {
         return;
-    };
+    }
     let pool = &renderer.instance_pool;
     let white = match_state
         .match_presentation
@@ -358,7 +361,7 @@ pub(crate) fn draw_battlefield(
         }
     };
     let mut pass = renderer.window_ui.begin_pass(renderer, encoder, view);
-    if battlefield_raster(renderer, screen, match_state).is_some() {
+    if let Some(zoom) = zoom.filter(|_| battlefield_raster(renderer, screen, match_state).is_some()) {
         use crate::app::presentation::sidebar_surface::{self, ColumnText};
         // The sidebar column's text, where its copy would resample it, over
         // the copy within the column; the timers keep to the
@@ -392,6 +395,8 @@ pub(crate) fn draw_battlefield(
                 settings,
             ),
         );
+        layer(&mut pass, white, super::yuri_markers::SHAPES, tactical);
+        layer(&mut pass, Some(atlas), super::yuri_markers::TEXT, tactical);
         layer(&mut pass, white, "super_timer_fill", tactical);
         layer(&mut pass, Some(atlas), "super_timer_text", tactical);
         for (texture, key) in [
@@ -412,6 +417,7 @@ pub(crate) fn draw_battlefield(
             pass.draw(atlas, buffer, *count, *scissor);
         }
     }
+    super::yuri_assistant::draw_panel(platform, renderer, screen, match_state, settings, &mut pass);
     if let (Some(texture), Some((buffer, count))) = (
         software_cursor.and_then(|draw| {
             crate::app::presentation::ui_overlays::software_cursor_texture(

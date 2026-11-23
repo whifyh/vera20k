@@ -3954,6 +3954,7 @@ fn finish_simulation_frame(
             crate::app::input::auto_repair::frame_pass(&mut state.match_state, &state.settings);
             // VERA primary rotation: the factory groups' turns.
             crate::app::input::primary_rotation::frame_pass(&mut state.match_state);
+            crate::app::presentation::yuri_assistant::capture(state);
         }
         // Black-cell census, on a schedule rather than a keypress: nobody hits a debug key
         // at the exact moment they notice the artifact. Spread-out ticks give a time series,

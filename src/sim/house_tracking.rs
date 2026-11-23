@@ -953,8 +953,8 @@ impl HouseTracking {
         self.infantry
     }
 
-    /// `HouseClass+0x158`.
-    pub(crate) const fn resource_gatherers(&self) -> i32 {
+    /// The House's tracked resource gatherer count (`HouseClass+0x158`).
+    pub const fn resource_gatherers(&self) -> i32 {
         self.resource_gatherers
     }
 

@@ -118,6 +118,7 @@ pub(crate) fn shp_inputs<'a>(
     renderer: &'a RendererState,
     frontend: &'a FrontendState,
     match_state: &'a MatchState,
+    full_visibility: bool,
     rules: Option<&'a crate::rules::ruleset::RuleSet>,
     process_assets: &'a ProcessAssets,
     settings: &RetailOptionsProfile,
@@ -163,7 +164,7 @@ pub(crate) fn shp_inputs<'a>(
         building_viewport,
         axis: depth_axis(&match_state.match_presentation),
         local_owner,
-        ignore_visibility: match_state.sandbox_full_visibility,
+        ignore_visibility: full_visibility,
         lighting: presentation.lighting.grid(),
         house_colors: presentation.effective_house_color_map(),
         building_zshape: presentation
@@ -2379,6 +2380,7 @@ pub(crate) fn build_building_anim_instances(
     renderer: &RendererState,
     frontend: &FrontendState,
     match_state: &MatchState,
+    full_visibility: bool,
     rules: Option<&crate::rules::ruleset::RuleSet>,
     admission: super::helpers::TacticalAdmission,
     objects: &mut PlannedObjects,
@@ -2404,7 +2406,7 @@ pub(crate) fn build_building_anim_instances(
         .resolved_terrain()
         .map(crate::map::resolved_terrain::NativeCellQuery::isolated);
     let shrouded = |cell| {
-        !match_state.sandbox_full_visibility
+        !full_visibility
             && local_owner_id
                 .zip(cells.as_ref())
                 .is_some_and(|(viewer, cells)| {

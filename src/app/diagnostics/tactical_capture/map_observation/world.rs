@@ -641,6 +641,7 @@ pub(super) struct MapFrameObservation {
 pub(super) fn terrain_render_observation(
     match_state: &MatchState,
     gpu: &crate::render::gpu::GpuContext,
+    full_visibility: bool,
     rx: u16,
     ry: u16,
 ) -> Value {
@@ -676,9 +677,10 @@ pub(super) fn terrain_render_observation(
         ]
     });
     let camera = [match_state.input.camera_x, match_state.input.camera_y];
-    let a_source = (!match_state.sandbox_full_visibility)
-        .then_some(presentation.shroud_buffer.as_ref())
-        .flatten();
+    let a_source = crate::app::presentation::yuri_shroud::a_plane(
+        presentation.shroud_buffer.as_ref(),
+        full_visibility,
+    );
     let a_center = center.and_then(|point| {
         a_source?.read_world(
             gpu.device(),

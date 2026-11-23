@@ -32,6 +32,7 @@ pub(crate) fn build_fogged_instances(
     renderer: &RendererState,
     screen: &GameScreen,
     match_state: &MatchState,
+    full_visibility: bool,
     settings: &RetailOptionsProfile,
     high_terrain: HighTerrainLift,
 ) -> ObjectLayerPass {
@@ -41,7 +42,7 @@ pub(crate) fn build_fogged_instances(
     ) else {
         return ObjectLayerPass::default();
     };
-    if match_state.sandbox_full_visibility {
+    if full_visibility {
         return ObjectLayerPass::default();
     }
     let sim = &runtime.simulation;
