@@ -119,7 +119,7 @@ pub(crate) struct SimHost {
     /// ([`Self::show_status_rows`]); off, the capture skips them.
     status_rows: bool,
     /// Battlefield Assist's match-local request for enemy action lines.
-    enemy_actions: bool,
+    enemy_actions: std::collections::HashSet<crate::sim::intern::InternedId>,
     /// Global B04474 and its comparison timer (`FrameChecksumState`):
     /// process state that launch and load retain, written and compared only
     /// inside a multiplayer tick.
@@ -415,7 +415,7 @@ impl SimHost {
                 runtime,
                 &self.sidebar_types,
                 self.status_rows,
-                self.enemy_actions,
+                &self.enemy_actions,
             ));
             let mut costs = self.snapshot_costs.get();
             costs.capture += started.elapsed();
@@ -454,11 +454,17 @@ impl SimHost {
     }
 
     pub(crate) fn enemy_actions_enabled(&self) -> bool {
-        self.enemy_actions
+        !self.enemy_actions.is_empty()
     }
 
-    pub(crate) fn toggle_enemy_actions(&mut self) {
-        self.enemy_actions = !self.enemy_actions;
+    pub(crate) fn shows_enemy_actions(&self, house: crate::sim::intern::InternedId) -> bool {
+        self.enemy_actions.contains(&house)
+    }
+
+    pub(crate) fn toggle_enemy_actions_for(&mut self, house: crate::sim::intern::InternedId) {
+        if !self.enemy_actions.remove(&house) {
+            self.enemy_actions.insert(house);
+        }
         if !self.lent {
             self.forget_frame();
         }
@@ -517,7 +523,7 @@ impl SimHost {
         self.runtime = runtime;
         self.forget_frame();
         self.sidebar_types = SidebarTypes::default();
-        self.enemy_actions = false;
+        self.enemy_actions.clear();
         self.spare = None;
         // The first copy of the world is a whole one, tens of milliseconds
         // at 20,000 objects. Taken while the scenario loads, the first lent
@@ -538,7 +544,7 @@ impl SimHost {
         self.lend_cost = None;
         self.forget_frame();
         self.sidebar_types = SidebarTypes::default();
-        self.enemy_actions = false;
+        self.enemy_actions.clear();
         self.spare = None;
         self.runtime.take()
     }

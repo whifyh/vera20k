@@ -1239,7 +1239,7 @@ impl PresentationFrame {
         sidebar_types: &crate::app::sidebar_projection::SidebarTypes,
         status_rows: bool,
     ) -> Self {
-        Self::capture_with_enemy_actions(runtime, sidebar_types, status_rows, false)
+        Self::capture_with_enemy_actions(runtime, sidebar_types, status_rows, &Default::default())
     }
 
     /// Capture the local player's object records and sidebar answers from
@@ -1248,7 +1248,7 @@ impl PresentationFrame {
         runtime: &SimRuntime,
         sidebar_types: &crate::app::sidebar_projection::SidebarTypes,
         status_rows: bool,
-        enemy_actions: bool,
+        enemy_actions: &std::collections::HashSet<InternedId>,
     ) -> Self {
         let sim = &runtime.simulation;
         let observer_id = sim.session().current_house();
@@ -1282,9 +1282,9 @@ impl PresentationFrame {
                     .par_map(|_, entity| ObjectRecord::capture(entity, &at));
             },
             || {
-                if let Some(viewer) = observer_id.filter(|_| enemy_actions) {
+                if !enemy_actions.is_empty() {
                     enemy_action_lines =
-                        super::yuri_assistant::capture_enemy_action_lines(&at, viewer);
+                        super::yuri_assistant::capture_enemy_action_lines(&at, enemy_actions);
                 }
                 scene = Some(crate::app::presentation::frame_scene::SceneFrame::capture(
                     &at,
