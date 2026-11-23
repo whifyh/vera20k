@@ -1,0 +1,533 @@
+//! Offline Battlefield Assist switches and temporary ownership records.
+
+use std::collections::BTreeMap;
+use std::hash::{Hash, Hasher};
+
+use crate::map::entities::EntityCategory;
+use crate::rules::overlay_types::OverlayTypeRegistry;
+use crate::rules::ruleset::RuleSet;
+use crate::sim::game_entity::GameEntity;
+use crate::sim::intern::InternedId;
+use crate::util::state_hasher::StateHasher;
+
+use super::{FrameEffects, Simulation};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum BattlefieldAssistAction {
+    SetForce(bool),
+    SetBorrow(bool),
+    ToggleUnit { id: u64, returning: bool },
+    ToggleBuilding { id: u64, returning: bool },
+    ReturnAll,
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum LoanTransfer {
+    Borrow,
+    Return { borrower: InternedId },
+}
+
+#[derive(Debug, Clone, Copy, Default, Hash, serde::Serialize, serde::Deserialize)]
+struct Switches {
+    force: bool,
+    borrow: bool,
+}
+
+#[derive(Debug, Clone, Default, Hash, serde::Serialize, serde::Deserialize)]
+pub(crate) struct BattlefieldAssist {
+    /// The current campaign or skirmish House enables its own controls.
+    switches: BTreeMap<i8, Switches>,
+    /// Borrower House -> stable object ID -> original House. Every ownership
+    /// store and object retirement updates this table with its actual subject.
+    loans: BTreeMap<InternedId, BTreeMap<u64, InternedId>>,
+}
+
+impl BattlefieldAssist {
+    pub(in crate::sim::world) fn has_control_settings(&self) -> bool {
+        !self.switches.is_empty()
+    }
+
+    pub(in crate::sim::world) fn force(&self, source: i8) -> bool {
+        self.switches.get(&source).is_some_and(|switches| switches.force)
+    }
+
+    pub(in crate::sim::world) fn borrow(&self, source: i8) -> bool {
+        self.switches.get(&source).is_some_and(|switches| switches.borrow)
+    }
+
+    pub(super) fn has_live_loan_from(&self, entities: &crate::sim::entity_store::EntityStore, original: InternedId) -> bool {
+        self.loans.values().any(|loans| {
+            loans.iter().any(|(&id, &donor)| {
+                donor == original && entities.get(id).is_some_and(live_loan_subject)
+            })
+        })
+    }
+
+    fn forget_loan(&mut self, borrower: InternedId, id: u64) -> Option<InternedId> {
+        let loans = self.loans.get_mut(&borrower)?;
+        let original = loans.remove(&id);
+        if loans.is_empty() {
+            self.loans.remove(&borrower);
+        }
+        original
+    }
+}
+
+pub(super) fn battlefield_assist_mode(session: &crate::sim::scenario_session::ScenarioSession) -> bool {
+    use crate::sim::scenario_session::ScenarioGameMode::{Campaign, Skirmish};
+    !session.execution_topology().is_lockstep() && matches!(session.game_mode(), Campaign | Skirmish)
+}
+
+impl Simulation {
+    pub(in crate::sim::world) fn battlefield_assist_mode(&self) -> bool {
+        battlefield_assist_mode(&self.session)
+    }
+
+    pub fn battlefield_assist_force(&self, source: i8) -> bool {
+        self.session.battlefield_assist.force(source)
+    }
+
+    pub fn battlefield_assist_borrow(&self, source: i8) -> bool {
+        self.session.battlefield_assist.borrow(source)
+    }
+
+    pub fn battlefield_assist_has_loans(&self) -> bool {
+        !self.session.battlefield_assist.loans.is_empty()
+    }
+
+    pub fn battlefield_assist_loan_count(&self, house: InternedId) -> usize {
+        self.session.battlefield_assist
+            .loans
+            .get(&house)
+            .map_or(0, BTreeMap::len)
+    }
+
+    pub fn battlefield_assist_is_borrowed(&self, id: u64, house: InternedId) -> bool {
+        self.session.battlefield_assist
+            .loans
+            .get(&house)
+            .is_some_and(|loans| loans.contains_key(&id))
+    }
+
+    pub(in crate::sim::world) fn apply_battlefield_assist(
+        &mut self,
+        source: i8,
+        house: InternedId,
+        action: BattlefieldAssistAction,
+        rules: &RuleSet,
+        registry: Option<&OverlayTypeRegistry>,
+        effects: &mut FrameEffects<'_>,
+    ) -> bool {
+        let applied = match action {
+            BattlefieldAssistAction::SetForce(on) | BattlefieldAssistAction::SetBorrow(on) => {
+                let switches = self.session.battlefield_assist.switches.entry(source).or_default();
+                let was = if matches!(action, BattlefieldAssistAction::SetForce(_)) {
+                    std::mem::replace(&mut switches.force, on)
+                } else {
+                    std::mem::replace(&mut switches.borrow, on)
+                };
+                if !switches.force && !switches.borrow {
+                    self.session.battlefield_assist.switches.remove(&source);
+                }
+                was != on
+            }
+            BattlefieldAssistAction::ToggleUnit { id, returning }
+            | BattlefieldAssistAction::ToggleBuilding { id, returning } => {
+                if !self.battlefield_assist_borrow(source) {
+                    return false;
+                }
+                let Some(entity) = self.substrate.entities.get(id).filter(|entity| {
+                    live_loan_subject(entity)
+                        && !entity.in_limbo()
+                        && (entity.category() == EntityCategory::Structure)
+                            == matches!(action, BattlefieldAssistAction::ToggleBuilding { .. })
+                }) else {
+                    return false;
+                };
+                if returning {
+                    self.return_battlefield_loan(house, id, rules, registry, effects)
+                } else if entity.owner() == house || !self.battlefield_assist_can_see(house, entity)
+                {
+                    false
+                } else {
+                    self.change_owner_impl(
+                        id,
+                        house,
+                        rules,
+                        registry,
+                        effects,
+                        false,
+                    Some(LoanTransfer::Borrow),
+                    );
+                    self.substrate
+                        .entities
+                        .get(id)
+                        .is_some_and(|entity| entity.owner() == house)
+                }
+            }
+            BattlefieldAssistAction::ReturnAll => {
+                let Some(loans) = self.session.battlefield_assist.loans.get(&house) else {
+                    return false;
+                };
+                let mut pending: Vec<_> = loans
+                    .keys()
+                    .map(|&id| {
+                        let structure =
+                            self.substrate.entities.get(id).is_some_and(|entity| {
+                                entity.category() == EntityCategory::Structure
+                            });
+                        (!structure, id)
+                    })
+                    .collect();
+                // Buildings go first so their return can keep compatible
+                // aircraft or other docked loans attached.
+                pending.sort_unstable();
+                let mut applied = false;
+                for (_, id) in pending {
+                    applied |= self.return_battlefield_loan(house, id, rules, registry, effects);
+                }
+                applied
+            }
+        };
+        if applied {
+            self.note_revision();
+        }
+        applied
+    }
+
+    fn return_battlefield_loan(
+        &mut self,
+        borrower: InternedId,
+        id: u64,
+        rules: &RuleSet,
+        registry: Option<&OverlayTypeRegistry>,
+        effects: &mut FrameEffects<'_>,
+    ) -> bool {
+        let Some(&original) = self.session
+            .battlefield_assist
+            .loans
+            .get(&borrower)
+            .and_then(|loans| loans.get(&id))
+        else {
+            return false;
+        };
+        if !self
+            .substrate
+            .entities
+            .get(id)
+            .is_some_and(|entity| entity.owner() == borrower && live_loan_subject(entity))
+        {
+            self.session.battlefield_assist.forget_loan(borrower, id);
+            return true;
+        }
+        self.change_owner_impl(
+            id,
+            original,
+            rules,
+            registry,
+            effects,
+            false,
+            Some(LoanTransfer::Return { borrower }),
+        );
+        !self.battlefield_assist_is_borrowed(id, borrower)
+    }
+
+    /// The synchronized source's visibility, independent of the client
+    /// viewing the frame and display-only shroud toggles.
+    fn battlefield_assist_can_see(&self, viewer: InternedId, entity: &GameEntity) -> bool {
+        let allied = |a, b| self.house_alliances.is_allied(&self.interner, a, b);
+        let owner = entity.owner();
+        let in_sight = allied(viewer, owner)
+            || self.fog.shows_objects_to(
+                viewer,
+                entity.position.rx(),
+                entity.position.ry(),
+                self.session.game_options().fog_of_war,
+                self.map.resolved_terrain.as_ref(),
+            );
+        in_sight
+            && (!entity
+                .cloak
+                .as_ref()
+                .is_some_and(|cloak| cloak.is_fully_cloaked())
+                || allied(viewer, owner) && allied(owner, viewer)
+                || self.fog.senses_object_for_house(viewer, entity))
+    }
+
+    /// On return the stock follow/dock callbacks may only take objects also on
+    /// loan to the present owner and headed back to this same House. Otherwise
+    /// handing back an airfield could give away an unborrowed aircraft.
+    pub(super) fn battlefield_assist_can_return_with(
+        &self,
+        id: u64,
+        borrower: InternedId,
+        original: InternedId,
+    ) -> bool {
+        self.session.battlefield_assist
+            .loans
+            .get(&borrower)
+            .and_then(|loans| loans.get(&id))
+            == Some(&original)
+            && self
+                .substrate
+                .entities
+                .get(id)
+                .is_some_and(|entity| entity.owner() == borrower && live_loan_subject(entity))
+    }
+
+    pub(super) fn battlefield_assist_owner_changed(
+        &mut self,
+        id: u64,
+        old_owner: InternedId,
+        new_owner: InternedId,
+        transfer: Option<LoanTransfer>,
+    ) {
+        let previous_original = self.session.battlefield_assist.forget_loan(old_owner, id);
+        let original = previous_original.unwrap_or(old_owner);
+        if matches!(transfer, Some(LoanTransfer::Borrow))
+            && original != new_owner
+            && self
+                .substrate
+                .entities
+                .get(id)
+                .is_some_and(live_loan_subject)
+        {
+            self.session.battlefield_assist
+                .loans
+                .entry(new_owner)
+                .or_default()
+                .insert(id, original);
+        }
+    }
+
+    pub(super) fn forget_battlefield_assist_loan(&mut self, id: u64) {
+        if self.battlefield_assist_has_loans()
+            && let Some(entity) = self.substrate.entities.get(id)
+        {
+            self.session.battlefield_assist.forget_loan(entity.owner(), id);
+        }
+    }
+
+    /// Native deploy/repack replaces a Techno with a new incarnation.
+    /// Carry an outstanding loan through the same successful hand-off.
+    pub(super) fn move_battlefield_assist_loan(&mut self, source: u64, destination: u64) {
+        if self.battlefield_assist_has_loans()
+            && let Some(borrower) = self.substrate.entities.get(source).map(GameEntity::owner)
+            && self
+                .substrate
+                .entities
+                .get(destination)
+                .is_some_and(|entity| entity.owner() == borrower && live_loan_subject(entity))
+            && let Some(loans) = self.session.battlefield_assist.loans.get_mut(&borrower)
+            && let Some(original) = loans.remove(&source)
+        {
+            loans.insert(destination, original);
+        }
+    }
+
+    pub(crate) fn battlefield_assist_state_for_save(&self) -> Option<&BattlefieldAssist> {
+        (self.session.battlefield_assist.has_control_settings() || self.battlefield_assist_has_loans())
+            .then_some(&self.session.battlefield_assist)
+    }
+
+    pub(crate) fn restore_battlefield_assist(&mut self, mut assist: BattlefieldAssist) {
+        if !self.battlefield_assist_mode() {
+            return;
+        }
+        assist.switches.retain(|&source, switches| {
+            (switches.force || switches.borrow) && super::world_commands::command_sender_owner(&self.session, &self.houses, source).is_some()
+        });
+        assist.loans.retain(|borrower, loans| {
+            if !self.houses.contains_key(borrower) || self.interner.try_resolve(*borrower).is_none()
+            {
+                return false;
+            }
+            loans.retain(|&id, original| {
+                *original != *borrower
+                    && self.houses.contains_key(original)
+                    && self.interner.try_resolve(*original).is_some()
+                    && self.substrate.entities.get(id).is_some_and(|entity| {
+                        entity.owner() == *borrower && live_loan_subject(entity)
+                    })
+            });
+            !loans.is_empty()
+        });
+        self.session.battlefield_assist = assist;
+    }
+
+    pub(crate) fn battlefield_assist_digest(&self) -> Option<u64> {
+        let assist = self.battlefield_assist_state_for_save()?;
+        let mut hasher = StateHasher::new();
+        b"battlefield-assist-v1".hash(&mut hasher);
+        assist.hash(&mut hasher);
+        Some(hasher.finish())
+    }
+}
+
+fn live_loan_subject(entity: &GameEntity) -> bool {
+    entity.is_object_alive()
+        && entity.is_alive()
+        && !entity.crash.is_crashing()
+        && !entity.sinking.is_active()
+}
+
+#[cfg(all(test, tests_sim_world_a_b))]
+mod tests {
+    use super::*;
+    use crate::rules::ini_parser::IniFile;
+    use crate::sim::command::{BattlefieldAssistRecord, Command};
+    use crate::sim::house_state::HouseState;
+    use crate::sim::snapshot::GameSnapshot;
+    use BattlefieldAssistAction::{ReturnAll, SetBorrow, ToggleBuilding, ToggleUnit};
+
+    fn scenario() -> (Simulation, RuleSet, [InternedId; 3]) {
+        let rules = RuleSet::from_ini_with_fixed_art_for_test(
+            &IniFile::from_str(
+                "[VehicleTypes]\n0=TANK\n[TANK]\nStrength=100\nSpeed=6\n\
+                 [BuildingTypes]\n0=PLANT\n[PLANT]\nStrength=200\nPower=25\n",
+            ),
+            &IniFile::from_str("[PLANT]\nFoundation=1x1\n"),
+        )
+        .unwrap();
+        let mut sim = Simulation::with_seed(17);
+        let houses = ["Local", "Enemy", "Rival"].map(|name| sim.intern(name));
+        for (index, id) in houses.into_iter().enumerate() {
+            sim.register_house(HouseState::new(id, index as u8, None, index == 0, 0, 10));
+        }
+        sim.session.set_current_house_for_test(Some(houses[0]));
+        (sim, rules, houses)
+    }
+
+    fn apply(sim: &mut Simulation, rules: &RuleSet, action: BattlefieldAssistAction) -> bool {
+        let record = BattlefieldAssistRecord::encode(0, 0, action).unwrap();
+        sim.apply_command_with_overlays(
+            crate::sim::command::CommandSender::Player(Some(0)),
+            "Local",
+            &Command::SynchronizedRecord { record },
+            rules,
+            Some(rules.overlay_registry()),
+            &mut FrameEffects::default(),
+        ).is_ok()
+    }
+
+    #[test]
+    fn borrowing_and_returning_followers_preserves_the_players_unborrowed_unit() {
+        let (mut sim, rules, [local, enemy, _]) = scenario();
+        let lead = sim
+            .spawn_object("TANK", "Enemy", 10, 10, 0, &rules)
+            .unwrap();
+        let follower = sim
+            .spawn_object("TANK", "Enemy", 11, 10, 0, &rules)
+            .unwrap();
+        let own = sim
+            .spawn_object("TANK", "Local", 20, 20, 0, &rules)
+            .unwrap();
+        sim.substrate
+            .entities
+            .get_mut(lead)
+            .unwrap()
+            .set_unit_follower(Some(follower));
+        sim.substrate
+            .entities
+            .get_mut(follower)
+            .unwrap()
+            .set_unit_follower(Some(own));
+        let borrow = |id| ToggleUnit {
+            id,
+            returning: false,
+        };
+        assert!(apply(&mut sim, &rules, SetBorrow(true)));
+        assert!(!apply(&mut sim, &rules, borrow(lead)));
+        sim.fog.mark_visible_for_owner(local, 10, 10);
+        assert!(apply(&mut sim, &rules, borrow(lead)));
+        assert!(!apply(&mut sim, &rules, borrow(follower)));
+        assert_eq!(sim.battlefield_assist_loan_count(local), 2);
+        assert!(apply(
+            &mut sim,
+            &rules,
+            ToggleUnit {
+                id: lead,
+                returning: true
+            }
+        ));
+        assert_eq!(sim.battlefield_assist_loan_count(local), 0);
+        assert_eq!(sim.entities().get(lead).unwrap().owner(), enemy);
+        assert_eq!(sim.entities().get(follower).unwrap().owner(), enemy);
+        assert_eq!(sim.entities().get(own).unwrap().owner(), local);
+    }
+
+    #[test]
+    fn building_loan_round_trips_and_return_all_works_with_borrow_switch_off() {
+        let (mut sim, rules, [local, enemy, _]) = scenario();
+        let plant = sim
+            .spawn_object("PLANT", "Enemy", 10, 10, 0, &rules)
+            .unwrap();
+        sim.fog.mark_visible_for_owner(local, 10, 10);
+        let old_save = GameSnapshot::save(&sim, 0, 0, "Loan test", 0);
+        let old_world = GameSnapshot::load(&old_save)
+            .unwrap()
+            .into_simulation_for_test();
+        assert!(!old_world.battlefield_assist_has_loans());
+        assert!(apply(&mut sim, &rules, SetBorrow(true)));
+        assert!(!apply(
+            &mut sim,
+            &rules,
+            ToggleUnit {
+                id: plant,
+                returning: false
+            }
+        ));
+        assert!(apply(
+            &mut sim,
+            &rules,
+            ToggleBuilding {
+                id: plant,
+                returning: false
+            }
+        ));
+        assert!(apply(&mut sim, &rules, SetBorrow(false)));
+        let save = GameSnapshot::save(&sim, 0, 0, "Loan test", 0);
+        let mut loaded = GameSnapshot::load(&save)
+            .unwrap()
+            .into_simulation_for_test();
+        assert_eq!(
+            loaded.battlefield_assist_digest(),
+            sim.battlefield_assist_digest()
+        );
+        assert!(loaded.battlefield_assist_is_borrowed(plant, local));
+        assert_eq!(loaded.entities().get(plant).unwrap().owner(), local);
+        assert!(apply(&mut loaded, &rules, ReturnAll));
+        assert_eq!(loaded.battlefield_assist_loan_count(local), 0);
+        assert_eq!(loaded.entities().get(plant).unwrap().owner(), enemy);
+    }
+
+    #[test]
+    fn regular_capture_and_object_retirement_end_the_loan() {
+        let (mut sim, rules, [local, _, rival]) = scenario();
+        let captured = sim
+            .spawn_object("TANK", "Enemy", 10, 10, 0, &rules)
+            .unwrap();
+        let destroyed = sim
+            .spawn_object("TANK", "Enemy", 11, 10, 0, &rules)
+            .unwrap();
+        assert!(apply(&mut sim, &rules, SetBorrow(true)));
+        for (id, x) in [(captured, 10), (destroyed, 11)] {
+            sim.fog.mark_visible_for_owner(local, x, 10);
+            assert!(apply(
+                &mut sim,
+                &rules,
+                ToggleUnit {
+                    id,
+                    returning: false
+                }
+            ));
+        }
+        sim.change_owner_with_rules(captured, rival, &rules, None, &mut FrameEffects::default());
+        assert_eq!(sim.battlefield_assist_loan_count(local), 1);
+        sim.uninit_with_rules(destroyed, &rules);
+        sim.flush_pending_delete();
+        assert!(!sim.battlefield_assist_has_loans());
+        assert!(!apply(&mut sim, &rules, ReturnAll));
+        assert_eq!(sim.entities().get(captured).unwrap().owner(), rival);
+    }
+}

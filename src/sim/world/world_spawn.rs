@@ -4363,6 +4363,7 @@ impl Simulation {
             stable_id,
             new_sid,
         );
+        self.move_battlefield_assist_loan(stable_id, new_sid);
         // Wasm module `Deployed` on the unit and `Birth` for the deployed
         // building, the unit as `other`, while the unit is still there to
         // read.
@@ -4721,6 +4722,7 @@ impl Simulation {
         for targeter in targeters {
             let _ = self.assign_target_represented(targeter, target, rules, frame_effects);
         }
+        self.move_battlefield_assist_loan(sid, new_sid);
         // Wasm module `Deployed` (value 0) on the building and `Birth` for
         // the undeployed unit, the building as `other`, while the building
         // is still there to read.

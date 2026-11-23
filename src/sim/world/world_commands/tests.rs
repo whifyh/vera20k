@@ -459,3 +459,55 @@ fn idle_record_rejects_unmapped_issuer_and_out_of_range_identifier() {
     assert!(encode_stop_record(&sim.session, &sim.houses, issuer, i32::MAX as u64).is_some());
     assert!(encode_stop_record(&sim.session, &sim.houses, issuer, i32::MAX as u64 + 1).is_none());
 }
+
+#[test]
+fn battlefield_assist_force_orders_reach_the_offline_infantry_receiver() {
+    use crate::sim::command::BattlefieldAssistRecord;
+    use crate::sim::house_state::HouseState;
+    use crate::sim::scenario_session::ScenarioGameMode;
+    use crate::sim::world::BattlefieldAssistAction;
+
+    let rules = RuleSet::from_ini(&IniFile::from_str(
+        "[InfantryTypes]\n0=GI\n[GI]\nStrength=100\nSpeed=4\nDeployer=yes\n",
+    ))
+    .unwrap();
+    let mut sim = Simulation::new();
+    let local = sim.interner.intern("Local");
+    let computer = sim.interner.intern("Computer");
+    sim.register_house(HouseState::new(local, 0, None, true, 0, 1));
+    sim.register_house(HouseState::new(computer, 0, None, false, 0, 1));
+    sim.install_session_mode(ScenarioGameMode::Skirmish);
+    sim.session.set_current_house_for_test(Some(local));
+    crate::sim::arena_fixture::flat_arena(&mut sim, &rules);
+    let entity = sim
+        .spawn_object("GI", "Computer", 10, 10, 0, &rules)
+        .unwrap();
+
+    let issue = |sim: &mut Simulation, command| {
+        sim.apply_command_with_overlays(
+            crate::sim::command::CommandSender::Player(Some(0)),
+            "Local",
+            &command,
+            &rules,
+            Some(rules.overlay_registry()),
+            &mut FrameEffects::default(),
+        ).is_ok()
+    };
+    let set_force = |enabled| Command::SynchronizedRecord {
+        record: BattlefieldAssistRecord::encode(0, 0, BattlefieldAssistAction::SetForce(enabled))
+            .unwrap(),
+    };
+    let deploy = Command::ToggleInfantryDeploy { entity_id: entity };
+    assert!(!issue(&mut sim, deploy.clone()));
+    assert!(issue(&mut sim, set_force(true)));
+    assert!(sim.control_projection().can_select(computer));
+    assert!(sim.control_projection().can_order(computer));
+    assert!(issue(&mut sim, deploy.clone()));
+    assert_eq!(sim.entities().get(entity).unwrap().owner(), computer);
+    assert!(issue(&mut sim, set_force(false)));
+    assert!(!issue(&mut sim, deploy));
+
+    sim.install_session_mode(ScenarioGameMode::Lan);
+    assert!(sim.local_battlefield_assist_source().is_none());
+    assert!(!issue(&mut sim, set_force(true)));
+}

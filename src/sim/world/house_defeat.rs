@@ -658,7 +658,7 @@ fn house_holds_nothing(
     let Some(house) = houses.get(&owner) else {
         return false;
     };
-    if house.is_defeated() || house.multiplay_passive() {
+    if house.is_defeated() || house.multiplay_passive() || session.battlefield_assist.has_live_loan_from(entities, owner) {
         return false;
     }
     // Pure lazy type lookups: retail consumes exactly three entries;

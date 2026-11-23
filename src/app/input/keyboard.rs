@@ -114,6 +114,14 @@ pub(crate) fn in_game_key_edge(
     }
     let is_escape = matches!(edge.logical, Key::Named(NamedKey::Escape));
     let locked = crate::app::input::campaign_input::is_locked(&state.match_state);
+    if !locked
+        && !paused_at_event
+        && edge.state.is_pressed()
+        && state.match_state.input.hotkey_modifiers.is_empty()
+        && crate::app::presentation::yuri_assistant::loan_key(state, edge.physical, edge.repeat)
+    {
+        return;
+    }
     // Esc dismisses a client module's node before the game's own Escape
     // (RFC 0001 section 10, `Dismiss`).
     if is_escape
@@ -131,7 +139,6 @@ pub(crate) fn in_game_key_edge(
         edge.location,
         state.match_state.input.hotkey_modifiers,
     );
-    let modifiers = state.match_state.input.hotkey_modifiers;
     let assistant_handled = !locked
         && !paused_at_event
         && edge.state.is_pressed()

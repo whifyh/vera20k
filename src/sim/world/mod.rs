@@ -25,6 +25,9 @@
 //! - `sim_frame_upkeep.rs` — vision and fog, building-down visits, wakes, hash cadence
 
 pub(crate) mod authored_load_host;
+mod battlefield_assist;
+pub use battlefield_assist::BattlefieldAssistAction;
+pub(crate) use battlefield_assist::BattlefieldAssist;
 mod bounce_terrain;
 pub mod bridge_orchestrator;
 #[cfg(any(test, feature = "test-support"))]

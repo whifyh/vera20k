@@ -757,7 +757,7 @@ pub(in crate::sim::world) fn encode_archive_record(
 ) -> Option<CommandRecord> {
     let actor = entities.get(entity_id)?;
     let sender =
-        subject_command_sender(session, houses, actor.owner(), CommandCapability::Tactical)?;
+        tactical_subject_command_sender(session, houses, actor.owner())?;
     let mut record = encode_source_header_event(
         session.binary_frame(),
         sender,
@@ -1323,7 +1323,7 @@ pub fn encode_ares_trench_redirect_record(
     (x, y): (u16, u16),
 ) -> Option<CommandRecord> {
     let owner = entities.get(source_id)?.owner();
-    let house_id = subject_command_sender(session, houses, owner, CommandCapability::Tactical)?;
+    let house_id = tactical_subject_command_sender(session, houses, owner)?;
     crate::sim::command::AresTrenchRedirectRecord::encode_cell(
         house_id,
         session.binary_frame() as i32,
@@ -1559,6 +1559,20 @@ fn encode_source_header_event(binary_frame: u32, source: i8, opcode: u8) -> Opti
 
 /// For stock ARCHIVE and DETONATE the subject contributes the header.
 /// A match with explicit grants binds that header to the local seat.
+fn tactical_subject_command_sender(
+    session: &ScenarioSession,
+    houses: &Houses,
+    owner: InternedId,
+) -> Option<i8> {
+    if session.battlefield_assist.has_control_settings()
+        && let Some((source, _)) = super::admission::local_battlefield_assist_source(session, houses)
+        && session.battlefield_assist.force(source)
+    {
+        return Some(source);
+    }
+    subject_command_sender(session, houses, owner, CommandCapability::Tactical)
+}
+
 fn subject_command_sender(
     session: &ScenarioSession,
     houses: &Houses,
@@ -1754,6 +1768,9 @@ pub fn decode_native_command_record(
                 bunker_id: entity_id,
             },
         });
+    }
+    if crate::sim::command::BattlefieldAssistRecord::decode(record).is_some() {
+        return raw();
     }
     if let Some(event) = CycleProducerRecord::decode(record) {
         return envelope(Command::CycleProducerFocus {

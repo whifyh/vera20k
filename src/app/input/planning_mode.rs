@@ -769,12 +769,13 @@ fn selected_planning_actors(
     rules: Option<&crate::rules::ruleset::RuleSet>,
 ) -> Vec<u64> {
     let mut selected = selected_in_order(match_state, rules);
-    if let Some(rt) = match_state.sim_runtime.runtime()
-        && rt.simulation.session().has_custom_control_grants()
-    {
+    if let Some(rt) = match_state.sim_runtime.runtime() {
         let sim = &rt.simulation;
         let control = sim.control_projection();
-        selected.retain(|&id| super::context_order::projected_actor_can_order(sim, &control, id));
+        if sim.session().has_custom_control_grants() || control.assist_selects_foreign() {
+            selected
+                .retain(|&id| super::context_order::projected_actor_can_order(sim, &control, id));
+        }
     }
     selected
 }

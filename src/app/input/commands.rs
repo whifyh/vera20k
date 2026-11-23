@@ -2,7 +2,7 @@
 //!
 //! Split from the presentation render path. Part of the app layer — may depend on everything.
 
-use crate::app::PlatformState;
+use crate::app::{AppState, PlatformState};
 use crate::app::diagnostics::state::DiagnosticsState;
 use crate::app::frontend::state::FrontendState;
 use crate::app::match_runtime::sim_host::{SimHost, SimWrite};
@@ -1347,6 +1347,49 @@ pub(crate) fn try_schedule_command(
         command_owner.as_deref().unwrap_or(owner),
         payload,
     )
+}
+
+/// Queue offline Battlefield Assist actions through the ordinary OutList.
+/// Replay consumes the recorded events at the same simulation boundary.
+pub(crate) fn queue_battlefield_assist(
+    state: &mut AppState,
+    actions: impl IntoIterator<Item = crate::sim::world::BattlefieldAssistAction>,
+) -> bool {
+    if state.match_state.match_diagnostics.is_replay_playback() {
+        return false;
+    }
+    let Some(runtime) = state.match_state.sim_runtime.write_sim(SimWrite::Command) else {
+        return false;
+    };
+    let sim = &mut runtime.simulation;
+    let Some((source, _)) = sim.local_battlefield_assist_source() else {
+        return false;
+    };
+    if sim.session().input_locked() {
+        return false;
+    }
+    let frame = sim.session().binary_frame() as i32;
+    let tick = sim.session().tick();
+    let accepted = sim.issue_local_commands(actions.into_iter().filter_map(|action| {
+        let record =
+            crate::sim::command::BattlefieldAssistRecord::encode(source, frame, action).ok()?;
+        Some(CommandEnvelope::synchronized(record, tick))
+    }));
+    if !accepted {
+        let rules_source = crate::app::shell_rules::RulesSource::of(
+            state.frontend.shell_route, &state.frontend.screen,
+        );
+        let mut sounds = UiSounds::default();
+        super::messages::post_command_backpressure(
+            &state.platform, &state.renderer, &state.diag, &state.frontend, &mut state.match_state,
+            rules_source, &state.shell_rules, &state.strings, &mut sounds, &state.settings,
+        );
+        crate::app::ui_sound::play_ui_sounds(
+            crate::app::shell_rules::active_rules(rules_source, &state.shell_rules, &state.match_state.sim_runtime),
+            state.process_assets.audio_catalog(), &mut state.audio.sfx_player, sounds,
+        );
+    }
+    accepted
 }
 
 /// Frames past the relay's head, or past MaxAhead, that a command sent now

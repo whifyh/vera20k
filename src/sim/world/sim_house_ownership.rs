@@ -19,6 +19,7 @@ use super::LifecycleTestEvent;
 use super::ObjectSubstrate;
 use super::Simulation;
 use super::UninitContext;
+use super::battlefield_assist::LoanTransfer;
 use super::enter_idle_mode;
 use crate::map::resolved_terrain::ResolvedTerrainGrid;
 use crate::sim::ares_tiberium_storage::ares_storage_added_to_game;
@@ -576,6 +577,7 @@ impl Simulation {
             None,
             &mut FrameEffects::default(),
             false,
+            None,
         );
     }
 }
@@ -655,7 +657,7 @@ impl Simulation {
         registry: Option<&crate::rules::overlay_types::OverlayTypeRegistry>,
         effects: &mut FrameEffects<'_>,
     ) {
-        self.change_owner_impl(stable_id, new_owner, rules, registry, effects, false);
+        self.change_owner_impl(stable_id, new_owner, rules, registry, effects, false, None);
     }
 
     /// [`Self::change_owner_with_rules`] for a mind control taking or
@@ -671,10 +673,10 @@ impl Simulation {
         registry: Option<&crate::rules::overlay_types::OverlayTypeRegistry>,
         effects: &mut FrameEffects<'_>,
     ) {
-        self.change_owner_impl(stable_id, new_owner, rules, registry, effects, true);
+        self.change_owner_impl(stable_id, new_owner, rules, registry, effects, true, None);
     }
 
-    fn change_owner_impl(
+    pub(super) fn change_owner_impl(
         &mut self,
         stable_id: u64,
         new_owner: InternedId,
@@ -682,6 +684,7 @@ impl Simulation {
         registry: Option<&crate::rules::overlay_types::OverlayTypeRegistry>,
         effects: &mut FrameEffects<'_>,
         mind_control: bool,
+        loan: Option<LoanTransfer>,
     ) {
         let Some(entity) = self.substrate.entities.get(stable_id) else {
             return;
@@ -707,6 +710,7 @@ impl Simulation {
                 registry,
                 effects,
                 mind_control,
+                loan,
             );
             return;
         }
@@ -727,7 +731,10 @@ impl Simulation {
                 log::warn!("UnitChangeOwner7463A0 references non-Unit follower {id}");
                 return;
             }
-            if entity.owner() == new_owner {
+            if entity.owner() == new_owner
+                || matches!(loan, Some(LoanTransfer::Return { borrower })
+                    if !self.battlefield_assist_can_return_with(id, borrower, new_owner))
+            {
                 break;
             }
             if !visited.insert(id) {
@@ -765,7 +772,7 @@ impl Simulation {
                     .unwrap()
                     .set_is_unit_follower(true);
             }
-            self.change_owner_inherited(id, new_owner, rules, registry, effects, mind_control);
+            self.change_owner_inherited(id, new_owner, rules, registry, effects, mind_control, loan);
         }
     }
 
@@ -779,6 +786,7 @@ impl Simulation {
         registry: Option<&crate::rules::overlay_types::OverlayTypeRegistry>,
         effects: &mut FrameEffects<'_>,
         mind_control: bool,
+        loan: Option<LoanTransfer>,
     ) {
         let Some((old_owner, category, has_spawn_manager, build_const_eligible)) =
             self.substrate.entities.get(stable_id).map(|entity| {
@@ -966,6 +974,7 @@ impl Simulation {
             old_owner,
             new_owner,
             rules,
+            loan.is_none(),
         );
         // Ares 3.0 10015A20 and 10015A60 (hooks 0x00448312, 0x00448D95,
         // before and after the owner swap): the new owner's spy bit goes
@@ -988,7 +997,9 @@ impl Simulation {
         // `0x00448559..0x004486C8`: the objects docked at a building go along
         // with it or are sent off.
         let taken_along = if category == EntityCategory::Structure {
-            self.take_docked_along_on_owner_change(stable_id, new_owner, rules, registry, effects)
+            self.take_docked_along_on_owner_change(
+                stable_id, new_owner, rules, registry, effects, loan,
+            )
         } else {
             Vec::new()
         };
@@ -1168,22 +1179,25 @@ impl Simulation {
         //7015A8 calls RecordTheKill(NULL) while the old owner is still
         //installed, then7015D2 adds CostOf(oldHouse) to the new owner's
         //score even when DontScore suppressed RecordTheKill itself.
-        self.record_the_kill(
-            stable_id,
-            crate::sim::combat::KillSource::Techno(None),
-            crate::sim::combat::KillCallback::OwnerChange,
-            UninitContext::new(rules).with_effects(effects),
-        );
-        let cost = self
-            .substrate
-            .entities
-            .get(stable_id)
-            .and_then(|entity| self.object_type(entity.type_ref(), rules))
-            .map_or(0, |object| {
-                cost_of(&self.interner, &self.houses, old_owner, object, rules)
-            });
-        if let Some(house) = self.houses.get_mut(&new_owner) {
-            house.economy_mut().add_score(cost);
+        // Temporary transfers keep their active Tags and leave capture scores alone.
+        if loan.is_none() {
+            self.record_the_kill(
+                stable_id,
+                crate::sim::combat::KillSource::Techno(None),
+                crate::sim::combat::KillCallback::OwnerChange,
+                UninitContext::new(rules).with_effects(effects),
+            );
+            let cost = self
+                .substrate
+                .entities
+                .get(stable_id)
+                .and_then(|entity| self.object_type(entity.type_ref(), rules))
+                .map_or(0, |object| {
+                    cost_of(&self.interner, &self.houses, old_owner, object, rules)
+                });
+            if let Some(house) = self.houses.get_mut(&new_owner) {
+                house.economy_mut().add_score(cost);
+            }
         }
         #[cfg(feature = "phobos")]
         phobos_tracking_change_owner(
@@ -1230,7 +1244,8 @@ impl Simulation {
             self.houses.request_house_tech_tree_recheck(old_owner);
             self.houses.request_house_tech_tree_recheck(new_owner);
         }
-        if let Some(entity) = self.substrate.entities.get(stable_id)
+        if loan.is_none()
+            && let Some(entity) = self.substrate.entities.get(stable_id)
             && let Some(house) = self.houses.get_mut(&new_owner)
         {
             //701607..70164D: DontScore suppresses this captured-object
@@ -1310,7 +1325,18 @@ impl Simulation {
             stable_id,
             UninitContext::new(rules).with_effects(effects),
         );
+        let donor = (loan.is_some() || self.battlefield_assist_has_loans())
+            .then(|| {
+                self.substrate
+                    .entities
+                    .get(stable_id)
+                    .map(|entity| entity.owner())
+            })
+            .flatten();
         self.substrate.entities.change_owner(stable_id, new_owner);
+        if let Some(donor) = donor.filter(|&donor| donor != new_owner) {
+            self.battlefield_assist_owner_changed(stable_id, donor, new_owner, loan);
+        }
         #[cfg(feature = "phobos")]
         phobos_attach_effects_on_owner_change(
             &mut self.substrate.entities,
@@ -1341,7 +1367,9 @@ impl Simulation {
         if category == EntityCategory::Structure
             && let Some(entity) = self.substrate.entities.get_mut(stable_id)
         {
-            entity.building.has_been_captured.mark();
+            if loan.is_none() {
+                entity.building.has_been_captured.mark();
+            }
             entity.building.repairing.stop_on_capture();
         }
         // `0x00448C6E..0x00448C94`, after the owner swap: the old house
@@ -1649,7 +1677,9 @@ impl Simulation {
         }
         // Building4492D7..449368: the computer's captured-building sale is
         // after both factory queue updates and before the house rechecks.
-        if category == EntityCategory::Structure {
+        // A loan does not order the building sold on the original House's
+        // behalf. Preserve the same object when it is handed back.
+        if category == EntityCategory::Structure && loan.is_none() {
             production::sell_after_owner_change(self, rules, stable_id, registry, effects);
         }
         //44936E/449379: both houses' retained1FC asks their next House tail.
@@ -1695,6 +1725,7 @@ impl Simulation {
         rules: &RuleSet,
         registry: Option<&crate::rules::overlay_types::OverlayTypeRegistry>,
         effects: &mut FrameEffects<'_>,
+        loan: Option<LoanTransfer>,
     ) -> Vec<(u64, bool)> {
         use crate::sim::radio::{RadioMessage, RadioPayload, RadioResponse, transmit};
         let mut taken = Vec::new();
@@ -1741,7 +1772,10 @@ impl Simulation {
                 rules,
                 effects,
             ) == RadioResponse::Roger;
+            let follows_loan_return = !matches!(loan, Some(LoanTransfer::Return { borrower })
+                if !self.battlefield_assist_can_return_with(contact, borrower, new_owner));
             if roger
+                && follows_loan_return
                 && (weapons_factory
                     || docked_at_dock_coord(
                         &self.substrate.entities,
@@ -1757,7 +1791,7 @@ impl Simulation {
                     .entities
                     .get(contact)
                     .is_some_and(|entity| entity.seldom.tether.partner().is_some());
-                self.change_owner_impl(contact, new_owner, rules, registry, effects, false);
+                self.change_owner_impl(contact, new_owner, rules, registry, effects, false, loan);
                 taken.push((contact, tethered));
             } else {
                 for message in [RadioMessage::RunAway, RadioMessage::Break] {

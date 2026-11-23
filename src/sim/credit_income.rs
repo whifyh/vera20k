@@ -242,14 +242,31 @@ pub(crate) fn produce_cash_on_owner_change(
     old_owner: InternedId,
     new_owner: InternedId,
     rules: &RuleSet,
+    pay_capture_bonus: bool,
 ) {
     if rules.ares_form() {
         ares_produce_cash_on_owner_change(
-            interner, session, substrate, houses, stable_id, old_owner, new_owner, rules,
+            interner,
+            session,
+            substrate,
+            houses,
+            stable_id,
+            old_owner,
+            new_owner,
+            rules,
+            pay_capture_bonus,
         );
     } else {
         stock_produce_cash_on_owner_change(
-            interner, session, substrate, houses, stable_id, old_owner, new_owner, rules,
+            interner,
+            session,
+            substrate,
+            houses,
+            stable_id,
+            old_owner,
+            new_owner,
+            rules,
+            pay_capture_bonus,
         );
     }
 }
@@ -272,6 +289,7 @@ fn stock_produce_cash_on_owner_change(
     old_owner: InternedId,
     new_owner: InternedId,
     rules: &RuleSet,
+    pay_capture_bonus: bool,
 ) {
     let Some(entity) = substrate.entities.get(stable_id) else {
         return;
@@ -291,7 +309,9 @@ fn stock_produce_cash_on_owner_change(
     let startup = obj.produce_cash_startup;
     let delay = obj.produce_cash_delay;
     let frame = session.binary_frame();
-    add_credits(houses, new_owner, startup);
+    if pay_capture_bonus {
+        add_credits(houses, new_owner, startup);
+    }
     if let Some(entity) = substrate.entities.get_mut(stable_id) {
         entity.produce_cash.arm(frame, delay);
     }
@@ -353,6 +373,7 @@ fn ares_produce_cash_on_owner_change(
     old_owner: InternedId,
     new_owner: InternedId,
     rules: &RuleSet,
+    pay_capture_bonus: bool,
 ) {
     let Some(entity) = substrate.entities.get(stable_id) else {
         return;
@@ -382,7 +403,8 @@ fn ares_produce_cash_on_owner_change(
             ares_cash_timer_mut(entity, slot).start(frame, kind.produce_cash_delay.wrapping_add(1));
         }
     }
-    if amount == 0
+    if !pay_capture_bonus
+        || amount == 0
         || houses
             .get(&new_owner)
             .is_none_or(|house| house.multiplay_passive())

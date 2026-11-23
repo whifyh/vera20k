@@ -659,7 +659,7 @@ fn first_selected_is_players(
         .is_some_and(|entity| match (local_owner, interner) {
             (Some(owner), Some(names)) => source
                 .selection_control()
-                .map(|control| control.can_order(entity.owner()))
+                .map(|control| control.can_select_for_band(entity.owner()))
                 .unwrap_or_else(|| names.resolve(entity.owner()).eq_ignore_ascii_case(owner)),
             _ => true,
         })
@@ -1531,9 +1531,10 @@ pub(crate) fn is_local_player_selectable_object(
         && !entity.lifecycle.in_limbo()
         && entity.in_playfield()
         && entity.category() != EntityCategory::Structure
-        && entity.seldom.discovery.discovered_by_current_house()
+        && (control.assist_selects_foreign()
+            || entity.seldom.discovery.discovered_by_current_house())
         && type_is_selectable(interner.resolve(entity.type_ref()), rules)
-        && control.can_order(entity.owner())
+        && control.can_select_for_band(entity.owner())
 }
 
 /// Does a building's footprint cover this cell? The native lookup asks the cell
@@ -1772,7 +1773,7 @@ fn is_local_band_candidate(
 ) -> bool {
     local_owner.is_none_or(|local| {
         control
-            .map(|control| control.can_order(entity.owner()))
+            .map(|control| control.can_select_for_band(entity.owner()))
             .unwrap_or_else(|| entity_owner.eq_ignore_ascii_case(local))
     }) && static_selection_gate(entity, entity_type, rules, require_playfield_membership)
 }

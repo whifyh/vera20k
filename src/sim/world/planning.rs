@@ -796,10 +796,10 @@ pub fn planning_selection_has_capacity(
     owner: InternedId,
     selected: &[u64],
 ) -> bool {
-    if session.has_custom_control_grants() {
-        let Some(authority) = local_planning_authority(session, houses, owner) else {
-            return false;
-        };
+    let Some(authority) = local_planning_authority(session, houses, owner) else {
+        return false;
+    };
+    if matches!(authority, PlanningAuthority::Source(_)) {
         let mut charges = planning.house_charges;
         for &actor in selected {
             if !authority.permits(entities, interner, session, houses, actor)
@@ -1272,8 +1272,8 @@ fn build_planning_draw_graph(
             positions.entry((actor, node)).or_insert(index);
         }
     }
-    let custom = session.has_custom_control_grants();
     let control = control_projection(session, houses);
+    let custom = session.has_custom_control_grants() || control.force_orders();
     let visible = |actor: u64| {
         entities.get(actor).is_some_and(|entity| {
             alliances.is_allied(interner, entity.owner(), viewer)
@@ -1822,6 +1822,13 @@ fn local_planning_authority(
     houses: &Houses,
     owner: InternedId,
 ) -> Option<PlanningAuthority> {
+    if session.battlefield_assist.has_control_settings()
+        && let Some((source, primary)) = super::world_commands::local_battlefield_assist_source(session, houses)
+        && primary == owner
+        && session.battlefield_assist.force(source)
+    {
+        return Some(PlanningAuthority::Source((source, primary)));
+    }
     if session.has_custom_control_grants() {
         local_grant_source(session, houses)
             .filter(|&(_, primary)| primary == owner)
@@ -1843,8 +1850,9 @@ fn planning_input_refusal_node(
     selected: &[u64],
     point: [i32; 2],
 ) -> Option<u64> {
-    if session.has_custom_control_grants() {
-        let owner = control_projection(session, houses).local_command_house()?;
+    let control = control_projection(session, houses);
+    if session.has_custom_control_grants() || control.force_orders() {
+        let owner = control.local_command_house()?;
         planning_input_node_at_screen(
             entities,
             voxel_anims,
@@ -2603,9 +2611,13 @@ pub(super) fn apply_planning_record(
     let Some(owner) = interner.key_id(owner_name) else {
         return false;
     };
-    let authority = if session.has_custom_control_grants() {
+    let sender = sender.filter(|&source| source == record.house_id());
+    let authority = if let Some(forced) = sender.and_then(|source| {
+        super::world_commands::forced_command_source(interner, session, houses, owner_name, source)
+    }) {
+        PlanningAuthority::Source(forced)
+    } else if session.has_custom_control_grants() {
         let Some(source) = sender
-            .filter(|&source| source == record.house_id())
             .and_then(|source| {
                 resolve_command_grant_source(interner, session, houses, owner_name, source)
             })

@@ -6,10 +6,14 @@ use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 
 use winit::event::MouseButton;
+use winit::keyboard::KeyCode;
 
 use super::house_ui::{HouseUiSources, country_display_name};
 use super::window_ui::{self, WindowPass};
+use crate::app::input::{commands::queue_battlefield_assist, dispatch::selected_in_order};
+use crate::app::match_runtime::sim_host::SimWrite;
 use crate::app::match_runtime::state::MatchState;
+use crate::map::entities::EntityCategory;
 use crate::app::persistence::options_profile::RetailOptionsProfile;
 use crate::app::renderer_state::RendererState;
 use crate::app::strings::Strings;
@@ -18,6 +22,7 @@ use crate::render::batch::{InstanceBufferPool, SpriteInstance};
 use crate::render::bit_font::{BitFont, TextRaster};
 use crate::render::shell_text::{ScissorRect, TextRect};
 use crate::sim::intern::InternedId;
+use crate::sim::world::{BattlefieldAssistAction, Simulation};
 use crate::skirmish_launch::LaunchTeam;
 use crate::ui::game_screen::GameScreen;
 
@@ -26,6 +31,8 @@ use crate::ui::game_screen::GameScreen;
 const SAMPLE_FRAMES: u64 = 12;
 const WIDTH: i32 = 384;
 const TITLE: i32 = 32;
+const DISPLAY_MENU_HEIGHT: i32 = 96;
+const ACTION_MENU_HEIGHT: i32 = 150;
 const STRIP_HEIGHT: i32 = 100;
 const STRIP_TEXT_SCALE: f32 = 0.75;
 const STRIP_PLAYERS: usize = 8;
@@ -379,9 +386,19 @@ enum Control {
     Open,
     Shroud,
     Intel,
+    ForceOrders,
+    BorrowUnits,
+    ReturnAll,
     Dropdown(Dropdown),
     Switch(Dropdown),
     House(Dropdown, InternedId),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ActionState {
+    force_orders: bool,
+    borrow_units: bool,
+    borrowed: usize,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -394,6 +411,7 @@ struct Layout {
     strip_width: i32,
     strip_height: i32,
     card_heights: [i32; STRIP_PLAYERS],
+    actions: Option<ActionState>,
     dropdown: Option<Dropdown>,
     dropdown_offset: usize,
     dropdown_count: usize,
@@ -407,26 +425,24 @@ impl Layout {
         count: usize,
         intel: bool,
         intel_offset: usize,
+        actions: Option<ActionState>,
     ) -> Option<Self> {
         let [x, y, w, h] = tactical;
         let available_height = h.saturating_sub(16) as f32;
+        let menu_height = match (open, actions.is_some()) {
+            (false, _) => TITLE,
+            (true, true) => ACTION_MENU_HEIGHT,
+            (true, false) => DISPLAY_MENU_HEIGHT,
+        };
+        let strip_height = if intel { STRIP_HEIGHT } else { 0 };
         let scale = density
             .min(w.saturating_sub(16) as f32 / WIDTH as f32)
-            .min(available_height / (STRIP_HEIGHT + 100) as f32);
+            .min(available_height / (strip_height + menu_height + 4) as f32);
         if scale < 0.5 {
             return None;
         }
         Some(Self {
-            origin: [
-                x as f32 + 8.0,
-                y as f32
-                    + 8.0
-                    + if intel {
-                        STRIP_HEIGHT as f32 * scale
-                    } else {
-                        0.0
-                    },
-            ],
+            origin: [x as f32 + 8.0, y as f32 + 8.0 + strip_height as f32 * scale],
             scale,
             open,
             intel,
@@ -434,10 +450,19 @@ impl Layout {
             strip_width: (w.saturating_sub(16) as f32 / scale) as i32,
             strip_height: STRIP_HEIGHT,
             card_heights: [STRIP_HEIGHT; STRIP_PLAYERS],
+            actions,
             dropdown: None,
             dropdown_offset: 0,
             dropdown_count: 0,
         })
+    }
+
+    fn menu_height(self) -> i32 {
+        if self.actions.is_some() {
+            ACTION_MENU_HEIGHT
+        } else {
+            DISPLAY_MENU_HEIGHT
+        }
     }
 
     fn raster(self) -> TextRaster {
@@ -465,15 +490,16 @@ impl Layout {
         if !self.open {
             return (x < 126 && y < TITLE).then_some(Control::Open);
         }
+        let menu_height = self.menu_height();
         if let Some(dropdown) = self.dropdown
             && (202..374).contains(&x)
-            && y >= 96
-            && y < 96 + self.dropdown_count as i32 * 36
+            && y >= menu_height
+            && y < menu_height + self.dropdown_count as i32 * 36
         {
-            let index = self.dropdown_offset + ((y - 96) / 36) as usize;
+            let index = self.dropdown_offset + ((y - menu_height) / 36) as usize;
             return rows.get(index).map(|row| Control::House(dropdown, row.id));
         }
-        if x >= WIDTH || y >= 96 {
+        if x >= WIDTH || y >= menu_height {
             return None;
         }
         Some(match (x, y) {
@@ -484,9 +510,32 @@ impl Layout {
             (10..=193, 65..=89) => Control::Intel,
             (202..=225, 65..=89) => Control::Switch(Dropdown::Psychic),
             (226..=373, 65..=89) => Control::Dropdown(Dropdown::Psychic),
+            (10..=193, 92..=116) if self.actions.is_some() => Control::ForceOrders,
+            (202..=373, 92..=116) if self.actions.is_some() => Control::BorrowUnits,
+            (202..=373, 119..=143) if self.actions.is_some_and(|actions| actions.borrowed > 0) => {
+                Control::ReturnAll
+            }
             _ => Control::Background,
         })
     }
+}
+
+fn assist_player(matched: &MatchState) -> Option<(&Simulation, i8, InternedId)> {
+    if matched.match_diagnostics.is_replay_playback() {
+        return None;
+    }
+    let sim = &matched.sim_runtime.runtime()?.simulation;
+    let (source, house) = sim.local_battlefield_assist_source()?;
+    Some((sim, source, house))
+}
+
+fn action_state(matched: &MatchState) -> Option<ActionState> {
+    let (sim, source, house) = assist_player(matched)?;
+    Some(ActionState {
+        force_orders: sim.battlefield_assist_force(source),
+        borrow_units: sim.battlefield_assist_borrow(source),
+        borrowed: sim.battlefield_assist_loan_count(house),
+    })
 }
 
 fn layout(state: &AppState) -> Option<(Layout, ScissorRect)> {
@@ -541,12 +590,14 @@ fn layout_for(
         assistant.rows.len(),
         assistant.intel_open,
         assistant.intel_offset,
+        action_state(matched),
     )
     .map(|mut layout| {
         if layout.intel {
             let font = &renderer.bit_font;
             let width = (layout.strip_width / STRIP_PLAYERS as i32).max(1);
-            let max_height = ((clip.h as f32 / layout.scale) as i32 - 156).max(40);
+            let max_height =
+                ((clip.h as f32 / layout.scale) as i32 - layout.menu_height() - 60).max(40);
             let mut height = 0;
             for (index, row) in assistant
                 .rows
@@ -563,9 +614,10 @@ fn layout_for(
             layout.origin[1] += (layout.strip_height - STRIP_HEIGHT) as f32 * layout.scale;
         }
         layout.dropdown = assistant.dropdown.filter(|_| layout.open);
-        layout.dropdown_count =
-            (((clip.y + clip.h) as f32 - layout.origin[1]) / layout.scale - 96.0).max(0.0) as usize
-                / 36;
+        layout.dropdown_count = (((clip.y + clip.h) as f32 - layout.origin[1]) / layout.scale
+            - layout.menu_height() as f32)
+            .max(0.0) as usize
+            / 36;
         layout.dropdown_count = layout.dropdown_count.min(8).min(assistant.rows.len());
         layout.dropdown_offset = assistant
             .dropdown_offset
@@ -628,9 +680,10 @@ pub(crate) fn wheel(state: &mut AppState, lines: f32) -> bool {
     let assistant = &mut state.match_state.match_presentation.yuri_assistant;
     let local_y = (position[1] - layout.origin[1]) / layout.scale;
     let local_x = (position[0] - layout.origin[0]) / layout.scale;
+    let dropdown_top = layout.menu_height() as f32;
     if layout.dropdown.is_some()
         && (202.0..374.0).contains(&local_x)
-        && (96.0..96.0 + layout.dropdown_count as f32 * 36.0).contains(&local_y)
+        && (dropdown_top..dropdown_top + layout.dropdown_count as f32 * 36.0).contains(&local_y)
     {
         let max = assistant.rows.len().saturating_sub(layout.dropdown_count);
         assistant.dropdown_offset = if lines > 0.0 {
@@ -679,6 +732,54 @@ pub(crate) fn cancel_pointer(matched: &mut MatchState) {
     matched.match_presentation.yuri_assistant.pointer = [None; 3];
 }
 
+pub(crate) fn loan_key(state: &mut AppState, key: KeyCode, repeat: bool) -> bool {
+    let buildings = match key {
+        KeyCode::KeyL => false,
+        KeyCode::KeyK => true,
+        _ => return false,
+    };
+    if !assist_player(&state.match_state).is_some_and(|(sim, source, _)| sim.battlefield_assist_borrow(source)) {
+        return false;
+    }
+    if !repeat
+        && state
+            .match_state
+            .sim_runtime
+            .write_sim(SimWrite::Command)
+            .is_some()
+    {
+        let rules = crate::app::shell_rules::active_rules(
+            crate::app::shell_rules::RulesSource::of(state.frontend.shell_route, &state.frontend.screen),
+            &state.shell_rules,
+            &state.match_state.sim_runtime,
+        );
+        let selected = selected_in_order(&state.match_state, rules);
+        if let Some((sim, _, house)) = assist_player(&state.match_state) {
+            let actions: Vec<_> = selected
+                .into_iter()
+                .filter_map(|id| {
+                    let entity = sim.entities().get(id)?;
+                    let returning = sim.battlefield_assist_is_borrowed(id, house);
+                    if (entity.category() == EntityCategory::Structure) != buildings
+                        || (entity.owner() == house && !returning)
+                    {
+                        return None;
+                    }
+                    Some(if buildings {
+                        BattlefieldAssistAction::ToggleBuilding { id, returning }
+                    } else {
+                        BattlefieldAssistAction::ToggleUnit { id, returning }
+                    })
+                })
+                .collect();
+            if !actions.is_empty() {
+                queue_battlefield_assist(state, actions);
+            }
+        }
+    }
+    true
+}
+
 fn activate(state: &mut AppState, control: Control) {
     let assistant = &mut state.match_state.match_presentation.yuri_assistant;
     match control {
@@ -695,6 +796,21 @@ fn activate(state: &mut AppState, control: Control) {
             assistant.next_sample = None;
             assistant.changed();
             capture(state);
+        }
+        Control::ForceOrders | Control::BorrowUnits | Control::ReturnAll => {
+            if let Some(actions) = action_state(&state.match_state) {
+                let action = match control {
+                    Control::ForceOrders => {
+                        BattlefieldAssistAction::SetForce(!actions.force_orders)
+                    }
+                    Control::BorrowUnits => {
+                        BattlefieldAssistAction::SetBorrow(!actions.borrow_units)
+                    }
+                    _ if actions.borrowed > 0 => BattlefieldAssistAction::ReturnAll,
+                    _ => return,
+                };
+                queue_battlefield_assist(state, [action]);
+            }
         }
         Control::Dropdown(dropdown) => {
             assistant.dropdown = if assistant.dropdown == Some(dropdown) {
@@ -969,7 +1085,8 @@ fn panel_instances(
         rect([0, 0, 2, TITLE], ACCENT, 1.0);
         label(&tr("VERA:YuriPanel"), 10, 7, 106, ACCENT);
     } else {
-        rect([0, 0, WIDTH, 96], [0.036, 0.071, 0.061], 0.72);
+        let menu_height = layout.menu_height();
+        rect([0, 0, WIDTH, menu_height], [0.036, 0.071, 0.061], 0.72);
         rect([0, 0, WIDTH, TITLE], [0.09, 0.16, 0.13], 0.75);
         rect([0, TITLE, WIDTH, 1], ACCENT, 0.8);
         label(&tr("VERA:YuriPanel"), 10, 7, 290, ACCENT);
@@ -991,6 +1108,28 @@ fn panel_instances(
             label(&tr(key), 229, y + 4, 122, TEXT);
             label("v", 355, y + 4, 15, TEXT);
         }
+        if let Some(actions) = layout.actions {
+            for (x, width, active, text) in [
+                (10, 184, actions.force_orders, "VERA:YuriForceOrders"),
+                (202, 172, actions.borrow_units, "VERA:YuriBorrowUnits"),
+            ] {
+                rect([x, 92, width, 25], [0.11, 0.19, 0.16], 0.68);
+                checkbox(&mut rect, x + 8, 98, active);
+                label(&tr(text), x + 27, 96, (width - 34) as u32, TEXT);
+            }
+            let count =
+                tr("VERA:YuriBorrowedCount").replace("{count}", &actions.borrowed.to_string());
+            label(&count, 18, 123, 170, SUBTLE);
+            let can_return = actions.borrowed > 0;
+            rect([202, 119, 172, 25], [0.11, 0.19, 0.16], 0.68);
+            label(
+                &tr("VERA:YuriReturnAll"),
+                212,
+                123,
+                152,
+                if can_return { ACCENT } else { SUBTLE },
+            );
+        }
         if let Some(dropdown) = layout.dropdown {
             for (index, row) in assistant
                 .rows
@@ -999,7 +1138,7 @@ fn panel_instances(
                 .take(layout.dropdown_count)
                 .enumerate()
             {
-                let y = 96 + index as i32 * 36;
+                let y = menu_height + index as i32 * 36;
                 rect([202, y, 172, 36], [0.06, 0.12, 0.10], 0.97);
                 let selected = match dropdown {
                     Dropdown::Markers => assistant.enemies.get(&row.id).copied().unwrap_or(false),
@@ -1022,8 +1161,8 @@ fn panel_instances(
                 let travel = height - thumb;
                 let offset = travel * layout.dropdown_offset as i32
                     / (assistant.rows.len() - layout.dropdown_count) as i32;
-                rect([370, 96, 3, height], SUBTLE, 0.3);
-                rect([370, 96 + offset, 3, thumb], ACCENT, 0.9);
+                rect([370, menu_height, 3, height], SUBTLE, 0.3);
+                rect([370, menu_height + offset, 3, thumb], ACCENT, 0.9);
             }
         }
     }
@@ -1125,12 +1264,27 @@ mod tests {
                 production: String::new(),
             })
             .collect();
-        let mut layout =
-            Layout::new([100, 60, 880, 540], 1.5, true, players.len(), true, 3).unwrap();
+        let actions = Some(ActionState {
+            force_orders: false,
+            borrow_units: false,
+            borrowed: 1,
+        });
+        let mut layout = Layout::new(
+            [100, 60, 880, 540],
+            1.5,
+            true,
+            players.len(),
+            true,
+            3,
+            actions,
+        )
+        .unwrap();
         layout.dropdown = Some(Dropdown::Markers);
         layout.dropdown_offset = 3;
         layout.dropdown_count = 8;
-        let point = layout.raster().point([210.0, 100.0]);
+        let point = layout
+            .raster()
+            .point([210.0, (ACTION_MENU_HEIGHT + 4) as f32]);
         assert_eq!(
             layout.hit(point, &players),
             Some(Control::House(Dropdown::Markers, players[3].id))
@@ -1142,6 +1296,14 @@ mod tests {
         assert_eq!(
             layout.hit(layout.raster().point([240.0, 45.0]), &players),
             Some(Control::Dropdown(Dropdown::Markers))
+        );
+        assert_eq!(
+            layout.hit(layout.raster().point([210.0, 104.0]), &players),
+            Some(Control::BorrowUnits)
+        );
+        assert_eq!(
+            layout.hit(layout.raster().point([210.0, 130.0]), &players),
+            Some(Control::ReturnAll)
         );
         assert_eq!(
             layout.hit(layout.raster().point([5.0, -75.0]), &players),

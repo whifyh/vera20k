@@ -325,6 +325,7 @@ pub fn can_select_object(
             entities, interner, session, fog, alliances, stable_id, rules,
         )
         && !(entity.is_mission_only()
+            && !control_projection(session, houses).assist_selects_foreign()
             && local_techno_controllable(entities, interner, session, houses, stable_id, rules))
         && !entity.is_warped_out()
 }
@@ -398,9 +399,11 @@ pub fn techno_select_admits(
     houses: &Houses,
     stable_id: u64,
 ) -> bool {
+    let control = control_projection(session, houses);
     entities.get(stable_id).is_some_and(|entity| {
-        entity.seldom.discovery.discovered_by_current_house()
-            || control_projection(session, houses).native_current_player(entity.owner())
+        control.assist_selects_foreign()
+            || entity.seldom.discovery.discovered_by_current_house()
+            || control.native_current_player(entity.owner())
     })
 }
 
@@ -441,7 +444,7 @@ pub fn select_unselects_all(
     let joins_selection = |id: u64| {
         entities
             .get(id)
-            .is_some_and(|entity| control.can_order(entity.owner()))
+            .is_some_and(|entity| control.can_select_for_band(entity.owner()))
     };
     !joins_selection(first) || !joins_selection(new)
 }

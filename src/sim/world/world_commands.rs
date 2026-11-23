@@ -73,7 +73,7 @@ use crate::sim::world::world_orders::control_projection;
 #[cfg(test)]
 pub(crate) use admission::can_issue_local_command;
 pub(in crate::sim::world) use admission::command_actor_outside_scope;
-pub(in crate::sim::world) use admission::local_grant_source;
+pub(in crate::sim::world) use admission::{forced_command_source, local_battlefield_assist_source, local_grant_source};
 pub(in crate::sim::world) use admission::planning_command_actor_allowed;
 pub(in crate::sim::world) use admission::resolve_command_grant_source;
 #[cfg(test)]
@@ -467,6 +467,11 @@ impl Simulation {
                 source,
             )
         });
+        let actor_source = granted_source.or_else(|| {
+            sender.and_then(|source| admission::forced_command_source(
+                &self.interner, &self.session, &self.houses, command_owner, source,
+            ))
+        });
         if (has_grants && sender.is_some() && granted_source.is_none())
             || network_command_actor_foreign(
                 self.playfield_bounds(),
@@ -634,6 +639,17 @@ impl Simulation {
                 ))
             }
             Command::SynchronizedRecord { record } => {
+                if let Some(action) = crate::sim::command::BattlefieldAssistRecord::decode(record) {
+                    let source = sender.filter(|source| *source == record.house_id()).ok_or(CommandRefusal::Other)?;
+                    let house = admission::battlefield_assist_source_house(&self.session, &self.houses, source)
+                        .ok_or(CommandRefusal::Other)?;
+                    if self.interner.key_id(command_owner) != Some(house) {
+                        return Err(CommandRefusal::Other);
+                    }
+                    return CommandRefusal::Other.unless(self.apply_battlefield_assist(
+                        source, house, action, rules, overlay_registry, frame_effects,
+                    ));
+                }
                 if let Some((owner, command)) = superweapon_command_from_record(
                     self.playfield_bounds(),
                     self.playfield_size_height(),
@@ -1171,7 +1187,7 @@ impl Simulation {
                     &self.session,
                     &self.houses,
                     command_owner,
-                    granted_source,
+                    actor_source,
                     *entity_id,
                     CommandCapability::Tactical,
                 ) {
@@ -1879,7 +1895,7 @@ impl Simulation {
                     &self.session,
                     &self.houses,
                     command_owner,
-                    granted_source,
+                    actor_source,
                     *transport_id,
                     CommandCapability::Tactical,
                 ) {
@@ -2042,7 +2058,7 @@ impl Simulation {
                     &self.session,
                     &self.houses,
                     command_owner,
-                    granted_source,
+                    actor_source,
                     *attacker_id,
                     CommandCapability::Tactical,
                 ) {
@@ -2134,7 +2150,7 @@ impl Simulation {
                     &self.session,
                     &self.houses,
                     command_owner,
-                    granted_source,
+                    actor_source,
                     *engineer_id,
                     CommandCapability::Tactical,
                 ) {

@@ -114,6 +114,57 @@ pub(in crate::sim::world) fn local_grant_source(
     ))
 }
 
+impl Simulation {
+    /// The campaign or skirmish player who may use the offline battle controls.
+    pub fn local_battlefield_assist_source(&self) -> Option<(i8, InternedId)> {
+        local_battlefield_assist_source(&self.session, &self.houses)
+    }
+}
+
+pub(in crate::sim::world) fn local_battlefield_assist_source(
+    session: &ScenarioSession,
+    houses: &Houses,
+) -> Option<(i8, InternedId)> {
+    if session.watcher() {
+        return None;
+    }
+    let source = local_admitted_command_source(session, houses)?;
+    Some((source, battlefield_assist_source_house(session, houses, source)?))
+}
+
+pub(in crate::sim::world) fn battlefield_assist_source_house(
+    session: &ScenarioSession,
+    houses: &Houses,
+    source: i8,
+) -> Option<InternedId> {
+    if !super::super::battlefield_assist::battlefield_assist_mode(session) {
+        return None;
+    }
+    let house = command_sender_owner(session, houses, source)?;
+    houses.get(&house).filter(|state| {
+        session.current_house() == Some(house)
+            && state.event_dispatch_eligible()
+            && !state.is_defeated()
+    })?;
+    Some(house)
+}
+
+pub(in crate::sim::world) fn forced_command_source(
+    interner: &StringInterner,
+    session: &ScenarioSession,
+    houses: &Houses,
+    command_owner: InternKey<'_>,
+    source: i8,
+) -> Option<(i8, InternedId)> {
+    if !session.battlefield_assist.force(source) {
+        return None;
+    }
+    let house = battlefield_assist_source_house(session, houses, source)?;
+    interner.key_name(command_owner)
+        .eq_ignore_ascii_case(interner.resolve(house))
+        .then_some((source, house))
+}
+
 pub(in crate::sim::world) fn planning_command_actor_allowed(
     entities: &EntityStore,
     interner: &StringInterner,
@@ -167,7 +218,11 @@ pub(super) fn command_entity_allowed(
     capability: CommandCapability,
 ) -> bool {
     entities.get(stable_id).is_some_and(|entity| {
-        command_house_allowed(
+        (capability == CommandCapability::Tactical
+            && granted_source.is_some_and(|(source, _)| {
+                forced_command_source(interner, session, houses, command_owner, source).is_some()
+            }))
+            || command_house_allowed(
             interner,
             session,
             houses,

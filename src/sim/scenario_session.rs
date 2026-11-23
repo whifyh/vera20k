@@ -956,6 +956,9 @@ pub enum CampaignScenarioStartupError {
 /// LocalSize; migrating those consumers is a separate ownership change.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct ScenarioSession {
+    /// Offline assist commands and loans, saved in the optional snapshot trailer.
+    #[serde(skip)]
+    pub(crate) battlefield_assist: crate::sim::world::BattlefieldAssist,
     /// Construction seed — the negotiated per-match value; the replay header
     /// records it. Stored widened (the negotiated value is 32-bit).
     seed: u64,
@@ -2541,6 +2544,7 @@ impl ScenarioSession {
             seed: u64::from(desc.seed),
             map_name: crate::map::source::portable_map_name(&desc.map_name).to_owned(),
             theater: desc.theater.clone(),
+            battlefield_assist: Default::default(),
             game_mode: match desc.rule_policy.bootstrap() {
                 BootstrapRuleProfile::Campaign => ScenarioGameMode::Campaign,
                 BootstrapRuleProfile::Multiplayer => ScenarioGameMode::Skirmish,

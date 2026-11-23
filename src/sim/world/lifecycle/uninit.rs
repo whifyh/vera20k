@@ -645,6 +645,9 @@ impl Simulation {
             infantry,
         );
         self.run_common_destructor_shared_teardown(stable_id, &mut context, kind);
+        if kind == Some(ObjectKind::Entity) {
+            self.forget_battlefield_assist_loan(stable_id);
+        }
         let removed = remove_finalized_object(
             &mut self.substrate,
             &mut self.production,

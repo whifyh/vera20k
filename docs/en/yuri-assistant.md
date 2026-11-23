@@ -23,9 +23,19 @@ or roll the mouse wheel over the panel when more players are listed.
   house colour and follow the normal shroud drawing rules. The switch is
   independent of player markers.
 
-The panel and switches are available during matches regardless of mode. The
-display choices reset when a scenario is started or restored. They stay in the
-client presentation and add no rules, network records or simulation state.
+- **Force Orders** allows you to select and issue tactical orders to visible
+  units of any player. It starts off and keeps each object's current owner.
+- **Borrow Units (L/K)** starts off. Select visible units and press **L** to
+  take ownership, or select buildings and press **K**. Press the same key
+  again with the corresponding borrowed objects selected to return them.
+  The teal arrows on an object indicate a loan. The panel shows the total
+  your house has borrowed. **Return All** returns them even with the loan
+  hotkeys switched off. A live loan keeps its original house eligible to
+  receive the object back even when it has no other assets.
+
+Both controls are available in single-player campaigns and skirmishes. Orders,
+loans and returns take effect when the game's command queue executes them.
+The display choices reset when a scenario is started or restored.
 
 The rendered panel reuses its text atlas and instance buffers. It samples the
 House and Factory data every 12 game frames while open. The marker pass reads
