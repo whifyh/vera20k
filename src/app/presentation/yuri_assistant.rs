@@ -31,6 +31,7 @@ const TEXT_KEY: &str = "yuri_panel_text";
 const TEXT: [f32; 3] = [0.91, 0.95, 0.93];
 const SUBTLE: [f32; 3] = [0.71, 0.79, 0.75];
 const ACCENT: [f32; 3] = [0.81, 0.93, 0.59];
+const LOW_POWER: [f32; 3] = [1.0, 0.25, 0.25];
 
 #[derive(Default)]
 pub(crate) struct YuriAssistant {
@@ -755,30 +756,22 @@ fn strip_line_width(width: i32) -> u32 {
     (width.max(1) as f32 / STRIP_TEXT_SCALE) as u32
 }
 
-fn card_stats(row: &PlayerRow) -> String {
-    format!(
-        "{} {}  {} {}  {} {}",
-        crate::i18n::tr("VERA:YuriCredits"),
-        row.credits,
-        crate::i18n::tr("VERA:YuriPower"),
-        row.power,
+fn card_stats(row: &PlayerRow) -> (String, std::ops::Range<usize>) {
+    let credits = format!("{} {}  ", crate::i18n::tr("VERA:YuriCredits"), row.credits);
+    let power = format!("{} {}", crate::i18n::tr("VERA:YuriPower"), row.power);
+    let power_range = credits.len()..credits.len() + power.len();
+    let stats = format!(
+        "{credits}{power}  {} {}",
         crate::i18n::tr("VERA:YuriMiners"),
         row.miners
-    )
+    );
+    (stats, power_range)
 }
 
 fn card_height(font: &BitFont, row: &PlayerRow, width: i32) -> i32 {
     let line_height = strip_line_height(font);
-    let name_lines = font
-        .wrap_layout(&row.name, strip_line_width(width - 10))
-        .lines
-        .len() as i32;
-    let affiliation_lines = font
-        .wrap_layout(&row.affiliation, strip_line_width(width - 10))
-        .lines
-        .len() as i32;
     let stats_lines = font
-        .wrap_layout(&card_stats(row), strip_line_width(width - 10))
+        .wrap_layout(&card_stats(row).0, strip_line_width(width - 10))
         .lines
         .len() as i32;
     let production = if row.production.is_empty() {
@@ -790,9 +783,7 @@ fn card_height(font: &BitFont, row: &PlayerRow, width: i32) -> i32 {
         .wrap_layout(&production, strip_line_width(width - 10))
         .lines
         .len() as i32;
-    (3 + name_lines * line_height).max(20)
-        + (affiliation_lines + stats_lines + production_lines) * line_height
-        + 3
+    (3 + line_height).max(20) + (stats_lines + production_lines) * line_height + 3
 }
 
 fn panel_instances(
@@ -839,39 +830,88 @@ fn panel_instances(
             let color = row.color.map(|value| f32::from(value) / 255.0);
             rect([x, top, width, height], [0.036, 0.071, 0.061], 0.72);
             rect([x, top, 2, height], color, 0.9);
-            let stats = card_stats(row);
+            let (stats, power_range) = card_stats(row);
             let idle = tr("VERA:YuriIdle");
             let production = if row.production.is_empty() {
                 &idle
             } else {
                 &row.production
             };
-            let mut y = top + 3;
-            for (value, available_width, tint) in [
-                (&row.name, width - 10, color),
-                (&row.affiliation, width - 10, SUBTLE),
-                (&stats, width - 10, TEXT),
-                (production, width - 10, SUBTLE),
-            ] {
-                let line_width = strip_line_width(available_width);
-                for span in font.wrap_layout(value, line_width).lines {
-                    if y + line_height > top + height {
-                        break;
+            let available = (width - 10).max(0) as f32;
+            let team = font.truncate_to_width(&row.affiliation, strip_line_width(width - 10));
+            let team_width = font.text_width(&team) as f32 * STRIP_TEXT_SCALE;
+            let name_width = (available - team_width - 4.0).max(0.0);
+            let name = font.truncate_to_width(&row.name, (name_width / STRIP_TEXT_SCALE) as u32);
+            queue_text.extend(font.build_text(
+                &name,
+                (x + 5) as f32,
+                (top + 3) as f32,
+                STRIP_TEXT_SCALE,
+                0.0,
+                color,
+                [0.0; 2],
+            ));
+            queue_text.extend(font.build_text(
+                &team,
+                (x + width - 5) as f32 - team_width,
+                (top + 3) as f32,
+                STRIP_TEXT_SCALE,
+                0.0,
+                SUBTLE,
+                [0.0; 2],
+            ));
+            let mut y = top + 3 + line_height;
+            y = y.max(top + 20);
+            for span in font.wrap_layout(&stats, strip_line_width(width - 10)).lines {
+                if y + line_height > top + height {
+                    break;
+                }
+                let mut start = span.start_byte;
+                for end in [power_range.start, power_range.end, span.end_byte] {
+                    let end = end.clamp(start, span.end_byte);
+                    if end > start {
+                        let prefix = &stats[span.start_byte..start];
+                        let text_x =
+                            (x + 5) as f32 + font.text_width(prefix) as f32 * STRIP_TEXT_SCALE;
+                        let tint = if row.power <= 0
+                            && start >= power_range.start
+                            && start < power_range.end
+                        {
+                            LOW_POWER
+                        } else {
+                            TEXT
+                        };
+                        queue_text.extend(font.build_text(
+                            &stats[start..end],
+                            text_x,
+                            y as f32,
+                            STRIP_TEXT_SCALE,
+                            0.0,
+                            tint,
+                            [0.0; 2],
+                        ));
+                        start = end;
                     }
-                    queue_text.extend(font.build_text(
-                        &value[span.start_byte..span.end_byte],
-                        (x + 5) as f32,
-                        y as f32,
-                        STRIP_TEXT_SCALE,
-                        0.0,
-                        tint,
-                        [0.0; 2],
-                    ));
-                    y += line_height;
                 }
-                if std::ptr::eq(value, &row.name) {
-                    y = y.max(top + 20);
+                y += line_height;
+            }
+            for span in font
+                .wrap_layout(production, strip_line_width(width - 10))
+                .lines
+            {
+                if y + line_height > top + height {
+                    break;
                 }
+                queue_text.extend(font.build_text(
+                    &production[span.start_byte..span.end_byte],
+                    (x + 5) as f32,
+                    y as f32,
+                    STRIP_TEXT_SCALE,
+                    0.0,
+                    SUBTLE,
+                    [0.0; 2],
+                ));
+                y += line_height;
             }
         }
     }
