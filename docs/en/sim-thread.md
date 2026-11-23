@@ -203,8 +203,8 @@ What the snapshot costs the main thread:
 - The records, the Display order, the anims' coordinates, the parachutes
   and the control groups are captured on the worker pool while the scene
   frame is captured on the calling thread. A record asks only what
-  a drawer of that object reads: an action line only for a selected or
-  psychically detected object, the airstrike tint only for a Structure, a
+  a drawer of that object reads: an action line for a selected or psychically detected
+  object, or for enemy orders when Battlefield Assist requests them, the airstrike tint only for a Structure, a
   Carryall's cargo only for an Aircraft, the mind-control count only for a
   capture manager.
 - Before a tick leaves, the pool files the frame's Display members

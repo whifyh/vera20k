@@ -133,6 +133,8 @@ pub(crate) struct SimHost {
     /// Whether frames capture VERA's Convenience Help status rows
     /// ([`Self::show_status_rows`]); off, the capture skips them.
     status_rows: bool,
+    /// Battlefield Assist requests enemy action lines for this match.
+    enemy_actions: bool,
     /// The client modules' local looks of objects ([`Self::set_local_looks`]).
     local_looks: crate::app::presentation::frame::LocalLooks,
     /// Whether frames capture the status templates' amounts
@@ -180,6 +182,7 @@ impl SimHost {
             frame: Default::default(),
             sidebar_types: SidebarTypes::default(),
             status_rows: false,
+            enemy_actions: false,
             local_looks: Default::default(),
             status_amounts: false,
             high_terrain_lift,
@@ -528,6 +531,7 @@ impl SimHost {
                 &self.local_looks,
                 self.status_amounts,
                 self.high_terrain_lift,
+                self.enemy_actions,
             ));
             CapturedFrame {
                 frame,
@@ -585,6 +589,17 @@ impl SimHost {
             return;
         }
         self.status_rows = on;
+        if !self.lent {
+            self.forget_frame();
+        }
+    }
+
+    pub(crate) fn enemy_actions_enabled(&self) -> bool {
+        self.enemy_actions
+    }
+
+    pub(crate) fn toggle_enemy_actions(&mut self) {
+        self.enemy_actions = !self.enemy_actions;
         if !self.lent {
             self.forget_frame();
         }
@@ -659,6 +674,7 @@ impl SimHost {
         self.lend_cost = None;
         self.forget_frame();
         self.sidebar_types = SidebarTypes::default();
+        self.enemy_actions = false;
         self.spare = None;
         let mut runtime = self.runtime.take()?;
         self.dominator_ripples.take_from(&mut runtime.simulation);

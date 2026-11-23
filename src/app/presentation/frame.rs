@@ -1474,6 +1474,7 @@ pub(crate) struct PresentationFrame {
     /// Where the records' buildings on high terrain were placed
     /// ([`Self::high_terrain_lift`]).
     high_terrain: HighTerrainLift,
+    enemy_action_lines: crate::util::lookup_hash::LookupMap<u64, super::target_lines::SelectedActionLine>,
 }
 
 impl PresentationFrame {
@@ -1499,6 +1500,7 @@ impl PresentationFrame {
             &LocalLooks::new(),
             false,
             HighTerrainLift::Native,
+            false,
         )
     }
 
@@ -1513,6 +1515,7 @@ impl PresentationFrame {
         local_looks: &LocalLooks,
         status_amounts: bool,
         high_terrain: HighTerrainLift,
+        enemy_actions: bool,
     ) -> Self {
         let sim = &runtime.simulation;
         let observer_id = sim.session().current_house();
@@ -1547,6 +1550,7 @@ impl PresentationFrame {
         let mut parachute_animations = Default::default();
         let mut control_groups = Default::default();
         let mut records = None;
+        let mut enemy_action_lines = crate::util::lookup_hash::LookupMap::default();
         let mut scene = None;
         let sort = || display_order = Some(NativeDisplayOrder::from_world(sim, Some(at.rules())));
         let gather = || {
@@ -1575,6 +1579,10 @@ impl PresentationFrame {
                 })
             },
             || {
+                if let Some(viewer) = observer_id.filter(|_| enemy_actions) {
+                    enemy_action_lines =
+                        super::yuri_assistant::capture_enemy_action_lines(&at, viewer);
+                }
                 scene = Some(crate::app::presentation::frame_scene::SceneFrame::capture(
                     &at,
                 ))
@@ -1588,8 +1596,14 @@ impl PresentationFrame {
             index,
             spans,
             structures,
-            line_sources,
+            mut line_sources,
         } = listed;
+        if !enemy_action_lines.is_empty() {
+            line_sources.extend(objects.iter().enumerate().filter_map(|(slot, object)| {
+                (!object.may_draw_a_line() && enemy_action_lines.contains_key(&object.id)).then_some(slot)
+            }));
+            line_sources.sort_unstable();
+        }
         let psychic_detection = at.psychic.is_some();
         Self {
             objects,
@@ -1606,6 +1620,7 @@ impl PresentationFrame {
             scene,
             psychic_detection,
             high_terrain,
+            enemy_action_lines,
         }
     }
 
@@ -1698,6 +1713,13 @@ impl PresentationFrame {
     /// [`Self::objects`] the line passes visit, without reading the others.
     pub(crate) fn line_sources(&self) -> impl ExactSizeIterator<Item = &ObjectRecord> {
         self.line_sources.iter().map(|&slot| &self.objects[slot])
+    }
+
+    pub(super) fn enemy_action_line(
+        &self,
+        object: u64,
+    ) -> Option<super::target_lines::SelectedActionLine> {
+        self.enemy_action_lines.get(&object).copied()
     }
 }
 

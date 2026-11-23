@@ -17,6 +17,11 @@ or roll the mouse wheel over the panel when more players are listed.
   cloak and disguise. Turning it off restores the current exploration and fog.
   Radar still requires normal availability. Targeting continues to use the
   match's actual visibility.
+- **Psychic Detection** starts off. Turn it on to see active enemy movement
+  and attack orders through Yuri's native psychic detection lines, even
+  without a Psychic Sensor or outside its range. The lines use each enemy's
+  house colour and follow the normal shroud drawing rules. The switch is
+  independent of player markers.
 
 The panel and switches are available during matches regardless of mode. The
 display choices reset when a scenario is started or restored. They stay in the
