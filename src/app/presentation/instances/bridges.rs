@@ -473,7 +473,7 @@ pub(crate) fn build_bridge_shadow_instances(state: &AppState, out: &mut Vec<Spri
     // Translucent fog: the shadow sweep is a second overlay pass, so it needs
     // the same wall-cell concealment as the body sweep.
     let concealment = (state.translucent_fog_enabled()
-        && !state.match_state.sandbox_full_visibility)
+        && !crate::app::presentation::yuri_shroud::full_visibility(state))
         .then(|| {
             (
                 crate::app::input::commands::preferred_local_owner_name(state)

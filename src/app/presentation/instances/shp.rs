@@ -131,7 +131,7 @@ pub(crate) fn shp_inputs<'a>(
         building_viewport,
         axis: depth_axis(state),
         local_owner,
-        ignore_visibility: state.match_state.sandbox_full_visibility,
+        ignore_visibility: crate::app::presentation::yuri_shroud::full_visibility(state),
         lighting: presentation.lighting.grid(),
         house_colors: presentation.effective_house_color_map(),
         building_zshape: presentation
@@ -1680,8 +1680,9 @@ pub(crate) fn build_building_anim_instances(
     let cells = sim
         .resolved_terrain()
         .map(crate::map::resolved_terrain::NativeCellQuery::isolated);
+    let full_visibility = crate::app::presentation::yuri_shroud::full_visibility(state);
     let shrouded = |cell| {
-        !state.match_state.sandbox_full_visibility
+        !full_visibility
             && local_owner_id
                 .zip(cells.as_ref())
                 .is_some_and(|(viewer, cells)| {

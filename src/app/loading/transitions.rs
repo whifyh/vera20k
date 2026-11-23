@@ -811,6 +811,7 @@ pub(crate) fn apply_map_load_result(state: &mut AppState, result: init::MapLoadR
     state.match_state.input.queued_order_mode = render::OrderMode::Move;
     state.match_state.match_audio.reset_for_new_match();
     state.match_state.sandbox_full_visibility = result.scenario.sandbox_full_visibility;
+    state.match_state.match_presentation.yuri_assistant = Default::default();
 
     // `Start_Scenario @ 0x00683AB0` after `Read_Scenario`: `[Basic] Theme`
     // resolves through `From_Name` (`0x004758F0`); -1 -> `Stop(fade=1)` of the
@@ -930,6 +931,7 @@ pub(crate) fn apply_map_load_result(state: &mut AppState, result: init::MapLoadR
             // Main_Game 0x0048CE7E: State_Machine's admission latch.
             state.match_state.match_presentation.modal_latch = true;
             state.frontend.screen = GameScreen::InGame;
+            crate::app::presentation::yuri_assistant::capture(state);
             // The skirmish shell's chrome atlas draws nothing in a match until
             // the in-game menu or a network dialog opens: the menu's opening
             // (`App::enter_in_game_menu_state`) and the frame loop build it

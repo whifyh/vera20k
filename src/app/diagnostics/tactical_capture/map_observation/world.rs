@@ -680,9 +680,10 @@ pub(super) fn terrain_render_observation(state: &AppState, rx: u16, ry: u16) -> 
         state.match_state.input.camera_x,
         state.match_state.input.camera_y,
     ];
-    let a_source = (!state.match_state.sandbox_full_visibility)
-        .then_some(presentation.shroud_buffer.as_ref())
-        .flatten();
+    let a_source = crate::app::presentation::yuri_shroud::a_plane(
+        presentation.shroud_buffer.as_ref(),
+        crate::app::presentation::yuri_shroud::full_visibility(state),
+    );
     let gpu = &state.renderer.gpu;
     let a_center = center.and_then(|point| {
         a_source?.read_world(

@@ -53,6 +53,9 @@ pub(crate) mod talk_bubble;
 pub(crate) mod target_lines;
 pub(crate) mod ui_overlays;
 pub(crate) mod window_ui;
+pub(crate) mod yuri_assistant;
+pub(crate) mod yuri_markers;
+pub(crate) mod yuri_shroud;
 
 #[cfg(all(test, any(tests_app_presentation, tests_app_presentation_render)))]
 mod passenger_pip_tests;

@@ -122,6 +122,7 @@ impl App {
     /// was lost).
     pub(crate) fn release_in_game_pointer_state(state: &mut AppState) {
         state.match_state.input.tactical_mouse.reset_on_focus_loss();
+        crate::app::presentation::yuri_assistant::cancel_pointer(state);
         state.match_state.input.selection_state.cancel_drag();
         // VERA right-click orders: a double-click cannot span a focus change.
         state.match_state.input.last_selection_click = None;
@@ -949,7 +950,9 @@ impl App {
                 if !state.match_state.paused()
                     && !crate::app::input::campaign_input::is_locked(state) =>
             {
-                if crate::app::presentation::super_timers::wheel(state, lines) {
+                if crate::app::presentation::yuri_assistant::wheel(state, lines)
+                    || crate::app::presentation::super_timers::wheel(state, lines)
+                {
                     return;
                 }
                 // Optional player setting: over the battlefield the wheel
@@ -1461,12 +1464,15 @@ impl ApplicationHandler for App {
                     state: button_state,
                     button,
                     ..
-                } if watching => {
-                    crate::app::match_runtime::watching::mouse(
-                        state,
-                        *button,
-                        button_state.is_pressed(),
-                    );
+                } => {
+                    if !crate::app::presentation::yuri_assistant::pointer(
+                        state, *button, button_state.is_pressed(),
+                    ) && watching
+                    {
+                        crate::app::match_runtime::watching::mouse(
+                            state, *button, button_state.is_pressed(),
+                        );
+                    }
                     return;
                 }
                 WindowEvent::MouseWheel { delta, .. } => {
@@ -1476,7 +1482,9 @@ impl ApplicationHandler for App {
                             (position.y as f32 / 30.0).clamp(-3.0, 3.0)
                         }
                     };
-                    crate::app::input::camera::apply_zoom(state, lines);
+                    if !crate::app::presentation::yuri_assistant::wheel(state, lines) {
+                        crate::app::input::camera::apply_zoom(state, lines);
+                    }
                     return;
                 }
                 // A watcher's window closes as a player's does.

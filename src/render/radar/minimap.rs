@@ -139,8 +139,8 @@ pub struct MinimapRenderer {
     structural_bridge_radar_color: [u8; 3],
     /// Last simulation tick used to refresh the texture.
     last_sim_tick: u64,
-    /// Last fog generation used to refresh the texture.
-    last_fog_generation: u64,
+    /// Last fog generation used to refresh the texture, or no fog in full view.
+    last_fog_generation: Option<u64>,
     /// Last local owner used for fog-aware refresh.
     last_visibility_owner: Option<InternedId>,
     last_radar_terrain_dirty_generation: u64,
@@ -238,7 +238,7 @@ impl MinimapRenderer {
                 overlay_radar_colors,
             ),
             last_sim_tick: u64::MAX,
-            last_fog_generation: u64::MAX,
+            last_fog_generation: None,
             last_visibility_owner: None,
             last_radar_terrain_dirty_generation: u64::MAX,
             last_relation_color_generation: u64::MAX,
@@ -350,7 +350,7 @@ impl MinimapRenderer {
         self.installed_playfield_authority = Some(authority);
         self.rgba_scratch.resize(self.base_terrain_rgba.len(), 0);
         self.last_sim_tick = u64::MAX;
-        self.last_fog_generation = u64::MAX;
+        self.last_fog_generation = None;
         self.last_radar_terrain_dirty_generation = u64::MAX;
         self.viewport_state.reset_for_rebuild();
         if action40_rebuild {
@@ -388,7 +388,7 @@ impl MinimapRenderer {
 
     pub fn mark_stale(&mut self) {
         self.last_sim_tick = u64::MAX;
-        self.last_fog_generation = u64::MAX;
+        self.last_fog_generation = None;
         // The next full reconcile derives from restored live CellClass
         // authority; it never relies on a dirty replay from the abandoned
         // timeline, so that timeline's undrawn marks go too.
@@ -454,11 +454,9 @@ impl MinimapRenderer {
         // edge becomes -2. So its radar shows regrown cells late or, for fog,
         // not at all. VERA composes shroud and fog from the live cell flags
         // on every fog change and shows the regrowth at once.
-        let fog_generation = if full_visibility {
-            0
-        } else {
-            fog.view_generation()
-        };
+        // A fresh fog plane can be generation zero, so full view must have
+        // its own cache identity even when it changes without a game tick.
+        let fog_generation = (!full_visibility).then(|| fog.view_generation());
         let visibility_owner = local_owner;
         if sim_tick == self.last_sim_tick
             && fog_generation == self.last_fog_generation
@@ -672,7 +670,7 @@ impl MinimapRenderer {
             }
         }
 
-        let visibility = (fog_generation, visibility_owner, full_visibility);
+        let visibility = (fog_generation.unwrap_or(0), visibility_owner, full_visibility);
         let consumed_radar_terrain_generation = staged_radar_terrain_update.finish_infallible(
             &mut self.last_radar_terrain_dirty_generation,
             || {

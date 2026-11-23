@@ -29,7 +29,7 @@ pub(crate) fn build_fogged_instances(state: &AppState) -> ObjectLayerPass {
     ) else {
         return ObjectLayerPass::default();
     };
-    if state.match_state.sandbox_full_visibility {
+    if crate::app::presentation::yuri_shroud::full_visibility(state) {
         return ObjectLayerPass::default();
     }
     let sim = &runtime.simulation;

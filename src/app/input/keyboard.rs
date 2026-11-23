@@ -79,6 +79,21 @@ pub(crate) fn in_game_key_edge(
         edge.location,
         state.match_state.input.hotkey_modifiers,
     );
+    let modifiers = state.match_state.input.hotkey_modifiers;
+    let assistant_handled = !locked
+        && !paused_at_event
+        && edge.state.is_pressed()
+        && !edge.repeat
+        && modifiers.alt_key()
+        && modifiers.shift_key()
+        && !modifiers.control_key()
+        && !modifiers.super_key()
+        && resolution == hotkeys::HotkeyResolution::Unhandled
+        && match edge.physical {
+            KeyCode::KeyR => crate::app::presentation::yuri_assistant::toggle_panel(state),
+            KeyCode::KeyB => crate::app::presentation::yuri_shroud::toggle(state),
+            _ => false,
+        };
     // EncodeAndEnqueue54F200 admits Escape while A8ED9C is set and refuses
     // other buffered keys. ProcessCommand55DF80 then falls back to Options
     // for the Escape base key even if its ordinary binding cannot execute.
@@ -129,7 +144,7 @@ pub(crate) fn in_game_key_edge(
                 .formation_line
                 .press_key(edge.physical);
         }
-        if edge.state.is_pressed() && !edge.repeat && !consumed {
+        if edge.state.is_pressed() && !edge.repeat && !consumed && !assistant_handled {
             crate::app::input::dispatch::handle_hotkey_pressed(state, resolution, edge.physical);
         }
     }

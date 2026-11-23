@@ -1429,26 +1429,20 @@ impl App {
                         &mut encoder,
                         &view,
                     );
-                    crate::app::presentation::window_ui::draw_battlefield(
-                        state,
-                        &mut encoder,
-                        &view,
-                        render_output.software_cursor,
-                    );
                     render_output
                 } else {
                     let render_output = render::render_game(state, &mut encoder, times, cadence)?;
                     state
                         .renderer
                         .copy_game_frame_to(&mut encoder, &output.texture);
-                    render::draw_software_cursor(
-                        state,
-                        &mut encoder,
-                        &view,
-                        render_output.software_cursor,
-                    );
                     render_output
                 };
+                crate::app::presentation::window_ui::draw_battlefield(
+                    state,
+                    &mut encoder,
+                    &view,
+                    game_output.software_cursor,
+                );
                 game_render_output = Some(game_output);
             }
             GameScreen::MissionResult { title, detail } => {

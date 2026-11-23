@@ -994,7 +994,7 @@ pub(crate) fn build_control_group_status_instances(
         &frame.scene.control_groups,
         hovered_entity_id,
         local_owner_id,
-        state.match_state.sandbox_full_visibility,
+        crate::app::presentation::yuri_shroud::full_visibility(state),
         &state.match_state.match_presentation.house_color_map,
         &rules.house_color_ramps,
         &state.renderer.bit_font,

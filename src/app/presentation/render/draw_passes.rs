@@ -12,7 +12,6 @@ use crate::app::presentation::sidebar_render::{begin_main_load_pass, begin_main_
 use crate::app::presentation::sidebar_surface::{
     SIDEBAR_STREAMS, SidebarPart, SidebarPicture, SidebarRedraw, TEXT_LAYERS, VIEWPORT_OUTLINE,
 };
-use crate::app::presentation::ui_overlays::software_cursor_texture;
 use crate::render::batch::{BatchRenderer, BatchTexture, InstanceBufferPool, SpriteInstance};
 use crate::render::bridge_atlas::BridgeAtlas;
 use crate::render::overlay_atlas::OverlayAtlas;
@@ -406,10 +405,14 @@ pub(super) fn dispatch_draw_passes(
         .world_zoom_pass
         .as_ref()
         .map_or([x, y, w, h], |zoom| zoom.world_clip([x, y, w, h]));
+    let a_plane = crate::app::presentation::yuri_shroud::a_plane(
+        state.match_state.match_presentation.shroud_buffer.as_ref(),
+        crate::app::presentation::yuri_shroud::full_visibility(state),
+    );
     let ground = GroundFrame {
         terrain: data.terrain,
         smudge: data.smudge,
-        a_plane: state.match_state.match_presentation.shroud_buffer.as_ref(),
+        a_plane,
     };
     let terrain_step = {
         let presentation = &state.match_state.match_presentation;
@@ -419,10 +422,7 @@ pub(super) fn dispatch_draw_passes(
             streams: TERRAIN_STREAMS.map(|stream| pool.generation(stream)),
             camera: batch.camera_uniform(),
             camera_group: batch.camera_bind_group().clone(),
-            a_plane: presentation
-                .shroud_buffer
-                .as_ref()
-                .map_or(0, |shroud| shroud.generation()),
+            a_plane: a_plane.map_or(0, |shroud| shroud.generation()),
             tactical: [tac_x, tac_y, tac_w, tac_h],
             fogged_sources: fogged_sources(presentation, batch, &data.fogged_objects.runs),
             atlases: [
@@ -1211,9 +1211,7 @@ pub(super) fn dispatch_draw_passes(
             state.renderer.batch_renderer.create_frame_world_cameras(
                 &state.renderer.gpu.device,
                 state.match_state.input.zoom_level,
-                (!state.match_state.sandbox_full_visibility)
-                    .then_some(state.match_state.match_presentation.shroud_buffer.as_ref())
-                    .flatten(),
+                a_plane,
             )
         });
     let mut pass = begin_main_load_pass(encoder, view, frame_depth);
@@ -1239,6 +1237,29 @@ pub(super) fn dispatch_draw_passes(
     // boxes, at the window's pixels after the zoom (`window_ui`); their
     // layers are left out of the frame.
     let text_in_frame = crate::app::presentation::window_ui::battlefield_raster(state).is_none();
+    if text_in_frame {
+        use crate::app::presentation::yuri_markers::{SHAPES, TEXT};
+
+        draw_pooled_ui_passthrough(
+            &mut pass,
+            &state.renderer.batch_renderer,
+            pool,
+            state
+                .match_state
+                .match_presentation
+                .selection_overlay
+                .as_ref()
+                .map(|overlay| overlay.white_texture()),
+            SHAPES,
+        );
+        draw_pooled_ui_passthrough(
+            &mut pass,
+            &state.renderer.batch_renderer,
+            pool,
+            Some(state.renderer.bit_font.atlas()),
+            TEXT,
+        );
+    }
     // --- Step 10.6: timer lines ---
     // TacticalClass::Draw's Scenario, Super and blackout timers
     // (`0x006D4941..0x006D4B25`) follow the sparkles: black boxes, then text,
@@ -1476,7 +1497,7 @@ pub(super) fn dispatch_draw_passes(
     // Active YR ScreenCaptureCommandClass::Execute (0x00537BC0) hides
     // WWMouse while copying the already-presented client. This frame keeps
     // every completed UI/sidebar surface and no cursor: the cursor goes over
-    // its copies (`draw_software_cursor`, `window_ui::draw_battlefield`).
+    // its window copy (`window_ui::draw_battlefield`).
     drop(pass);
     state
         .renderer
@@ -1489,32 +1510,6 @@ pub(super) fn dispatch_draw_passes(
             state.renderer.gpu.config.width,
             state.renderer.gpu.config.height,
         );
-}
-
-/// An unzoomed match's software cursor, over the window's copy of the frame.
-pub(crate) fn draw_software_cursor(
-    state: &AppState,
-    encoder: &mut wgpu::CommandEncoder,
-    view: &wgpu::TextureView,
-    cursor: Option<crate::app::presentation::ui_overlays::SoftwareCursorDraw>,
-) {
-    let Some(texture) = cursor.and_then(|draw| software_cursor_texture(state, draw)) else {
-        return;
-    };
-    let frame_depth = state
-        .renderer
-        .world_zoom_pass
-        .as_ref()
-        .map_or(&state.renderer.depth_view, |zoom| zoom.frame_depth_view());
-    let mut pass = begin_main_load_pass(encoder, view, frame_depth);
-    pass.set_scissor_rect(0, 0, state.render_width(), state.render_height());
-    draw_pooled_ui(
-        &mut pass,
-        &state.renderer.batch_renderer,
-        &state.renderer.instance_pool,
-        Some(texture),
-        "software_cursor",
-    );
 }
 
 // ---------------------------------------------------------------------------

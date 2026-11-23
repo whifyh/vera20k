@@ -252,6 +252,16 @@ impl PlannedObjects {
         }
     }
 
+    pub(crate) fn building_pieces(
+        &self,
+        object: &PlannedObjectInstance,
+    ) -> &[PlannedBuildingPieceInstance] {
+        match object.sprites {
+            ParentSprites::Object(_) => &[],
+            ParentSprites::Building(span) => &self.sprites.building_pieces[span.range()],
+        }
+    }
+
     /// The parents, each with its own sprites, for a test to read or plan
     /// again.
     #[cfg(test)]

@@ -204,6 +204,7 @@ pub(super) fn build_world_instances(
     cursor: &crate::app::input::cursor::CursorTargets,
 ) -> WorldInstances {
     let hover = cursor.hover;
+    let full_visibility = crate::app::presentation::yuri_shroud::full_visibility(state);
     let terrain_started = Instant::now();
     // The draw before hands its tile list back (`render_game`).
     let terrain_buffer = std::mem::take(
@@ -520,7 +521,7 @@ pub(super) fn build_world_instances(
                         ],
                         size: [sw, sh],
                         zoom: state.match_state.input.zoom_level,
-                        ignore_visibility: state.match_state.sandbox_full_visibility,
+                        ignore_visibility: full_visibility,
                     },
                     state.health_bar_mode(),
                 );
@@ -600,7 +601,7 @@ pub(super) fn build_world_instances(
                                 ],
                                 size: [sw, sh],
                                 zoom: state.match_state.input.zoom_level,
-                                ignore_visibility: state.match_state.sandbox_full_visibility,
+                                ignore_visibility: full_visibility,
                             },
                             true,
                         );
@@ -645,7 +646,7 @@ pub(super) fn build_world_instances(
         state.match_state.sim_runtime.frame(),
     ) {
         let sim = &rt.simulation;
-        if let Some(viewer) = instances::translucent_fog_viewer(state, sim) {
+        if !full_visibility && let Some(viewer) = instances::translucent_fog_viewer(state, sim) {
             let rules = &rt.resources.rules;
             let fog_of_war = sim.session().game_options().fog_of_war;
             let concealed = |entity: &crate::app::presentation::frame::ObjectRecord| {
@@ -701,6 +702,7 @@ pub(super) fn build_world_instances(
             });
         }
     }
+    crate::app::presentation::yuri_markers::build(state, &planned_objects, full_visibility);
     // Native +99 is set before a Building's body opportunity, independently
     // of successful pixels. Empty body frames still have a retained parent.
     let building_body_opportunities = planned_objects
@@ -825,7 +827,8 @@ fn build_pixel_fx_sparkle_instances(state: &AppState, sw: f32, sh: f32) -> Vec<S
         );
 
     let local_owner_name = crate::app::input::commands::preferred_local_owner_name(state);
-    let local_owner_id = match (state.match_state.sandbox_full_visibility, &local_owner_name) {
+    let full_visibility = crate::app::presentation::yuri_shroud::full_visibility(state);
+    let local_owner_id = match (full_visibility, &local_owner_name) {
         (false, Some(owner)) => sim.interner().get(owner),
         _ => None,
     };
@@ -834,7 +837,7 @@ fn build_pixel_fx_sparkle_instances(state: &AppState, sw: f32, sh: f32) -> Vec<S
         wall_ms: crate::app::match_runtime::frame_pacer::wall_clock_ms() as u32,
         enable_extra_animations,
         local_owner_id,
-        sandbox_full_visibility: state.match_state.sandbox_full_visibility,
+        sandbox_full_visibility: full_visibility,
         resolved_terrain: resolved,
         overlays,
         overlay_registry,
@@ -1029,7 +1032,7 @@ pub(super) fn update_minimap(state: &mut AppState, local_owner: &Option<String>)
         );
     }
 
-    let full_visibility = state.match_state.sandbox_full_visibility;
+    let full_visibility = crate::app::presentation::yuri_shroud::full_visibility(state);
     let beacon_draws = crate::app::match_runtime::beacons::draws(state);
     let presentation = &mut state.match_state.match_presentation;
     if let (Some(minimap), Some(runtime), Some(frame)) = (

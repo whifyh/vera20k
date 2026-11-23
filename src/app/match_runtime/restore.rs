@@ -121,6 +121,8 @@ pub(crate) fn commit_prepared_load(
     // Load rearms614; reapply physical audio without a new pause acquisition.
     super::scenario_pause::resume(state, wall_ms);
     state.match_state.sandbox_full_visibility = false;
+    state.match_state.match_presentation.yuri_assistant = Default::default();
+    crate::app::presentation::yuri_assistant::capture(state);
     let runtime = state
         .match_state
         .sim_runtime

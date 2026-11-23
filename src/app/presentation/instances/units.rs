@@ -543,7 +543,7 @@ pub(crate) fn unit_visitor<'a>(
     let admission = super::helpers::TacticalAdmission::of_state(state);
     let local_owner = crate::app::input::commands::preferred_local_owner_name(state);
     let local_owner_id = local_owner.as_deref().and_then(|o| sim.interner().get(o));
-    let ignore_visibility = state.match_state.sandbox_full_visibility;
+    let ignore_visibility = crate::app::presentation::yuri_shroud::full_visibility(state);
     let art_reg: Option<&crate::rules::art_data::ArtRegistry> =
         state.rules().map(|rules| rules.art());
     let terrain = state

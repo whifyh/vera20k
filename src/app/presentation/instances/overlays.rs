@@ -1256,7 +1256,7 @@ pub(crate) fn build_overlay_instances(
                 (
                     viewer.filter(|_| {
                         state.translucent_fog_enabled()
-                            && !state.match_state.sandbox_full_visibility
+                            && !crate::app::presentation::yuri_shroud::full_visibility(state)
                     }),
                     Some(sim.fog()),
                     sim.session().game_options().fog_of_war,

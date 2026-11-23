@@ -1,0 +1,423 @@
+//! Enemy markers over the bodies the tactical renderer already planned.
+
+use std::ops::Range;
+
+use super::render::draw_plan_lowering::{ObjectTexture, PlannedObjectInstance, PlannedObjects};
+use crate::app::AppState;
+use crate::map::entities::EntityCategory;
+use crate::render::batch::SpriteInstance;
+use crate::render::bit_font::{BitFont, TextRaster};
+use crate::render::tactical_draw_plan::BuildingPieceKind;
+use crate::render::terrain_draw::TerrainPiece;
+use crate::sim::intern::InternedId;
+use crate::util::lookup_hash::{LookupMap, LookupSet};
+
+pub(crate) const SHAPES: &str = "yuri_marker_shapes";
+pub(crate) const TEXT: &str = "yuri_marker_text";
+
+// Work stays bounded even when the entire tactical view is packed with units.
+const MAX_MARKERS: usize = 512;
+const MAX_NAMES: usize = 128;
+const NAME_WIDTH: u32 = 96;
+
+#[derive(Default)]
+pub(crate) struct MarkerInstances {
+    pub(crate) shapes: Vec<SpriteInstance>,
+    pub(crate) text: Vec<SpriteInstance>,
+    // Glyph quads refer to this frame's atlas only. Keep the allocations,
+    // and reuse one layout for every visible instance of the same type.
+    glyphs: Vec<SpriteInstance>,
+    names: LookupMap<(EntityCategory, InternedId), NameRun>,
+    occupied_name_cells: LookupSet<(i32, i32)>,
+    colors: LookupMap<InternedId, [f32; 3]>,
+}
+
+struct NameRun {
+    width: f32,
+    glyphs: Range<usize>,
+}
+
+#[derive(Clone, Copy)]
+struct MarkerView {
+    projection: TextRaster,
+    // All four edges in the final frame or window's pixels, before its
+    // UI camera translation.
+    clip: [f32; 4],
+    ui_translation: [f32; 2],
+}
+
+impl MarkerView {
+    fn new(state: &AppState) -> Self {
+        let camera = state.renderer.batch_renderer.ui_camera_uniform().camera_pos;
+        let raster = super::window_ui::battlefield_raster(state);
+        let origin = raster.map_or([0.0; 2], |raster| raster.origin);
+        let scale = raster.map_or(1.0, |raster| raster.scale);
+        let (x, y, width, height) = crate::app::input::camera::tactical_viewport_px(state);
+        Self {
+            projection: TextRaster {
+                scale: state.match_state.input.zoom_level * scale,
+                origin,
+                camera,
+            },
+            clip: [
+                origin[0] + x as f32 * scale,
+                origin[1] + y as f32 * scale,
+                origin[0] + (x + width) as f32 * scale,
+                origin[1] + (y + height) as f32 * scale,
+            ],
+            ui_translation: if raster.is_some() { [0.0; 2] } else { camera },
+        }
+    }
+
+    fn outline(self, bounds: [f32; 4]) -> Option<[f32; 4]> {
+        let [x0, y0] = self.projection.point([bounds[0], bounds[1]]);
+        let [x1, y1] = self.projection.point([bounds[2], bounds[3]]);
+        let [left, top, right, bottom] = self.clip;
+        if x0 >= right || x1 <= left || y0 >= bottom || y1 <= top {
+            return None;
+        }
+        Some([
+            x0.round() - 2.0,
+            y0.round() - 2.0,
+            x1.round() + 2.0,
+            y1.round() + 2.0,
+        ])
+    }
+
+    fn solid(self, [x, y, width, height]: [f32; 4], tint: [f32; 3], alpha: f32) -> SpriteInstance {
+        SpriteInstance {
+            position: [x + self.ui_translation[0], y + self.ui_translation[1]],
+            size: [width, height],
+            uv_size: [1.0; 2],
+            tint,
+            alpha,
+            ..Default::default()
+        }
+    }
+}
+
+/// Called after the renderer's fog and object culling, before its art plan
+/// lowers to GPU batches. No extra Display or world-object traversal.
+pub(crate) fn build(state: &AppState, planned: &PlannedObjects, full_visibility: bool) {
+    let presentation = &state.match_state.match_presentation;
+    let assistant = &presentation.yuri_assistant;
+    let mut out = assistant.marker_instances.borrow_mut();
+    out.shapes.clear();
+    out.text.clear();
+    if !assistant.markers_active()
+        || !super::yuri_shroud::available(state)
+        || presentation.chrono_screen.overrides_tactical_draw()
+    {
+        return;
+    }
+    let host = &state.match_state.sim_runtime;
+    let (Some(runtime), Some(frame)) = (host.presentation(), host.frame()) else {
+        return;
+    };
+    let sim = &runtime.simulation;
+    let Some(viewer) = sim.session().current_house() else {
+        return;
+    };
+    let current_sight_only = sim.session().game_options().fog_of_war;
+    let sources = super::house_ui::HouseUiSources::from_state(state, "");
+    let view = MarkerView::new(state);
+    let font = &state.renderer.bit_font;
+    let old_raster = font.set_raster(TextRaster::NATIVE);
+    out.glyphs.clear();
+    out.names.clear();
+    out.occupied_name_cells.clear();
+    out.colors.clear();
+    let mut drawn = 0;
+    let mut named = 0;
+    for parent in planned.iter() {
+        let Some(entity) = frame.object(parent.parent.id) else {
+            continue;
+        };
+        let hp = entity.health.current();
+        let owner = entity.owner();
+        if !assistant.marks(owner)
+            || hp <= 0
+            || !entity.is_object_alive()
+            || entity.in_limbo()
+            || entity.crash.is_crashing()
+            || entity.sinking.is_active()
+            || entity.seen.disguised_to_observer
+            || entity.seen.disguise_hides_house
+        {
+            continue;
+        }
+        let Some(outline) = body_bounds(planned, parent).and_then(|rect| view.outline(rect)) else {
+            continue;
+        };
+        // The stock draw plan also contains sprites that the A plane blacks out.
+        // Our overlay runs after that plane, so it has to ask the cell gate.
+        if !full_visibility
+            && !super::instances::cell_shows_objects(
+                viewer,
+                sim.fog(),
+                entity.position.rx(),
+                entity.position.ry(),
+                current_sight_only,
+            )
+        {
+            continue;
+        }
+        let color = *out.colors.entry(owner).or_insert_with(|| {
+            sources
+                .text_rgb(sim, owner)
+                .map(|c| 0.18 + 0.82 * f32::from(c) / 255.0)
+        });
+        let type_ref = entity.type_ref();
+        let category = entity.category();
+        let kind = sim.interner().object_type_in_category(
+            type_ref,
+            category.into(),
+            &runtime.resources.rules,
+        );
+        out.corners_and_health(
+            view,
+            outline,
+            color,
+            hp,
+            kind.map_or(hp, |kind| kind.strength),
+        );
+        if named < MAX_NAMES
+            && out.name(font, view, outline, (category, type_ref), || {
+                kind.and_then(|kind| kind.ui_name.as_deref())
+                    .and_then(|key| state.process_assets.csf.as_ref()?.get(key))
+                    .unwrap_or_else(|| sim.interner().resolve(type_ref))
+            })
+        {
+            named += 1;
+        }
+        drawn += 1;
+        if drawn == MAX_MARKERS {
+            break;
+        }
+    }
+    font.set_raster(old_raster);
+}
+
+/// The body sprite's actual current position includes building offsets,
+/// locomotor draw height, and the current viewer's pose. Shadows and
+/// building attachments must not move a marker away from that body.
+fn body_bounds(plan: &PlannedObjects, parent: &PlannedObjectInstance) -> Option<[f32; 4]> {
+    let ordinary = plan.pieces(parent).iter().filter_map(|piece| {
+        let body = matches!(
+            piece.target,
+            ObjectTexture::ShpPage(_)
+                | ObjectTexture::UnitAtlasPage(_)
+                | ObjectTexture::UnitPosePage(_)
+                | ObjectTexture::TerrainShp(TerrainPiece::Body)
+                | ObjectTexture::SpriteAtlasEdit(_, TerrainPiece::Body)
+        ) && piece.instance.draw_state.fx_flags & crate::render::draw_state::FX_SHADOW
+            == 0;
+        body.then_some(&piece.instance)
+    });
+    let buildings = plan.building_pieces(parent).iter().filter_map(|piece| {
+        matches!(
+            piece.kind,
+            BuildingPieceKind::Body | BuildingPieceKind::BuildupOrSpecial
+        )
+        .then_some(&piece.instance)
+    });
+    let mut bounds = [
+        f32::INFINITY,
+        f32::INFINITY,
+        f32::NEG_INFINITY,
+        f32::NEG_INFINITY,
+    ];
+    for sprite in ordinary.chain(buildings) {
+        let [x, y] = sprite.position;
+        let [width, height] = sprite.size;
+        if sprite.alpha > 0.0 && width > 0.0 && height > 0.0 {
+            bounds[0] = bounds[0].min(x);
+            bounds[1] = bounds[1].min(y);
+            bounds[2] = bounds[2].max(x + width);
+            bounds[3] = bounds[3].max(y + height);
+        }
+    }
+    bounds.iter().all(|edge| edge.is_finite()).then_some(bounds)
+}
+
+impl MarkerInstances {
+    fn corners_and_health(
+        &mut self,
+        view: MarkerView,
+        [left, top, right, bottom]: [f32; 4],
+        color: [f32; 3],
+        hp: i32,
+        strength: i32,
+    ) {
+        let width = right - left;
+        let height = bottom - top;
+        let arm = (width.min(height) * 0.25).round().clamp(2.0, 9.0);
+        let line = 1.0;
+        for (x, horizontal) in [(left, left), (right - line, right - arm)] {
+            for (y, vertical) in [(top, top + line), (bottom - line, bottom - arm)] {
+                self.shapes
+                    .push(view.solid([horizontal, y, arm, line], color, 1.0));
+                self.shapes
+                    .push(view.solid([x, vertical, line, arm - line], color, 1.0));
+            }
+        }
+        let bar_width = width.clamp(8.0, 40.0);
+        let x = ((left + right - bar_width) * 0.5).round();
+        let ratio = (hp as f32 / strength.max(1) as f32).clamp(0.0, 1.0);
+        let fill = if ratio < 0.25 {
+            [0.98, 0.34, 0.3]
+        } else if ratio < 0.5 {
+            [0.98, 0.76, 0.24]
+        } else {
+            [0.38, 0.88, 0.52]
+        };
+        self.shapes.extend([
+            view.solid([x, top - 4.0, bar_width, 3.0], [0.04, 0.08, 0.07], 0.92),
+            view.solid(
+                [x + 1.0, top - 3.0, (bar_width - 2.0) * ratio, 1.0],
+                fill,
+                1.0,
+            ),
+        ]);
+    }
+
+    fn name<'a>(
+        &mut self,
+        font: &BitFont,
+        view: MarkerView,
+        [left, top, right, _]: [f32; 4],
+        kind: (EntityCategory, InternedId),
+        label: impl FnOnce() -> &'a str,
+    ) -> bool {
+        let height = font.cell_height() + 2.0;
+        let y = top - 6.0 - height;
+        let center = (left + right) * 0.5;
+        if y < view.clip[1] || center < view.clip[0] || center > view.clip[2] {
+            return false;
+        }
+        // Keep the name cells anchored to the map at the current scale, so
+        // camera panning does not continually replace labels within a group.
+        let [camera_x, camera_y] = view.projection.camera;
+        let [origin_x, origin_y] = view.projection.origin;
+        let map_offset_x = camera_x * view.projection.scale - origin_x;
+        let map_offset_y = camera_y * view.projection.scale - origin_y;
+        let col = |x: f32| ((x + map_offset_x) / 24.0).floor() as i32;
+        let row = |y: f32| ((y + map_offset_y) / 16.0).floor() as i32;
+        if self.occupied_name_cells.contains(&(col(center), row(y)))
+            || (self.names.len() >= MAX_NAMES && !self.names.contains_key(&kind))
+        {
+            return false;
+        }
+        let run = self.names.entry(kind).or_insert_with(|| {
+            let text = label();
+            let end = text
+                .char_indices()
+                .nth(48)
+                .map_or(text.len(), |(byte, _)| byte);
+            let text = font.truncate_to_width(&text[..end], NAME_WIDTH);
+            let start = self.glyphs.len();
+            self.glyphs.extend(font.build_text(
+                &text,
+                0.0,
+                0.0,
+                1.0,
+                0.0,
+                [0.94, 0.97, 0.93],
+                [0.0; 2],
+            ));
+            NameRun {
+                width: font.text_width(&text) as f32 + 6.0,
+                glyphs: start..self.glyphs.len(),
+            }
+        });
+        let x = (center - run.width * 0.5).round();
+        if run.glyphs.is_empty() || x < view.clip[0] || x + run.width > view.clip[2] {
+            return false;
+        }
+        // Coarse screen cells suppress colliding labels in tightly packed
+        // armies while still showing each admitted unit's corners and HP.
+        let cols = col(x)..=col(x + run.width);
+        let rows = row(y)..=row(y + height);
+        let cells = || {
+            rows.clone()
+                .flat_map(|row| cols.clone().map(move |col| (col, row)))
+        };
+        if cells().any(|cell| self.occupied_name_cells.contains(&cell)) {
+            return false;
+        }
+        self.occupied_name_cells.extend(cells());
+        self.shapes
+            .push(view.solid([x, y, run.width, height], [0.04, 0.08, 0.07], 0.82));
+        let offset = [
+            x + view.ui_translation[0] + 3.0,
+            y + view.ui_translation[1] + 1.0,
+        ];
+        self.text.extend(
+            self.glyphs[run.glyphs.clone()]
+                .iter()
+                .map(|glyph| SpriteInstance {
+                    position: [glyph.position[0] + offset[0], glyph.position[1] + offset[1]],
+                    ..*glyph
+                }),
+        );
+        true
+    }
+}
+
+#[cfg(all(test, tests_app_presentation))]
+mod tests {
+    use super::*;
+    use crate::app::presentation::render::draw_plan_lowering::ObjectPieceInstance;
+    use crate::render::tactical_draw_plan::{
+        BlitPolicy, ObjectDraw, RenderZPolicy, SpriteEncoding, TacticalLayer,
+    };
+
+    #[test]
+    fn aircraft_marker_uses_the_body_and_never_the_displaced_shadow() {
+        let mut plan = PlannedObjects::default();
+        let piece = |position| ObjectPieceInstance {
+            target: ObjectTexture::UnitAtlasPage(0),
+            render_z: RenderZPolicy::ReadOnly,
+            instance: SpriteInstance {
+                position,
+                size: [20.0, 18.0],
+                alpha: 1.0,
+                ..Default::default()
+            },
+        };
+        let body = piece([200.0, 100.0]);
+        let mut shadow = piece([206.0, 190.0]);
+        shadow.instance.draw_state.fx_flags = crate::render::draw_state::FX_SHADOW;
+        let parent = ObjectDraw {
+            id: 1,
+            layer: TacticalLayer(3),
+            display_order: 0,
+            policy: BlitPolicy::z_read(SpriteEncoding::Voxel),
+        };
+        plan.object(parent, [shadow, body]);
+        assert_eq!(
+            plan.iter()
+                .next()
+                .and_then(|parent| body_bounds(&plan, parent)),
+            Some([200.0, 100.0, 220.0, 118.0])
+        );
+    }
+
+    #[test]
+    fn marker_outline_follows_the_combined_world_and_window_projection() {
+        let view = MarkerView {
+            projection: TextRaster {
+                scale: 3.0,
+                camera: [80.0, 90.0],
+                origin: [10.0, 20.0],
+            },
+            clip: [10.0, 20.0, 310.0, 220.0],
+            ui_translation: [0.0; 2],
+        };
+        assert_eq!(
+            view.outline([100.0, 110.0, 120.0, 125.0]),
+            Some([68.0, 78.0, 132.0, 127.0])
+        );
+        assert!(view.outline([40.0, 110.0, 60.0, 125.0]).is_none());
+    }
+}

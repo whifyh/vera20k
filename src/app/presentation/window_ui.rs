@@ -20,8 +20,8 @@
 //!
 //! The screenshot key's copy of the previous frame (`render::screenshot`)
 //! takes this frame's draws here, all but the cursor's
-//! ([`WindowUi::draw_screenshot_text`]). Outside a zoomed match, at the
-//! Normal Sidebar size, the frame is the window and everything stays in it.
+//! ([`WindowUi::draw_screenshot_text`]). The assistant uses window pixels at
+//! every zoom, sharing the software cursor's final pass.
 
 use std::cell::RefCell;
 
@@ -304,9 +304,10 @@ pub(crate) fn draw_battlefield(
     view: &wgpu::TextureView,
     software_cursor: Option<crate::app::presentation::ui_overlays::SoftwareCursorDraw>,
 ) {
-    let Some(zoom) = zoom_raster(state) else {
+    let zoom = zoom_raster(state);
+    if zoom.is_none() && software_cursor.is_none() && !super::yuri_assistant::visible(state) {
         return;
-    };
+    }
     let renderer = &state.renderer;
     let pool = &renderer.instance_pool;
     let white = state
@@ -323,7 +324,7 @@ pub(crate) fn draw_battlefield(
         }
     };
     let mut pass = renderer.window_ui.begin_pass(state, encoder, view);
-    if battlefield_raster(state).is_some() {
+    if let Some(zoom) = zoom.filter(|_| battlefield_raster(state).is_some()) {
         use crate::app::presentation::sidebar_surface::{self, ColumnText};
         // The sidebar column's text, where its copy would resample it, over
         // the window copy within the column; the timers keep to the
@@ -336,6 +337,8 @@ pub(crate) fn draw_battlefield(
         }
         // The timers keep the tactical view's clip.
         let tactical = window_rect(zoom, crate::app::input::camera::tactical_viewport_px(state));
+        layer(&mut pass, white, super::yuri_markers::SHAPES, tactical);
+        layer(&mut pass, Some(atlas), super::yuri_markers::TEXT, tactical);
         layer(&mut pass, white, "super_timer_fill", tactical);
         layer(&mut pass, Some(atlas), "super_timer_text", tactical);
         for (texture, key) in [
@@ -356,6 +359,7 @@ pub(crate) fn draw_battlefield(
             pass.draw(atlas, buffer, *count, *scissor);
         }
     }
+    super::yuri_assistant::draw_panel(state, &mut pass);
     if let (Some(texture), Some((buffer, count))) = (
         software_cursor.and_then(|draw| {
             crate::app::presentation::ui_overlays::software_cursor_texture(state, draw)

@@ -170,6 +170,7 @@ fn switch_view(state: &mut AppState, next: View) {
         .reset_cameo_seed();
     state.match_state.refresh_relation_colors();
     show_sight(state);
+    crate::app::presentation::yuri_assistant::capture(state);
     // No House update reports the radar of the House now followed: its
     // housing opens or closes to that House's as a change there would.
     let available = crate::app::presentation::building_anim::local_has_radar(state);

@@ -391,6 +391,7 @@ impl App {
         let was_open = previous.is_open();
         let will_be_open = next.is_open();
         if !was_open && will_be_open {
+            crate::app::presentation::yuri_assistant::cancel_pointer(state);
             // The skirmish shell's chrome atlas, dropped when the match
             // started: the menu's pages draw with it
             // (`native_in_game_shell_active`), so it is back before anything
