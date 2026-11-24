@@ -3585,3 +3585,110 @@ fn engineer_hut_context_keeps_unhandled_actors_in_selection_order() {
         );
     }
 }
+
+#[test]
+fn force_orders_produces_plain_move_and_object_attack_for_a_foreign_tank() {
+    use crate::app::input::commands::ordinary_cell_move_goal;
+    use crate::sim::command::BattlefieldAssistRecord;
+    use crate::sim::scenario_session::ScenarioGameMode;
+    use crate::sim::world::BattlefieldAssistAction;
+
+    let Some(battle) = crate::rules::retail_ini_fixture::retail_battle_rules() else {
+        return;
+    };
+    let rules = &battle.rules;
+    let mut sim = crate::sim::arena_fixture::rival_arena(rules, 1);
+    let local = sim.interner().get("Americans").unwrap();
+    let foreign = sim.interner().get("Russians").unwrap();
+    sim.session_mut_for_test()
+        .set_game_mode(ScenarioGameMode::Skirmish);
+    sim.session_mut_for_test()
+        .set_current_house_for_test(Some(local));
+    let friendly = sim
+        .spawn_object("MTNK", "Americans", 7, 7, 0, rules)
+        .unwrap();
+    let actor = sim
+        .spawn_object("MTNK", "Russians", 10, 10, 0, rules)
+        .unwrap();
+    let target = sim
+        .spawn_object("MTNK", "Russians", 23, 10, 0, rules)
+        .unwrap();
+    sim.fog_mut_for_test().reveal_all_for_owner(local);
+    let ground = (12, 12);
+    assert!(ordinary_cell_move_goal(&sim, rules, local, actor, ground, false).is_none());
+    let force =
+        BattlefieldAssistRecord::encode(1, 0, BattlefieldAssistAction::SetForce(true)).unwrap();
+    sim.advance_tick(
+        &[CommandEnvelope::synchronized(force, 0)],
+        Some(rules),
+        None,
+        Some(rules.overlay_registry()),
+        33,
+    );
+
+    assert_eq!(
+        ordinary_cell_move_goal(&sim, rules, local, actor, ground, false),
+        Some(ground)
+    );
+    let order = object_attack_click_command(
+        &sim,
+        rules,
+        rules.overlay_registry(),
+        local,
+        OrderMode::Move,
+        OrderModifier::Normal,
+        false,
+        actor,
+        target,
+    );
+    assert_eq!(
+        order,
+        Some(Command::Attack {
+            attacker_id: actor,
+            target_id: target
+        })
+    );
+    assert_eq!(sim.entities().get(actor).unwrap().owner(), foreign);
+    assert_eq!(
+        object_key_action(
+            &sim,
+            rules,
+            actor,
+            friendly,
+            Some(friendly),
+            OrderModifier::GuardArea,
+            true,
+        ),
+        Some(ObjectKeyAction::GuardArea)
+    );
+
+    let infantry = sim
+        .spawn_object("E2", "Russians", 10, 13, 0, rules)
+        .unwrap();
+    let carrier = sim
+        .spawn_object("HTK", "Russians", 13, 13, 0, rules)
+        .unwrap();
+    let hover = HoverTargetKindWithId {
+        kind: crate::app::types::HoverTargetKind::EnemyUnit,
+        stable_id: carrier,
+    };
+    let mut selected = vec![infantry];
+    assert_eq!(
+        entry_orders(
+            &sim,
+            rules,
+            &[infantry],
+            &mut selected,
+            &hover,
+            OrderModifier::Normal,
+            false,
+            Some(rules.overlay_registry()),
+        ),
+        Some(vec![Command::MegaMission {
+            entity_id: infantry,
+            mission: crate::sim::mission::MissionType::Enter,
+            target: None,
+            destination: Some(TargetKind::Entity(carrier)),
+        }])
+    );
+}

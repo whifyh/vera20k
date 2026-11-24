@@ -582,6 +582,50 @@ pub(crate) fn try_queue_context_order(
             }
         }
 
+        // When the actor's own dock or carrier is hostile to the viewer,
+        // give its native entry action the same precedence as a friendly
+        // target before dispatching the viewer's ordinary Attack.
+        let forced_entry = control.force_orders()
+            && (context_actions_enabled || force_move)
+            && hover.as_ref().is_some_and(|target| {
+                matches!(
+                    target.kind,
+                    HoverTargetKind::EnemyUnit | HoverTargetKind::EnemyStructure
+                )
+            });
+        let mut consumed_entry_action = false;
+        if forced_entry
+            && let Some(target) = hover.as_ref()
+            && let Some(orders) = entry_orders(
+                sim,
+                &resources.rules,
+                &current_objects,
+                &mut selected_units,
+                target,
+                key_modifier,
+                force_move_key,
+                Some(overlay_registry),
+            )
+        {
+            consumed_entry_action = true;
+            queued.extend(
+                orders
+                    .into_iter()
+                    .map(|command| CommandEnvelope::new(owner_id, execute_tick, command)),
+            );
+            let remaining: std::collections::BTreeSet<_> = selected_units.iter().copied().collect();
+            selected_ids.retain(|id| {
+                remaining.contains(id)
+                    || sim
+                        .entities()
+                        .get(*id)
+                        .is_some_and(|actor| actor.category() == EntityCategory::Structure)
+            });
+            if selected_ids.is_empty() {
+                return finish_order(state, queued, speaker_id, rally_announce, None);
+            }
+        }
+
         // Attack-capable Ctrl receivers, including fixed/occupied buildings,
         // resolve the same action as the cursor before the legacy rally/mobile
         // split. Non-attack capabilities keep their existing handlers below.
@@ -823,8 +867,8 @@ pub(crate) fn try_queue_context_order(
             // The passenger rows take Alt's Move too, and Ctrl's tail for an
             // unarmed receiver; the objects they leave take the force-move or
             // the forced click below.
-            let mut consumed_entry_action = false;
-            if (context_actions_enabled || force_move || force_fire)
+            if !forced_entry
+                && (context_actions_enabled || force_move || force_fire)
                 && let Some(target) = hover.as_ref()
                 && let Some(orders) = entry_orders(
                     sim,

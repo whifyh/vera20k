@@ -522,7 +522,9 @@ pub(in crate::app::input) fn local_has_manageable_building(
             .get(&owner)
             .is_some_and(|house| house.tracking().buildings() > 0)
     };
-    if sim.session().has_custom_control_grants() {
+    if control.force_orders() {
+        sim.houses().order().iter().copied().any(tracked_buildings)
+    } else if sim.session().has_custom_control_grants() {
         sim.houses()
             .order()
             .iter()

@@ -136,7 +136,7 @@ impl Simulation {
             .entities
             .get(stable_id)
             .is_some_and(|entity| {
-                (capability == CommandCapability::Tactical
+                (capability != CommandCapability::PrimaryHouse
                     && granted_source.is_some_and(|(source, _)| {
                         !self.session.execution_topology().is_lockstep()
                             && self.battlefield_assist_force(source)
@@ -215,8 +215,10 @@ impl Simulation {
                     && self
                         .object_type(yard.type_ref(), rules)
                         .is_some_and(|object| object.construction_yard)
-                    && self.control_scope_for_source(source, yard.owner())
-                        == ControlScope::FullControl
+                    && ((!self.session.execution_topology().is_lockstep()
+                        && self.battlefield_assist_force(source))
+                        || self.control_scope_for_source(source, yard.owner())
+                            == ControlScope::FullControl)
             })
         })
     }

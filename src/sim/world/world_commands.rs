@@ -779,14 +779,14 @@ impl Simulation {
             Command::UndeployBuilding { entity_id } => {
                 if !self.command_entity_allowed(
                     command_owner,
-                    granted_source,
+                    actor_source,
                     *entity_id,
                     CommandCapability::FullControl,
                 ) {
                     return false;
                 }
                 let delegated =
-                    self.command_delegates_yard_redeploy(granted_source, *entity_id, rules);
+                    self.command_delegates_yard_redeploy(actor_source, *entity_id, rules);
                 self.undeploy_building(
                     *entity_id,
                     delegated,
@@ -947,10 +947,10 @@ impl Simulation {
                     return false;
                 };
                 if !entity.lifecycle.object_alive()
-                    || !self.command_house_allowed(
+                    || !self.command_entity_allowed(
                         command_owner,
-                        granted_source,
-                        entity.owner(),
+                        actor_source,
+                        *entity_id,
                         CommandCapability::FullControl,
                     )
                 {
@@ -991,12 +991,12 @@ impl Simulation {
                                 .with_effects(frame_effects),
                         );
                 }
-                let order =
-                    if self.command_delegates_yard_redeploy(granted_source, *entity_id, rules) {
-                        production::SellOrder::DelegatedRedeploy { explicit: false }
-                    } else {
-                        production::SellOrder::Player
-                    };
+                let order = if self.command_delegates_yard_redeploy(actor_source, *entity_id, rules)
+                {
+                    production::SellOrder::DelegatedRedeploy { explicit: false }
+                } else {
+                    production::SellOrder::Player
+                };
                 production::sell_back(
                     self,
                     rules,
@@ -1542,7 +1542,7 @@ impl Simulation {
             Command::EjectBunker { bunker_id } => {
                 if !self.command_entity_allowed(
                     command_owner,
-                    granted_source,
+                    actor_source,
                     *bunker_id,
                     CommandCapability::Tactical,
                 ) {

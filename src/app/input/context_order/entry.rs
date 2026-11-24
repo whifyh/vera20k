@@ -168,6 +168,11 @@ pub(in crate::app::input) fn hovered_entry_action(
 
     let grind_only = match hover.kind {
         HoverTargetKind::FriendlyStructure | HoverTargetKind::FriendlyUnit => false,
+        HoverTargetKind::EnemyStructure | HoverTargetKind::EnemyUnit
+            if force_order_entry_relationship(sim, control, actor_id, hover.stable_id) =>
+        {
+            false
+        }
         // TacticalPick classifies for the represented House. The delegated
         // actor may still enter its own Grinder (Infantry 0x0051F0AF,
         // Unit 0x00740122), even when that House is hostile to the viewer.
@@ -192,6 +197,25 @@ pub(in crate::app::input) fn hovered_entry_action(
         overlay_registry,
     )?;
     (!grind_only || action == EntryClickAction::Grind).then_some(action)
+}
+
+/// Docking and passenger admission still use the actor's own House. The
+/// tactical viewer can see that House as an enemy while commanding its unit.
+fn force_order_entry_relationship(
+    sim: &crate::sim::world::Simulation,
+    control: &ControlProjection<'_>,
+    actor_id: u64,
+    target_id: u64,
+) -> bool {
+    control.force_orders()
+        && sim
+            .entities()
+            .get(actor_id)
+            .zip(sim.entities().get(target_id))
+            .is_some_and(|(actor, target)| {
+                sim.house_alliances()
+                    .is_allied(sim.interner(), actor.owner(), target.owner())
+            })
 }
 
 fn entry_action_with(
@@ -232,6 +256,12 @@ fn entry_action_with(
             overlay_registry,
         ) {
             AttackAction::Select => (EntryBaseAction::Select, false),
+            AttackAction::Attack
+                if modifier != OrderModifier::ForceFire
+                    && force_order_entry_relationship(sim, control, actor_id, target_id) =>
+            {
+                (EntryBaseAction::Select, false)
+            }
             AttackAction::Attack => return None,
             action => (EntryBaseAction::Other, action == AttackAction::Move),
         },
@@ -279,15 +309,20 @@ pub(super) fn entry_orders(
     force_move_key: bool,
     overlay_registry: Option<&crate::rules::overlay_types::OverlayTypeRegistry>,
 ) -> Option<Vec<Command>> {
+    let control = sim.control_projection();
     if !matches!(
         hover.kind,
         HoverTargetKind::FriendlyStructure | HoverTargetKind::FriendlyUnit
     ) && !(hover.kind == HoverTargetKind::EnemyStructure
         && sim.session().has_custom_control_grants())
+        && !(control.force_orders()
+            && matches!(
+                hover.kind,
+                HoverTargetKind::EnemyStructure | HoverTargetKind::EnemyUnit
+            ))
     {
         return None;
     }
-    let control = sim.control_projection();
     let action = |id| {
         hovered_entry_action(
             sim,

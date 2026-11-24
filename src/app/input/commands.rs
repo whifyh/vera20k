@@ -191,7 +191,7 @@ fn own_building_id(state: &AppState, stable_id: u64) -> Option<u64> {
     let owner = control.local_command_house()?;
     let entity = sim.entities().get(stable_id)?;
     (entity.category() == EntityCategory::Structure
-        && control.can_manage_from(entity.owner(), owner))
+        && control.can_manage_object_from(entity.owner(), owner))
     .then_some(stable_id)
 }
 
@@ -251,7 +251,7 @@ fn own_sellable_unit_id(state: &AppState, stable_id: u64) -> Option<u64> {
     let control = sim.control_projection();
     let owner = control.local_command_house()?;
     let entity = sim.entities().get(stable_id)?;
-    (control.can_manage_from(entity.owner(), owner)
+    (control.can_manage_object_from(entity.owner(), owner)
         && crate::sim::production::foot_can_be_sold(sim, rules, stable_id))
     .then_some(stable_id)
 }

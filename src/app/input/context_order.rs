@@ -91,11 +91,25 @@ pub(super) fn projected_order_selection<'a>(
     Cow::Owned(receivers)
 }
 
+/// Manual attack and guard orders compare targets from the issuing player's
+/// House while Force Orders is on. Self clicks still belong to the actor.
+fn tactical_actor_house(
+    control: &ControlProjection<'_>,
+    actor: &GameEntity,
+    target_id: u64,
+) -> InternedId {
+    if control.force_orders() && actor.stable_id() != target_id {
+        control.local_command_house().unwrap_or(actor.owner())
+    } else {
+        actor.owner()
+    }
+}
+
 fn context_actor_viewer(
     sim: &crate::sim::world::Simulation,
     actor_owner: InternedId,
 ) -> Option<InternedId> {
-    if sim.session().has_custom_control_grants() {
+    if sim.session().has_custom_control_grants() || sim.control_projection().force_orders() {
         sim.session().current_house()
     } else {
         Some(actor_owner)

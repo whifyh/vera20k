@@ -107,7 +107,7 @@ impl Simulation {
     pub fn encode_detonate_record(&self, carrier: u64) -> Option<CommandRecord> {
         let house = self.substrate.entities.get(carrier)?.bomb.as_ref()?.house();
         let typed = crate::sim::command::DetonateRecord {
-            house_id: self.subject_command_sender(house, CommandCapability::Tactical)?,
+            house_id: self.tactical_subject_command_sender(house)?,
             frame: self.session.binary_frame() as i32,
             entity_id: i32::try_from(carrier).ok()?,
         };

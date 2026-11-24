@@ -194,7 +194,8 @@ pub(super) fn guard_area_admitted(
                 && sim.entities().get(target_id).is_some_and(|target| {
                     crate::map::houses::is_allied_with(
                         sim.house_alliances().as_map(),
-                        sim.interner().resolve(actor.owner()),
+                        sim.interner()
+                            .resolve(super::tactical_actor_house(control, actor, target_id)),
                         sim.interner().resolve(target.owner()),
                     )
                 })

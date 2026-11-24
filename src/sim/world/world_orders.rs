@@ -130,6 +130,11 @@ impl<'a> ControlProjection<'a> {
             .unwrap_or(owner == player)
     }
 
+    /// Management of a picked battlefield object by the issuing player.
+    pub fn can_manage_object_from(&self, owner: InternedId, player: InternedId) -> bool {
+        self.force_orders || self.can_manage_from(owner, player)
+    }
+
     /// Same native House predicate as the stock SellWall input query.
     pub fn can_manage(&self, owner: InternedId) -> bool {
         self.permits(owner, CommandCapability::FullControl)
@@ -152,7 +157,7 @@ impl<'a> ControlProjection<'a> {
                 })
     }
 
-    pub(crate) fn force_orders(&self) -> bool {
+    pub fn force_orders(&self) -> bool {
         self.force_orders
     }
 
@@ -1384,7 +1389,9 @@ impl Simulation {
             && self.construction_yard_redeploy_core_gate(
                 yard,
                 self.owner_is_human(yard.owner())
-                    || control.is_some_and(|view| view.has_delegated_full_control(yard.owner())),
+                    || control.is_some_and(|view| {
+                        view.force_orders() || view.has_delegated_full_control(yard.owner())
+                    }),
             )
     }
 
@@ -1414,7 +1421,7 @@ impl Simulation {
         id: u64,
         rules: &RuleSet,
     ) -> bool {
-        if !self.session.has_custom_control_grants() {
+        if !self.session.has_custom_control_grants() && !control.force_orders() {
             return self.techno_player_controllable(id, rules);
         }
         self.substrate

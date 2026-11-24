@@ -984,7 +984,8 @@ impl Simulation {
             return false;
         };
         let combat = &rules.combat_damage;
-        if !self.control_projection().can_order_house(bomb.house()) {
+        let control = self.control_projection();
+        if !control.force_orders() && !control.can_order_house(bomb.house()) {
             return false;
         }
         if rules.ares_form() {
