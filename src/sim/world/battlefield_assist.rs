@@ -184,7 +184,8 @@ impl Simulation {
                 };
                 if returning {
                     self.return_battlefield_loan(house, id, rules, registry, effects)
-                } else if entity.owner() == house || !self.battlefield_assist_can_see(house, entity)
+                } else if entity.owner() == house
+                    || !self.battlefield_assist_can_borrow(house, entity)
                 {
                     false
                 } else {
@@ -270,26 +271,19 @@ impl Simulation {
         !self.battlefield_assist_is_borrowed(id, borrower)
     }
 
-    /// The synchronized source's visibility, independent of the client
-    /// viewing the frame and display-only shroud toggles.
-    fn battlefield_assist_can_see(&self, viewer: InternedId, entity: &GameEntity) -> bool {
+    /// Whether a borrow may take this object. The borrow switch is the opt-in,
+    /// and the band box already selects objects the shroud covers, so shroud
+    /// is no barrier here. A fully cloaked object still needs the borrower's
+    /// sensors, or the mutual alliance that makes its cloak visible.
+    fn battlefield_assist_can_borrow(&self, viewer: InternedId, entity: &GameEntity) -> bool {
         let allied = |a, b| self.house_alliances.is_allied(&self.interner, a, b);
         let owner = entity.owner();
-        let in_sight = allied(viewer, owner)
-            || self.fog.shows_objects_to(
-                viewer,
-                entity.position.rx(),
-                entity.position.ry(),
-                self.session.game_options().fog_of_war,
-                self.map.resolved_terrain.as_ref(),
-            );
-        in_sight
-            && (!entity
-                .cloak
-                .as_ref()
-                .is_some_and(|cloak| cloak.is_fully_cloaked())
-                || allied(viewer, owner) && allied(owner, viewer)
-                || self.fog.senses_object_for_house(viewer, entity))
+        !entity
+            .cloak
+            .as_ref()
+            .is_some_and(|cloak| cloak.is_fully_cloaked())
+            || allied(viewer, owner) && allied(owner, viewer)
+            || self.fog.senses_object_for_house(viewer, entity)
     }
 
     /// On return the stock follow/dock callbacks may only take objects also on
@@ -475,11 +469,16 @@ mod tests {
             returning: false,
         };
         assert!(apply(&mut sim, &rules, SetBorrow(true)));
-        assert!(!apply(&mut sim, &rules, borrow(lead)));
-        sim.fog.mark_visible_for_owner(local, 10, 10);
         assert!(apply(&mut sim, &rules, borrow(lead)));
-        assert!(!apply(&mut sim, &rules, borrow(follower)));
+        // The follower is under the shroud, so no borrow of its own can take
+        // it; the lead's follow chain carries it into the same loan.
+        assert!(!sim.fog().is_cell_revealed(
+            local,
+            sim.entities().get(follower).unwrap().position.rx(),
+            sim.entities().get(follower).unwrap().position.ry(),
+        ));
         assert_eq!(sim.battlefield_assist_loan_count(local), 2);
+        assert_eq!(sim.entities().get(follower).unwrap().owner(), local);
         assert!(apply(
             &mut sim,
             &rules,
@@ -492,6 +491,39 @@ mod tests {
         assert_eq!(sim.entities().get(lead).unwrap().owner(), enemy);
         assert_eq!(sim.entities().get(follower).unwrap().owner(), enemy);
         assert_eq!(sim.entities().get(own).unwrap().owner(), local);
+    }
+
+    /// The borrow switch is the opt-in: an object under the shroud is
+    /// selectable through the band box, so it must also be borrowable.
+    #[test]
+    fn a_borrow_reaches_units_and_buildings_under_the_shroud() {
+        let (mut sim, rules, [local, _, _]) = scenario();
+        let tank = sim
+            .spawn_object("TANK", "Enemy", 10, 10, 0, &rules)
+            .unwrap();
+        let plant = sim
+            .spawn_object("PLANT", "Enemy", 20, 20, 0, &rules)
+            .unwrap();
+        assert!(apply(&mut sim, &rules, SetBorrow(true)));
+        assert!(apply(
+            &mut sim,
+            &rules,
+            ToggleUnit {
+                id: tank,
+                returning: false
+            }
+        ));
+        assert!(apply(
+            &mut sim,
+            &rules,
+            ToggleBuilding {
+                id: plant,
+                returning: false
+            }
+        ));
+        assert_eq!(sim.battlefield_assist_loan_count(local), 2);
+        assert_eq!(sim.entities().get(tank).unwrap().owner(), local);
+        assert_eq!(sim.entities().get(plant).unwrap().owner(), local);
     }
 
     #[test]

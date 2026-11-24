@@ -85,6 +85,15 @@ pub(crate) trait PickSource: Copy {
     fn selection_control(&self) -> Option<ControlProjection<'_>> {
         None
     }
+    /// The Battlefield Assist selection switches (`force_orders` or
+    /// `borrow_units`). The band box reaches objects the shroud covers
+    /// ([`entities_in_rect`] has no visibility test), so a point pick under
+    /// the same switches must reach them too; stock play keeps the native
+    /// shroud gates. A bare store answers no.
+    fn assist_selects_foreign(&self) -> bool {
+        self.selection_control()
+            .is_some_and(|control| control.assist_selects_foreign())
+    }
 }
 impl PickSource for &EntityStore {
     fn entities(&self) -> &EntityStore {
@@ -326,6 +335,7 @@ fn hover_object_in_frame(
             world_x,
             world_y,
             sim.resolved_terrain(),
+            false,
         )
     };
     let picked = match frame {
@@ -554,7 +564,8 @@ pub(crate) fn compute_click_selection_snapshot_with_playfield(
     terrain: Option<&crate::map::resolved_terrain::ResolvedTerrainGrid>,
 ) -> Option<SelectionMutation> {
     let entities = source.entities();
-    let Some(picked_sid) = pick_entity_at_point(
+    let assist = source.assist_selects_foreign();
+    let Some(picked_sid) = pick_entity_at_point_with_assist(
         source,
         encounter_order,
         fog,
@@ -563,6 +574,7 @@ pub(crate) fn compute_click_selection_snapshot_with_playfield(
         world_y,
         interner,
         terrain,
+        assist,
     ) else {
         // Non-shift click clears selection; shift-click with no hit keeps it.
         return if additive || current_selection.is_empty() {
@@ -579,9 +591,13 @@ pub(crate) fn compute_click_selection_snapshot_with_playfield(
     let type_str = interner.map_or("", |i| i.resolve(picked.type_ref()));
     // A nonempty selection delegates to WhatActionOnObject; its source/target
     // and modifier gates differ. Don't apply the no-selection leaf to that
-    // path or forced/type selection.
+    // path or forced/type selection. Battlefield Assist skips the leaf too:
+    // it refuses a fogged building and a mission-only object, both of which
+    // the assist switches admit
+    // ([`crate::sim::world::Simulation::can_select_object`]).
     let player = local_owner.and_then(|owner| interner.and_then(|i| i.get(owner)));
     let admitted = (!current_selection.is_empty()
+        || assist
         || !no_selection_refuses_select(picked, fog, player))
         && static_selection_gate(picked, type_str, rules, require_playfield_membership);
     // A shift-click adds when the selection it is joining is the local player's,
@@ -1243,7 +1259,7 @@ pub(crate) fn compute_double_click_type_select_with_playfield(
     require_playfield_membership: bool,
     terrain: Option<&crate::map::resolved_terrain::ResolvedTerrainGrid>,
 ) -> Option<SelectionMutation> {
-    let clicked_id = pick_entity_at_point(
+    let clicked_id = pick_entity_at_point_with_assist(
         source,
         click_order,
         fog.map(|(fog, _)| fog),
@@ -1252,6 +1268,7 @@ pub(crate) fn compute_double_click_type_select_with_playfield(
         world_y,
         interner,
         terrain,
+        source.assist_selects_foreign(),
     )?;
     let entities = source.entities();
     let control = source.selection_control();
@@ -1561,7 +1578,7 @@ fn building_covers_cell(entities: &EntityStore, rx: u16, ry: u16) -> bool {
 }
 
 /// The entity [`pick_object_at_point`] finds; a Terrain object counts as no
-/// entity.
+/// entity. Stock play: the cursor, tooltips and order targeting.
 pub(crate) fn pick_entity_at_point<'a>(
     source: impl ScreenPickSource,
     encounter_order: impl IntoIterator<Item = &'a u64>,
@@ -1572,6 +1589,34 @@ pub(crate) fn pick_entity_at_point<'a>(
     interner: Option<&crate::sim::intern::StringInterner>,
     terrain: Option<&crate::map::resolved_terrain::ResolvedTerrainGrid>,
 ) -> Option<u64> {
+    pick_entity_at_point_with_assist(
+        source,
+        encounter_order,
+        fog,
+        local_owner,
+        world_x,
+        world_y,
+        interner,
+        terrain,
+        false,
+    )
+}
+
+/// [`pick_entity_at_point`] for a selection click. `assist` is the
+/// Battlefield Assist selection switch ([`PickSource::assist_selects_foreign`]):
+/// Force Orders and Borrow Units make every House selectable, and the band box
+/// already catches objects the shroud covers, so the click reaches them too.
+pub(crate) fn pick_entity_at_point_with_assist<'a>(
+    source: impl ScreenPickSource,
+    encounter_order: impl IntoIterator<Item = &'a u64>,
+    fog: Option<&FogState>,
+    local_owner: Option<&str>,
+    world_x: f32,
+    world_y: f32,
+    interner: Option<&crate::sim::intern::StringInterner>,
+    terrain: Option<&crate::map::resolved_terrain::ResolvedTerrainGrid>,
+    assist: bool,
+) -> Option<u64> {
     let player = local_owner.and_then(|o| interner.and_then(|i| i.get(o)));
     match pick_object_at_point(
         source,
@@ -1581,6 +1626,7 @@ pub(crate) fn pick_entity_at_point<'a>(
         world_x,
         world_y,
         terrain,
+        assist,
     )? {
         CellObjectMember::Entity(id) => Some(id),
         CellObjectMember::Terrain(_) => None,
@@ -1610,6 +1656,11 @@ pub(crate) fn pick_entity_at_point<'a>(
 /// Residual: the anchor pass scores only entities. Native also scores a
 /// registered Terrain object whose type has `IsVeinhole=` (`+0x2B4`);
 /// VERA reaches one only through its cell.
+///
+/// `assist` is set only by the selection pick: Battlefield Assist's Force
+/// Orders and Borrow Units make every House selectable, and the band box
+/// already catches objects the shroud covers, so that pick reaches them too.
+/// The cursor and order targeting pass `false` and keep the native gates.
 pub(crate) fn pick_object_at_point<'a>(
     source: impl ScreenPickSource,
     encounter_order: impl IntoIterator<Item = &'a u64>,
@@ -1618,12 +1669,13 @@ pub(crate) fn pick_object_at_point<'a>(
     world_x: f32,
     world_y: f32,
     terrain: Option<&crate::map::resolved_terrain::ResolvedTerrainGrid>,
+    assist: bool,
 ) -> Option<CellObjectMember> {
     let entities = source.entities();
     let cells = terrain.map(|terrain| terrain as &dyn crate::map::terrain::TacticalCellLookup);
     let click_cell =
         crate::app::match_runtime::sim_tick::world_point_to_cell(world_x, world_y, cells);
-    if let (Some(fog), Some(player)) = (fog, player) {
+    if !assist && let (Some(fog), Some(player)) = (fog, player) {
         let (rx, ry) = click_cell;
         if crate::app::presentation::instances::cell_visibility_for_local_owner(
             Some(player),
@@ -1976,7 +2028,7 @@ mod tests {
             HighTerrainLift::Native,
         );
         assert_eq!(
-            pick_object_at_point(source, &[1, 2, 3], None, None, x, y, None),
+            pick_object_at_point(source, &[1, 2, 3], None, None, x, y, None, false),
             Some(CellObjectMember::Entity(1))
         );
         assert_eq!(asked.get(), 1);
