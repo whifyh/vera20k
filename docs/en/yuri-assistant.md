@@ -28,8 +28,10 @@ or roll the mouse wheel over the panel when more players are listed.
   use the object's actual ownership for transport compatibility, capture and
   sale proceeds.
 - **Borrow Units (L/K)** starts off. Select visible units and press **L** to
-  take ownership, or select buildings and press **K**. Press the same key
-  again with the corresponding borrowed objects selected to return them.
+  take ownership, or select buildings and press **K**. The selection as a whole
+  picks the direction: a mixed selection borrows only the objects not on loan
+  yet and keeps the earlier loans with your house, while pressing the key with
+  every selected object on loan returns them all.
   The teal arrows on an object indicate a loan. The panel shows the total
   your house has borrowed. **Return All** returns them even with the loan
   hotkeys switched off. A live loan keeps its original house eligible to
