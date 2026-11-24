@@ -13,7 +13,6 @@ use super::window_ui::{self, WindowPass};
 use crate::app::AppState;
 use crate::app::input::{commands::queue_battlefield_assist, dispatch::selected_in_order};
 use crate::app::match_runtime::sim_host::SimWrite;
-use crate::map::entities::EntityCategory;
 use crate::render::batch::{InstanceBufferPool, SpriteInstance};
 use crate::render::bit_font::{BitFont, TextRaster};
 use crate::render::shell_text::{ScissorRect, TextRect};
@@ -719,23 +718,7 @@ pub(crate) fn loan_key(state: &mut AppState, key: KeyCode, repeat: bool) -> bool
     {
         let selected = selected_in_order(state);
         if let Some((sim, _, house)) = assist_player(state) {
-            let actions: Vec<_> = selected
-                .into_iter()
-                .filter_map(|id| {
-                    let entity = sim.entities().get(id)?;
-                    let returning = sim.battlefield_assist_is_borrowed(id, house);
-                    if (entity.category() == EntityCategory::Structure) != buildings
-                        || (entity.owner() == house && !returning)
-                    {
-                        return None;
-                    }
-                    Some(if buildings {
-                        BattlefieldAssistAction::ToggleBuilding { id, returning }
-                    } else {
-                        BattlefieldAssistAction::ToggleUnit { id, returning }
-                    })
-                })
-                .collect();
+            let actions = sim.battlefield_assist_loan_actions(house, buildings, selected);
             if !actions.is_empty() {
                 queue_battlefield_assist(state, actions);
             }

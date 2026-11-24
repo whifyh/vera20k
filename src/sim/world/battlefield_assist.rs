@@ -109,6 +109,44 @@ impl Simulation {
             .is_some_and(|loans| loans.contains_key(&id))
     }
 
+    /// What one borrow/return press does to the current selection.
+    ///
+    /// The selection as a whole decides the direction: only when every loan
+    /// candidate in it is already on loan does the press return them. A mixed
+    /// selection borrows what is not on loan yet and leaves the existing loans
+    /// with this House, so the press never hands back what an earlier one
+    /// borrowed. Objects the House already owns outright are no candidates.
+    pub fn battlefield_assist_loan_actions(
+        &self,
+        house: InternedId,
+        buildings: bool,
+        selected: impl IntoIterator<Item = u64>,
+    ) -> Vec<BattlefieldAssistAction> {
+        let candidates: Vec<_> = selected
+            .into_iter()
+            .filter_map(|id| {
+                let entity = self.substrate.entities.get(id)?;
+                if (entity.category() == EntityCategory::Structure) != buildings {
+                    return None;
+                }
+                let borrowed = self.battlefield_assist_is_borrowed(id, house);
+                (entity.owner() != house || borrowed).then_some((id, borrowed))
+            })
+            .collect();
+        let returning = !candidates.is_empty() && candidates.iter().all(|&(_, borrowed)| borrowed);
+        candidates
+            .into_iter()
+            .filter(|&(_, borrowed)| borrowed == returning)
+            .map(|(id, _)| {
+                if buildings {
+                    BattlefieldAssistAction::ToggleBuilding { id, returning }
+                } else {
+                    BattlefieldAssistAction::ToggleUnit { id, returning }
+                }
+            })
+            .collect()
+    }
+
     pub(in crate::sim::world) fn apply_battlefield_assist(
         &mut self,
         source: i8,
@@ -451,6 +489,103 @@ mod tests {
         assert_eq!(sim.entities().get(lead).unwrap().owner(), enemy);
         assert_eq!(sim.entities().get(follower).unwrap().owner(), enemy);
         assert_eq!(sim.entities().get(own).unwrap().owner(), local);
+    }
+
+    #[test]
+    fn a_mixed_selection_borrows_only_what_is_not_on_loan() {
+        let (mut sim, rules, [local, enemy, _]) = scenario();
+        let borrowed = sim
+            .spawn_object("TANK", "Enemy", 10, 10, 0, &rules)
+            .unwrap();
+        let fresh = sim
+            .spawn_object("TANK", "Enemy", 11, 10, 0, &rules)
+            .unwrap();
+        for x in [10, 11] {
+            sim.fog.mark_visible_for_owner(local, x, 10);
+        }
+        assert!(apply(&mut sim, &rules, SetBorrow(true)));
+        assert!(apply(
+            &mut sim,
+            &rules,
+            ToggleUnit {
+                id: borrowed,
+                returning: false
+            }
+        ));
+        assert_eq!(sim.battlefield_assist_loan_count(local), 1);
+
+        let mixed = sim.battlefield_assist_loan_actions(local, false, [borrowed, fresh]);
+        assert_eq!(
+            mixed,
+            vec![ToggleUnit {
+                id: fresh,
+                returning: false
+            }]
+        );
+        for action in mixed {
+            assert!(apply(&mut sim, &rules, action));
+        }
+        assert_eq!(sim.battlefield_assist_loan_count(local), 2);
+        assert_eq!(sim.entities().get(borrowed).unwrap().owner(), local);
+        assert_eq!(sim.entities().get(fresh).unwrap().owner(), local);
+
+        let all_on_loan = sim.battlefield_assist_loan_actions(local, false, [borrowed, fresh]);
+        assert_eq!(
+            all_on_loan,
+            vec![
+                ToggleUnit {
+                    id: borrowed,
+                    returning: true
+                },
+                ToggleUnit {
+                    id: fresh,
+                    returning: true
+                },
+            ]
+        );
+        for action in all_on_loan {
+            assert!(apply(&mut sim, &rules, action));
+        }
+        assert_eq!(sim.battlefield_assist_loan_count(local), 0);
+        assert_eq!(sim.entities().get(borrowed).unwrap().owner(), enemy);
+        assert_eq!(sim.entities().get(fresh).unwrap().owner(), enemy);
+    }
+
+    /// The House's own units cannot be borrowed, so they neither join a loan
+    /// nor hold the selection back from returning one.
+    #[test]
+    fn a_house_owned_unit_takes_no_part_in_the_loan_direction() {
+        let (mut sim, rules, [local, _, _]) = scenario();
+        let own = sim
+            .spawn_object("TANK", "Local", 12, 12, 0, &rules)
+            .unwrap();
+        let enemy_tank = sim
+            .spawn_object("TANK", "Enemy", 11, 10, 0, &rules)
+            .unwrap();
+        sim.fog.mark_visible_for_owner(local, 11, 10);
+        assert!(apply(&mut sim, &rules, SetBorrow(true)));
+        assert_eq!(
+            sim.battlefield_assist_loan_actions(local, false, [own, enemy_tank]),
+            vec![ToggleUnit {
+                id: enemy_tank,
+                returning: false
+            }]
+        );
+        assert!(apply(
+            &mut sim,
+            &rules,
+            ToggleUnit {
+                id: enemy_tank,
+                returning: false
+            }
+        ));
+        assert_eq!(
+            sim.battlefield_assist_loan_actions(local, false, [own, enemy_tank]),
+            vec![ToggleUnit {
+                id: enemy_tank,
+                returning: true
+            }]
+        );
     }
 
     #[test]
