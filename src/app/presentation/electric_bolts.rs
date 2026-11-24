@@ -55,6 +55,14 @@ impl ElectricBolts {
         });
     }
 
+    pub(crate) fn owners(&self) -> impl Iterator<Item = ElectricBoltOwner> + '_ {
+        self.live.iter().filter_map(|bolt| bolt.birth.owner)
+    }
+
+    pub(crate) fn follow_frame(&mut self, frame: &super::frame::PresentationFrame) {
+        self.follow_owners(|owner| frame.electric_bolt_source(owner));
+    }
+
     /// Manager4C2830's owner arm, ahead of each bolt's draw: an owned bolt's
     /// source becomes its owner's current FLH, unless that answers the static
     /// zero coordinate (`0x008A0E50`). `resolve` answers `None` once the Unit

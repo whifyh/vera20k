@@ -22,8 +22,10 @@ use crate::app::presentation::instances::TetherDraw;
 use crate::app::presentation::render_pose::RenderPose;
 use crate::map::entities::EntityCategory;
 use crate::render::draw_state::ObserverDrawContext;
+use crate::sim::combat::electric_bolt::ElectricBoltOwner;
 use crate::sim::game_entity::GameEntity;
 use crate::sim::intern::InternedId;
+use crate::sim::projectile::ProjectileCoord;
 use crate::sim::runtime::SimRuntime;
 use crate::sim::world::Simulation;
 
@@ -1199,6 +1201,9 @@ pub(crate) struct PresentationFrame {
     /// The rules the world was captured under, which the Ground draw order
     /// reads (`Simulation::ground_draw_order`).
     resources: CapturedRules,
+    /// EBolt4C2830 asks for the current FLH of the Unit that owns each
+    /// active bolt. Only requested owner/weapon pairs take space.
+    electric_bolt_sources: crate::util::lookup_hash::LookupMap<(u64, i32), ProjectileCoord>,
     /// Every anim's absolute coordinate (`Simulation::anim_absolute_coord`),
     /// which an attached anim takes from its owner object.
     anim_coords: crate::util::lookup_hash::LookupMap<u64, crate::sim::anim_class::AnimWorldCoord>,
@@ -1328,6 +1333,7 @@ impl PresentationFrame {
             display_members: Default::default(),
             display_order: Default::default(),
             resources: CapturedRules(Some(runtime.resources.clone())),
+            electric_bolt_sources: Default::default(),
             anim_coords,
             parachute_animations,
             scene,
@@ -1380,6 +1386,32 @@ impl PresentationFrame {
                 self.resources.0.as_ref().map(|resources| &resources.rules),
             )
         })
+    }
+
+    /// Resolve only active bolt sources while the live object store is home.
+    /// The frame and the runtime here stand at the same committed tick.
+    pub(crate) fn capture_electric_bolt_sources(
+        &mut self,
+        runtime: &SimRuntime,
+        owners: impl Iterator<Item = ElectricBoltOwner>,
+    ) {
+        let sim = &runtime.simulation;
+        let rules = &runtime.resources.rules;
+        self.electric_bolt_sources.clear();
+        sim.effective_shared_cell_dummy().detached(|| {
+            self.electric_bolt_sources
+                .extend(owners.filter_map(|owner| {
+                    let source =
+                        crate::sim::combat::electric_bolt::owner_source(sim, rules, owner)?;
+                    Some(((owner.unit, owner.weapon_index), source))
+                }));
+        });
+    }
+
+    pub(crate) fn electric_bolt_source(&self, owner: ElectricBoltOwner) -> Option<ProjectileCoord> {
+        self.electric_bolt_sources
+            .get(&(owner.unit, owner.weapon_index))
+            .copied()
     }
 
     /// `Simulation::anim_absolute_coord` of anim `id`.

@@ -2175,7 +2175,11 @@ fn advance_one_simulation_frame(
         // ticks in a row are lent; no draw may find the world home between.
         update_building_placement_preview(state, FoundationCentre::Tactical);
         crate::app::input::cursor::answer_kept_questions(state);
-        state.match_state.sim_runtime.lend(Box::new(job));
+        let matched = &mut state.match_state;
+        matched
+            .sim_runtime
+            .capture_electric_bolt_sources(matched.match_presentation.electric_bolts.owners());
+        matched.sim_runtime.lend(Box::new(job));
         if let Some(request) = mouse_scroll {
             crate::app::input::camera::commit_camera_scroll(state, request);
         }

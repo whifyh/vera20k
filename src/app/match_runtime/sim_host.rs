@@ -432,6 +432,22 @@ impl SimHost {
         }))
     }
 
+    /// Capture the active bolts' Unit FLHs before a draw or before lending
+    /// the world. The frame a lent tick already published has its own FLHs.
+    pub(crate) fn capture_electric_bolt_sources(
+        &mut self,
+        owners: impl Iterator<Item = crate::sim::combat::electric_bolt::ElectricBoltOwner>,
+    ) {
+        let mut owners = owners.peekable();
+        if self.lent || owners.peek().is_none() {
+            return;
+        }
+        let _ = self.frame();
+        if let Some((frame, runtime)) = self.frame.get_mut().zip(self.runtime.as_ref()) {
+            frame.capture_electric_bolt_sources(runtime, owners);
+        }
+    }
+
     /// Have every frame of this scenario answer the local sidebar's `types`
     /// too (`SidebarProjectionState::asked_types`). A home frame captured
     /// without one of them is dropped, so the next read captures it; a lent

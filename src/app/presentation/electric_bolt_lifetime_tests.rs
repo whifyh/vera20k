@@ -440,3 +440,39 @@ fn a_unit_owns_one_bolt_whose_source_follows_it() {
         "the slot is free again"
     );
 }
+
+#[test]
+fn owned_bolt_follows_published_source_while_simulation_is_lent() {
+    use crate::app::match_runtime::sim_host::SimHost;
+    use crate::sim::runtime::{SimResources, SimRuntime};
+
+    let Some(battle) = retail_battle_rules_for_map("XMP03T4.MAP") else {
+        return;
+    };
+    let mut sim = crate::sim::arena_fixture::rival_arena(&battle.rules, 1);
+    let id = sim
+        .spawn_object("MTNK", "Americans", 10, 10, 0, &battle.rules)
+        .unwrap();
+    let owner = ElectricBoltOwner {
+        unit: id,
+        weapon_index: 0,
+    };
+    let expected =
+        crate::sim::combat::electric_bolt::owner_source(&sim, &battle.rules, owner).unwrap();
+    assert_ne!(expected, ProjectileCoord::new(0, 0, 0));
+    let mut host = SimHost::default();
+    host.install(Some(SimRuntime {
+        simulation: sim,
+        resources: std::sync::Arc::new(SimResources::new(battle.rules)),
+    }));
+    let (mut birth, ..) = lifetime_bolt();
+    birth.owner = Some(owner);
+    let mut bolts = ElectricBolts::default();
+    bolts.create(birth);
+    host.capture_electric_bolt_sources(bolts.owners());
+    assert!(host.lend(Box::new(|_| Box::new(()))));
+    bolts.follow_frame(host.frame().unwrap());
+    assert_eq!(bolts.live[0].birth.from, expected);
+    assert_eq!(bolts.live[0].birth.owner, Some(owner));
+    assert!(host.take_job_result().is_some());
+}
