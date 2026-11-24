@@ -24,14 +24,16 @@ or roll the mouse wheel over the panel when more players are listed.
   independent of player markers.
 
 - **Force Orders** starts off. It enables normal movement, attack, deployment,
-  passenger and building commands on visible objects of any player. Orders
-  use the object's actual ownership for transport compatibility, capture and
-  sale proceeds.
-- **Borrow Units (L/K)** starts off. Select visible units and press **L** to
-  take ownership, or select buildings and press **K**. The selection as a whole
+  passenger and building commands on objects of any player. Orders use the
+  object's actual ownership for transport compatibility, capture and sale
+  proceeds. While it is on, a shrouded object can be clicked as well as
+  box-selected; the stock game refuses the click and keeps only the box.
+- **Borrow Units (L/K)** starts off. Select units and press **L** to take
+  ownership, or select buildings and press **K**. The selection as a whole
   picks the direction: a mixed selection borrows only the objects not on loan
   yet and keeps the earlier loans with your house, while pressing the key with
-  every selected object on loan returns them all.
+  every selected object on loan returns them all. Shroud is no barrier:
+  shrouded objects can be clicked, and borrowed, like any other.
   The teal arrows on an object indicate a loan. The panel shows the total
   your house has borrowed. **Return All** returns them even with the loan
   hotkeys switched off. A live loan keeps its original house eligible to

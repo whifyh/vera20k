@@ -22,7 +22,7 @@ use crate::app::input::entity_pick::{
     compute_double_click_type_select_with_playfield,
     compute_type_select_box_mutation_with_playfield,
     compute_type_select_click_mutation_with_playfield, map_entity_creation_order,
-    pick_entity_at_point,
+    pick_entity_at_point_with_assist,
 };
 use crate::app::input::precedence::{ModalPage, modal_page};
 use crate::app::types::OrderMode;
@@ -774,7 +774,7 @@ fn tactical_left_up(state: &mut AppState) {
                     Some(sim.fog())
                 };
                 if held_type_select {
-                    let picked = pick_entity_at_point(
+                    let picked = pick_entity_at_point_with_assist(
                         crate::app::input::entity_pick::presented(state, sim),
                         &click_order,
                         fog_ref,
@@ -783,6 +783,7 @@ fn tactical_left_up(state: &mut AppState) {
                         world_y,
                         Some(sim.interner()),
                         sim.resolved_terrain(),
+                        sim.control_projection().assist_selects_foreign(),
                     );
                     queued_selection = if let Some(clicked_id) = picked {
                         Some(compute_type_select_click_mutation_with_playfield(

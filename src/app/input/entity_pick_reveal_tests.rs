@@ -261,3 +261,97 @@ fn sov01_trigger_revealed_hill_bunkers_can_be_targeted_without_tank_sight() {
         "revealed targets rejected by input: {mismatches:?}"
     );
 }
+
+/// Battlefield Assist (Force Orders / Borrow Units) makes every House
+/// selectable, and the band box already catches objects under the shroud.
+/// A point pick must reach them too, or a shrouded enemy is clickable only
+/// after a drag over it.
+#[test]
+fn battlefield_assist_clicks_reach_units_and_buildings_under_the_shroud() {
+    use crate::rules::ini_parser::IniFile;
+    use crate::sim::house_state::HouseState;
+    use crate::sim::world::Simulation;
+
+    #[derive(Clone, Copy)]
+    struct AssistPick<'a> {
+        entities: &'a EntityStore,
+    }
+    impl PickSource for AssistPick<'_> {
+        fn entities(&self) -> &EntityStore {
+            self.entities
+        }
+        fn assist_selects_foreign(&self) -> bool {
+            true
+        }
+    }
+
+    fn click(
+        source: impl PickSource,
+        sim: &Simulation,
+        rules: &RuleSet,
+        order: &[u64],
+        id: u64,
+    ) -> Option<SelectionMutation> {
+        let entity = sim.entities().get(id).unwrap();
+        let (x, y) = crate::render::locomotor_visual::screen_position(entity);
+        compute_click_selection_snapshot_with_playfield(
+            source,
+            order,
+            &[],
+            Some(sim.fog()),
+            Some("Local"),
+            x,
+            y,
+            false,
+            Some(rules),
+            Some(sim.interner()),
+            false,
+            None,
+        )
+    }
+
+    let rules = RuleSet::from_ini_with_fixed_art_for_test(
+        &IniFile::from_str(
+            "[VehicleTypes]\n0=TANK\n[TANK]\nStrength=100\nSpeed=6\n\
+             [BuildingTypes]\n0=PLANT\n[PLANT]\nStrength=200\nPower=25\n",
+        ),
+        &IniFile::from_str("[PLANT]\nFoundation=1x1\n"),
+    )
+    .unwrap();
+    let mut sim = Simulation::with_seed(17);
+    let [local, enemy] = ["Local", "Enemy"].map(|name| sim.intern(name));
+    for (index, id) in [local, enemy].into_iter().enumerate() {
+        sim.register_house(HouseState::new(id, index as u8, None, index == 0, 0, 10));
+    }
+    sim.session_mut_for_test()
+        .set_current_house_for_test(Some(local));
+    let tank = sim
+        .spawn_object("TANK", "Enemy", 10, 10, 0, &rules)
+        .unwrap();
+    let plant = sim
+        .spawn_object("PLANT", "Enemy", 20, 20, 0, &rules)
+        .unwrap();
+    let order = [tank, plant];
+    for id in order {
+        let entity = sim.entities().get(id).unwrap();
+        assert!(
+            !sim.fog()
+                .is_cell_revealed(local, entity.position.rx(), entity.position.ry())
+        );
+        // Stock play keeps the native shroud gate: the click picks nothing.
+        assert_eq!(click(sim.entities(), &sim, &rules, &order, id), None);
+        assert_eq!(
+            click(
+                AssistPick {
+                    entities: sim.entities()
+                },
+                &sim,
+                &rules,
+                &order,
+                id
+            )
+            .map(|change| change.select),
+            Some(vec![id])
+        );
+    }
+}
