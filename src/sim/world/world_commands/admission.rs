@@ -218,7 +218,7 @@ pub(super) fn command_entity_allowed(
     capability: CommandCapability,
 ) -> bool {
     entities.get(stable_id).is_some_and(|entity| {
-        (capability == CommandCapability::Tactical
+        (capability != CommandCapability::PrimaryHouse
             && granted_source.is_some_and(|(source, _)| {
                 forced_command_source(interner, session, houses, command_owner, source).is_some()
             }))
@@ -422,8 +422,9 @@ pub(super) fn command_delegates_yard_redeploy(
                 && interner
                     .object_type(yard.type_ref(), rules)
                     .is_some_and(|object| object.construction_yard)
-                && control_scope_for_source(session, houses, source, yard.owner())
-                    == ControlScope::FullControl
+                && ((!session.execution_topology().is_lockstep() && session.battlefield_assist.force(source))
+                    || control_scope_for_source(session, houses, source, yard.owner())
+                        == ControlScope::FullControl)
         })
     })
 }

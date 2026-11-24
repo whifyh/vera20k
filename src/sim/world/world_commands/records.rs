@@ -283,7 +283,7 @@ pub fn encode_detonate_record(
 ) -> Option<CommandRecord> {
     let house = bombs.record(carrier)?.house();
     let typed = crate::sim::command::DetonateRecord {
-        house_id: subject_command_sender(session, houses, house, CommandCapability::Tactical)?,
+        house_id: tactical_subject_command_sender(session, houses, house)?,
         frame: session.binary_frame() as i32,
         entity_id: i32::try_from(carrier).ok()?,
     };

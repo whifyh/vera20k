@@ -23,8 +23,10 @@ or roll the mouse wheel over the panel when more players are listed.
   house colour and follow the normal shroud drawing rules. The switch is
   independent of player markers.
 
-- **Force Orders** allows you to select and issue tactical orders to visible
-  units of any player. It starts off and keeps each object's current owner.
+- **Force Orders** starts off. It enables normal movement, attack, deployment,
+  passenger and building commands on visible objects of any player. Orders
+  use the object's actual ownership for transport compatibility, capture and
+  sale proceeds.
 - **Borrow Units (L/K)** starts off. Select visible units and press **L** to
   take ownership, or select buildings and press **K**. Press the same key
   again with the corresponding borrowed objects selected to return them.

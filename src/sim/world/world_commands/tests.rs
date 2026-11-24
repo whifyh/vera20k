@@ -511,3 +511,60 @@ fn battlefield_assist_force_orders_reach_the_offline_infantry_receiver() {
     assert!(sim.local_battlefield_assist_source().is_none());
     assert!(!issue(&mut sim, set_force(true)));
 }
+
+#[test]
+fn force_orders_lets_the_player_sell_a_foreign_building_for_its_actual_house() {
+    use crate::sim::command::BattlefieldAssistRecord;
+    use crate::sim::scenario_session::ScenarioGameMode;
+    use crate::sim::world::BattlefieldAssistAction;
+
+    let Some(retail) = crate::rules::retail_ini_fixture::retail_battle_rules() else {
+        return;
+    };
+    let Some((_, mut assets)) = crate::rules::retail_ini_fixture::retail_assets() else {
+        return;
+    };
+    let mut rules = retail.rules;
+    crate::map::theater::load_theater(&mut assets, "URBAN");
+    rules.bind_building_buildup_assets(&assets, "URBAN");
+    let rules = &rules;
+    assert!(rules.has_buildup("GAPILE"));
+    let mut sim = crate::sim::arena_fixture::rival_arena(rules, 1);
+    let local = sim.interner.get("Americans").unwrap();
+    let foreign = sim.interner.get("Russians").unwrap();
+    sim.install_session_mode(ScenarioGameMode::Skirmish);
+    sim.session.set_current_house_for_test(Some(local));
+    let building = sim
+        .spawn_object("GAPILE", "Russians", 8, 8, 0, rules)
+        .unwrap();
+    let sale = sim
+        .encode_object_action_record(
+            local,
+            &Command::SellBuilding {
+                entity_id: building,
+            },
+        )
+        .unwrap();
+    let force =
+        BattlefieldAssistRecord::encode(1, 0, BattlefieldAssistAction::SetForce(true)).unwrap();
+    let issue = |sim: &mut Simulation, record| {
+        sim.apply_due_commands(
+            &[CommandEnvelope::synchronized(record, 0)],
+            rules,
+            0,
+            &mut FrameEffects::default(),
+        );
+    };
+
+    issue(&mut sim, sale.clone());
+    assert!(!sim.entities().get(building).unwrap().building_down());
+    issue(&mut sim, force);
+    assert!(
+        sim.control_projection()
+            .can_manage_object_from(foreign, local)
+    );
+    issue(&mut sim, sale);
+    let entity = sim.entities().get(building).unwrap();
+    assert!(entity.building_down());
+    assert_eq!(entity.owner(), foreign);
+}

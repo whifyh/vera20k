@@ -1139,7 +1139,7 @@ impl Simulation {
                     &self.session,
                     &self.houses,
                     command_owner,
-                    granted_source,
+                    actor_source,
                     *entity_id,
                     CommandCapability::FullControl,
                 ) {
@@ -1150,7 +1150,7 @@ impl Simulation {
                     &self.interner,
                     &self.session,
                     &self.houses,
-                    granted_source,
+                    actor_source,
                     *entity_id,
                     rules,
                 );
@@ -1395,13 +1395,14 @@ impl Simulation {
                     return Err(CommandRefusal::Other);
                 };
                 if !entity.lifecycle.object_alive()
-                    || !command_house_allowed(
+                    || !command_entity_allowed(
+                        &self.substrate.entities,
                         &self.interner,
                         &self.session,
                         &self.houses,
                         command_owner,
-                        granted_source,
-                        entity.owner(),
+                        actor_source,
+                        *entity_id,
                         CommandCapability::FullControl,
                     )
                 {
@@ -1467,7 +1468,7 @@ impl Simulation {
                     &self.interner,
                     &self.session,
                     &self.houses,
-                    granted_source,
+                    actor_source,
                     *entity_id,
                     rules,
                 ) {
@@ -2227,7 +2228,7 @@ impl Simulation {
                     &self.session,
                     &self.houses,
                     command_owner,
-                    granted_source,
+                    actor_source,
                     *bunker_id,
                     CommandCapability::Tactical,
                 ) {

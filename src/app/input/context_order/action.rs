@@ -126,10 +126,14 @@ pub(super) fn object_attack_is_admitted(
         )
         .is_some();
     };
+    // Force Orders sees manual attack targets from the player's side. The
+    // receiver still assigns the mission to the actor in its actual House.
+    let control = sim.control_projection();
+    let attacking_house = super::tactical_actor_house(&control, actor, target_id);
     let allied = combat_weapon::is_ally_by_object(
         Some(sim.house_alliances()),
         sim.interner(),
-        actor.owner(),
+        attacking_house,
         target.owner(),
     );
     //70025D..70030F: this is the firing blink, not the reacquisition timer.
@@ -143,7 +147,7 @@ pub(super) fn object_attack_is_admitted(
                 disguise.blink_remaining(sim.session().binary_frame()) != 0
             })
             || !target.is_disguised_to(
-                actor.owner(),
+                attacking_house,
                 Some(sim.fog()),
                 Some(sim.house_alliances()),
                 sim.interner(),
@@ -616,7 +620,8 @@ fn base_action(
     // without the target's own warp test (`0x007005CD`).
     let selects = |target_id: u64, warp_test: bool| {
         sim.entities().get(target_id).is_some_and(|object| {
-            !(armed && human && object.owner() != actor.owner())
+            let actor_house = super::tactical_actor_house(control, actor, target_id);
+            !(armed && human && object.owner() != actor_house)
                 && !(actor.is_mission_only() && actor.seldom.discovery.owned_by_current_house())
                 && sim.object_is_selectable(target_id, rules)
                 && !object.seldom.selection.is_selected()

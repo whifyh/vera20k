@@ -1201,7 +1201,8 @@ pub fn bomb_detonate_action(
         return false;
     };
     let combat = &rules.combat_damage;
-    if !control_projection(session, houses).can_order_house(bomb.house()) {
+    let control = control_projection(session, houses);
+    if !control.force_orders() && !control.can_order_house(bomb.house()) {
         return false;
     }
     if rules.ares_form() {
