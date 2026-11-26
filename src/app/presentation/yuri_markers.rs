@@ -4,6 +4,8 @@ use std::ops::Range;
 
 use super::render::draw_plan_lowering::{ObjectTexture, PlannedObjectInstance, PlannedObjects};
 use crate::app::AppState;
+use crate::app::presentation::display_members::ObjectKind;
+use crate::app::presentation::frame::ObjectRecord;
 use crate::map::entities::EntityCategory;
 use crate::render::batch::SpriteInstance;
 use crate::render::bit_font::{BitFont, TextRaster};
@@ -129,7 +131,8 @@ impl MarkerView {
 }
 
 /// Called after the renderer's fog and object culling, before its art plan
-/// lowers to GPU batches. No extra Display or world-object traversal.
+/// lowers to GPU batches. Reads the frame's retained Display members, so a
+/// marked house's hidden units are marked too; no world-object traversal.
 pub(crate) fn build(state: &AppState, planned: &PlannedObjects, full_visibility: bool) {
     let presentation = &state.match_state.match_presentation;
     let assistant = &presentation.yuri_assistant;
@@ -166,42 +169,43 @@ pub(crate) fn build(state: &AppState, planned: &PlannedObjects, full_visibility:
     out.colors.clear();
     let mut drawn = 0;
     let mut named = 0;
+    // The draw plan holds only what this frame draws. A marked house's
+    // hidden units — fully cloaked, submerged, disguised or `Invisible=` —
+    // are not in it, so walk the Display members and give those a body box
+    // of their own.
+    // A weapon wave plans a second, body-less parent under its unit's id
+    // after the object loop; the first parent is the body.
+    let mut planned_by_id: LookupMap<u64, &PlannedObjectInstance> = LookupMap::default();
     for parent in planned.iter() {
-        let Some(entity) = frame.object(parent.parent.id) else {
+        planned_by_id.entry(parent.parent.id).or_insert(parent);
+    }
+    for member in frame.display_members(sim).objects() {
+        let ObjectKind::Record { slot, .. } = member.kind else {
+            continue;
+        };
+        let Some(entity) = frame.record_at(slot) else {
             continue;
         };
         let hp = entity.health.current();
         let owner = entity.owner();
         let marks_house = player_markers && drawn < MAX_MARKERS && assistant.marks(owner);
-        let borrowed =
-            borrowed_markers && sim.battlefield_assist_is_borrowed(parent.parent.id, owner);
-        if (!marks_house && !borrowed)
-            || hp <= 0
-            || !entity.is_object_alive()
-            || entity.in_limbo()
-            || entity.crash.is_crashing()
-            || entity.sinking.is_active()
-            || entity.seen.disguised_to_observer
-            || entity.seen.disguise_hides_house
-        {
+        let borrowed = borrowed_markers && sim.battlefield_assist_is_borrowed(member.id, owner);
+        if (!marks_house && !borrowed) || !marker_admits(entity) {
             continue;
         }
-        let Some(outline) = body_bounds(planned, parent).and_then(|rect| view.outline(rect)) else {
-            continue;
-        };
         // The stock draw plan also contains sprites that the A plane blacks out.
         // Our overlay runs after that plane, so it has to ask the cell gate.
-        if !full_visibility
-            && !super::instances::cell_shows_objects(
-                viewer,
-                sim.fog(),
-                entity.position.rx(),
-                entity.position.ry(),
-                current_sight_only,
-            )
-        {
+        if !marker_cell_admits(viewer, sim, entity, full_visibility, current_sight_only) {
             continue;
         }
+        let bounds = planned_by_id
+            .get(&member.id)
+            .copied()
+            .and_then(|parent| body_bounds(planned, parent))
+            .unwrap_or_else(|| hidden_body_bounds(state, sim, entity));
+        let Some(outline) = view.outline(bounds) else {
+            continue;
+        };
         if borrowed {
             out.status_badges(view, outline, [StatusBadge::Borrowed]);
         }
@@ -242,6 +246,83 @@ pub(crate) fn build(state: &AppState, planned: &PlannedObjects, full_visibility:
         }
     }
     font.set_raster(old_raster);
+}
+
+/// Whether a record gets a marker at all: alive, out of limbo, not riding a
+/// transport, not in a tunnel, not crashing or sinking, with positive HP.
+/// Cloak, disguise and `Invisible=` are deliberately not asked: a marked
+/// house's hidden units are marked too.
+fn marker_admits(entity: &ObjectRecord) -> bool {
+    entity.health.current() > 0
+        && entity.is_object_alive()
+        && !entity.in_limbo()
+        && !entity.passenger_role.is_inside_transport()
+        && !entity.in_tube
+        && !entity.crash.is_crashing()
+        && !entity.sinking.is_active()
+}
+
+/// Whether the local viewer sees the cell the marker would sit on. Fog still
+/// hides a marker: the pass marks hidden units only where their cell shows.
+fn marker_cell_admits(
+    viewer: InternedId,
+    sim: &crate::sim::world::Simulation,
+    entity: &ObjectRecord,
+    full_visibility: bool,
+    current_sight_only: bool,
+) -> bool {
+    full_visibility
+        || super::instances::cell_shows_objects(
+            viewer,
+            sim.fog(),
+            entity.position.rx(),
+            entity.position.ry(),
+            current_sight_only,
+        )
+}
+
+/// A body box for a record the draw plan does not hold. The anchor is the one
+/// the draw would use; a building also takes the atlas's type bounds, while
+/// the other classes take a category-sized box.
+fn hidden_body_bounds(
+    state: &AppState,
+    sim: &crate::sim::world::Simulation,
+    entity: &ObjectRecord,
+) -> [f32; 4] {
+    let building_bounds = if entity.category() == EntityCategory::Structure {
+        state
+            .match_state
+            .match_presentation
+            .sprite_atlas
+            .as_ref()
+            .and_then(|atlas| atlas.building_type_bounds(sim.interner().resolve(entity.type_ref())))
+    } else {
+        None
+    };
+    hidden_body_box(entity, building_bounds)
+}
+
+fn hidden_body_box(entity: &ObjectRecord, building_bounds: Option<[i32; 4]>) -> [f32; 4] {
+    let (sx, sy) = crate::render::locomotor_visual::screen_position(entity);
+    if entity.category() == EntityCategory::Structure {
+        let (sx, sy) = crate::render::locomotor_visual::building_art_anchor(sx, sy);
+        if let Some([left, top, width, height]) = building_bounds {
+            return [
+                sx + left as f32,
+                sy + top as f32,
+                sx + (left + width) as f32,
+                sy + (top + height) as f32,
+            ];
+        }
+        return [sx - 24.0, sy - 48.0, sx + 24.0, sy];
+    }
+    let sy = sy - f32::from(entity.ion_blast_lift_pixels());
+    let (half_width, height) = match entity.category() {
+        EntityCategory::Infantry => (8.0, 20.0),
+        EntityCategory::Aircraft => (15.0, 20.0),
+        _ => (12.0, 24.0),
+    };
+    [sx - half_width, sy - height, sx + half_width, sy]
 }
 
 /// The body sprite's actual current position includes building offsets,
@@ -547,5 +628,144 @@ mod tests {
             Some([68.0, 78.0, 132.0, 127.0])
         );
         assert!(view.outline([40.0, 110.0, 60.0, 125.0]).is_none());
+    }
+
+    /// A fully cloaked enemy is not in the draw plan, but a marked house's
+    /// marker still names it: the pass reads Display members and gives it a
+    /// body box of its own.
+    #[test]
+    fn a_fully_cloaked_enemy_gets_a_marker_and_a_body_box() {
+        use crate::app::presentation::frame::PresentationFrame;
+        use crate::rules::ruleset::RuleSet;
+        use crate::sim::cloak_disguise::CloakRuntime;
+        use crate::sim::world::Simulation;
+        use crate::sim::{combat::Health, game_entity::GameEntity};
+
+        let mut sim = Simulation::new();
+        let viewer = sim.intern("Local");
+        let enemy = sim.intern("Enemy");
+        sim.session_mut_for_test()
+            .set_current_house_for_test(Some(viewer));
+        let sub = sim.intern("SUB");
+        let mut entity = GameEntity::new_at_frame_zero_for_test(
+            7,
+            20,
+            20,
+            0,
+            0,
+            enemy,
+            Health::new(100),
+            sub,
+            EntityCategory::Unit,
+            0,
+            5,
+            true,
+        );
+        entity.lifecycle.set_in_limbo_for_test(false);
+        let mut cloak = CloakRuntime::new(0);
+        cloak.set_state_for_test(2);
+        entity.cloak = Some(Box::new(cloak));
+        sim.entities_mut_for_test().insert(entity);
+
+        let frame = PresentationFrame::of_test(&sim, RuleSet::empty_for_test());
+        let record = frame.object(7).expect("the object has a record");
+        assert_eq!(
+            record.seen.visual_character, 5,
+            "fully cloaked and unsensed is not drawn"
+        );
+        assert!(marker_admits(record), "the marker pass still admits it");
+        let [left, top, right, bottom] = hidden_body_box(record, None);
+        assert!(left < right && top < bottom);
+        assert_eq!((left + right) * 0.5, record.pose.screen[0]);
+        assert_eq!(bottom, record.pose.screen[1]);
+    }
+
+    /// A disguise that hides the spy from the viewer no longer hides the
+    /// marker: the pass marks what the marked house owns, not only what the
+    /// disguise lets through.
+    #[test]
+    fn a_disguised_spy_keeps_its_marker() {
+        use crate::app::presentation::frame::PresentationFrame;
+        use crate::rules::ruleset::RuleSet;
+        use crate::sim::world::Simulation;
+        use crate::sim::{combat::Health, game_entity::GameEntity};
+
+        let mut sim = Simulation::new();
+        let viewer = sim.intern("Local");
+        let enemy = sim.intern("Enemy");
+        sim.session_mut_for_test()
+            .set_current_house_for_test(Some(viewer));
+        let spy = sim.intern("SPY");
+        let mut entity = GameEntity::new_at_frame_zero_for_test(
+            9,
+            20,
+            20,
+            0,
+            0,
+            enemy,
+            Health::new(100),
+            spy,
+            EntityCategory::Infantry,
+            0,
+            5,
+            false,
+        );
+        entity.lifecycle.set_in_limbo_for_test(false);
+        // Wearing the viewer's own house is the disguise that hides it.
+        entity.set_disguise_for_test(Some(spy), viewer);
+        sim.entities_mut_for_test().insert(entity);
+
+        let frame = PresentationFrame::of_test(&sim, RuleSet::empty_for_test());
+        let record = frame.object(9).expect("the object has a record");
+        assert!(
+            record.seen.disguised_to_observer,
+            "the disguise hides the spy from the viewer"
+        );
+        assert!(marker_admits(record), "the marker pass marks it anyway");
+    }
+
+    /// Marking hidden units does not lift the fog: an unseen cell still gets
+    /// no marker until the viewer sees it.
+    #[test]
+    fn an_unseen_cell_still_hides_the_marker() {
+        use crate::app::presentation::frame::PresentationFrame;
+        use crate::rules::ruleset::RuleSet;
+        use crate::sim::cloak_disguise::CloakRuntime;
+        use crate::sim::world::Simulation;
+        use crate::sim::{combat::Health, game_entity::GameEntity};
+
+        let mut sim = Simulation::new();
+        let viewer = sim.intern("Local");
+        let enemy = sim.intern("Enemy");
+        sim.session_mut_for_test()
+            .set_current_house_for_test(Some(viewer));
+        let sub = sim.intern("SUB");
+        let mut entity = GameEntity::new_at_frame_zero_for_test(
+            7,
+            20,
+            20,
+            0,
+            0,
+            enemy,
+            Health::new(100),
+            sub,
+            EntityCategory::Unit,
+            0,
+            5,
+            true,
+        );
+        entity.lifecycle.set_in_limbo_for_test(false);
+        let mut cloak = CloakRuntime::new(0);
+        cloak.set_state_for_test(2);
+        entity.cloak = Some(Box::new(cloak));
+        sim.entities_mut_for_test().insert(entity);
+
+        let frame = PresentationFrame::of_test(&sim, RuleSet::empty_for_test());
+        let record = frame.object(7).expect("the object has a record");
+        assert!(!marker_cell_admits(viewer, &sim, record, false, true));
+        sim.fog_mut_for_test()
+            .mark_visible_for_owner(viewer, 20, 20);
+        assert!(marker_cell_admits(viewer, &sim, record, false, true));
+        assert!(marker_cell_admits(viewer, &sim, record, true, true));
     }
 }

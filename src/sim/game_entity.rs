@@ -2622,6 +2622,14 @@ impl GameEntity {
         )
     }
 
+    /// Put `disguise_type`'s disguise on, wearing `house`, for a test that
+    /// draws or marks a disguised object.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn set_disguise_for_test(&mut self, disguise_type: Option<InternedId>, house: InternedId) {
+        self.disguise_mut(0)
+            .wear_from_construction(disguise_type, house);
+    }
+
     /// ObjectClass `+0x8D` IsFallingDown. `ObjectClass::Paradrop`
     /// (`0x005F5940`) raises it at `0x005F5965`, and `ObjectClass::AI`
     /// clears it when the fall grounds (`0x005F3F86`).

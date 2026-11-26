@@ -10,7 +10,9 @@ or roll the mouse wheel over the panel when more players are listed.
 
 - **Enemy markers** start enabled for every active opposing house. Use the
   checkbox beside a player's name to hide or show that house's markers. The
-  master checkbox preserves those choices while disabling all markers.
+  master checkbox preserves those choices while disabling all markers. A
+  marker follows the house's units even while a disguise, cloak or submerge
+  hides the body; fog still hides a marker whose cell the player cannot see.
 - **Remove shroud** starts off. The panel checkbox or **Alt+Shift+B** in a live
   match toggles it. It shows the map and live bodies through the
   local shroud and fog, using the existing rendering and visibility rules for
@@ -45,5 +47,6 @@ The display choices reset when a scenario is started or restored.
 
 The rendered panel reuses its text atlas and instance buffers. It samples the
 House and Factory data every 12 game frames while open. The marker pass reads
-already-culled draw records and shows up to 512 outlines and 128 separated names
-per view. Removing the shroud reuses the renderer's neutral A plane.
+the frame's Display members, so a marked house's hidden units are marked too,
+and shows up to 512 outlines and 128 separated names per view. Removing the
+shroud reuses the renderer's neutral A plane.
