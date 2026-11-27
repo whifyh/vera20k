@@ -38,8 +38,10 @@ or roll the mouse wheel over the panel when more players are listed.
   shrouded objects can be clicked, and borrowed, like any other.
   The teal arrows on an object indicate a loan. The panel shows the total
   your house has borrowed. **Return All** returns them even with the loan
-  hotkeys switched off. A live loan keeps its original house eligible to
-  receive the object back even when it has no other assets.
+  hotkeys switched off. A loan never keeps its original house in the match:
+  once that house holds nothing else it is eliminated as usual, and what it
+  lent becomes your house's outright — the arrows and the borrowed count drop
+  with the loan.
 
 Both controls are available in single-player campaigns and skirmishes. Orders,
 loans and returns take effect when the game's command queue executes them.

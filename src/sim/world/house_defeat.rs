@@ -21,7 +21,11 @@
 //! captive owned by another house is instead handed to
 //! the Civilian-side house when its controller's CaptureManager finds one
 //! (`SetOriginalOwnerToCivilian @ 0x00472330`), and dies only when none
-//! exists. An object being erased first has its Temporal chain released
+//! exists. VERA's Battlefield Assist loan ends when its lender leaves the
+//! match: the departing House hands its loans out first
+//! (`release_battlefield_assist_loans`), so the object becomes the borrower's
+//! outright and this sweep leaves it alone. A loan never keeps its lender in
+//! the match. An object being erased first has its Temporal chain released
 //! (`0x0071AD40`). Each dies through its own ReceiveDamage with its Health as
 //! `C4Warhead=` damage, no attacker, ignoring defenses and passenger escape
 //! (vtable `+0x16C`, called at `0x004FC766`): no kill credit, no survivors.
@@ -332,6 +336,9 @@ impl Simulation {
                 .get_mut(&owner)
                 .is_some_and(|house| house.take_due_to_die(self.session.binary_frame() as i32));
             if to_die {
+                // VERA loan: a House leaving the match hands out what it lent
+                // before its sweep, so those objects stay with their borrower.
+                self.release_battlefield_assist_loans(owner);
                 self.house_blowup(
                     owner,
                     HouseBlowupSubset::All,
@@ -356,6 +363,10 @@ impl Simulation {
                 frame_effects,
             );
             if defeat_gate && self.house_holds_nothing(owner, rules) {
+                // VERA loan: the House falls holding nothing of its own, and
+                // what it lent becomes the borrower's outright, so the sweep
+                // below leaves those objects where they are.
+                self.release_battlefield_assist_loans(owner);
                 self.house_blowup(
                     owner,
                     HouseBlowupSubset::All,
@@ -529,9 +540,11 @@ impl Simulation {
                 })
             },
         )
-        // A live loan still has an original House to return to. Apply normal
-        // elimination once its owner regains it or the object is lost.
-        && !self.has_live_loan_from(owner)
+        // VERA loans (docs/yuri-assistant.md): lending an object never keeps
+        // its House in the match. A House that holds nothing of its own falls
+        // here, and the caller hands its loans out before Blowup_All, so the
+        // borrower keeps them. The gate stays a pure read of this House's own
+        // counts.
     }
 
     /// `HouseClass::MPlayer_Defeated @ 0x004FC0B0`, the represented part:
@@ -1113,6 +1126,10 @@ impl Simulation {
     /// its original owner (`TechnoClass::GetOriginalOwner @ 0x0070F820`) is
     /// `house`. Only a unit-controlled captive owned elsewhere can substitute
     /// a Civilian-side original owner and escape this sweep.
+    ///
+    /// VERA loans never reach this test: the departing House hands its loans
+    /// out first (`release_battlefield_assist_loans`), so what it lent answers
+    /// with its borrower as owner and stays out of the sweep.
     fn blown_up_with(
         &mut self,
         id: u64,

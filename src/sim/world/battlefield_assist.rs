@@ -82,17 +82,24 @@ impl Simulation {
         !self.battlefield_assist.loans.is_empty()
     }
 
-    pub(super) fn has_live_loan_from(&self, original: InternedId) -> bool {
-        self.battlefield_assist.loans.values().any(|loans| {
-            loans.iter().any(|(&id, &donor)| {
-                donor == original
-                    && self
-                        .substrate
-                        .entities
-                        .get(id)
-                        .is_some_and(live_loan_subject)
-            })
-        })
+    /// A House leaving the match hands out what it lent: every loan from it
+    /// ends without a return, and the borrower owns the object outright. Runs
+    /// before the departing House's `Blowup_All`, so the sweep no longer
+    /// reaches those objects.
+    pub(super) fn release_battlefield_assist_loans(&mut self, original: InternedId) {
+        if !self.battlefield_assist_has_loans() {
+            return;
+        }
+        let mut released = false;
+        self.battlefield_assist.loans.retain(|_, loans| {
+            let before = loans.len();
+            loans.retain(|_, donor| *donor != original);
+            released |= loans.len() != before;
+            !loans.is_empty()
+        });
+        if released {
+            self.note_revision();
+        }
     }
 
     pub fn battlefield_assist_loan_count(&self, house: InternedId) -> usize {

@@ -1676,23 +1676,25 @@ fn ares_blowup_returns_a_captured_tech_building_to_its_passive_owner() {
     }
 }
 
+/// A loan is not a shield. The lender falls once it holds nothing else, and
+/// what it lent becomes the borrower's outright; the last House standing wins
+/// without returning the loan first.
 #[test]
-fn loan_of_the_last_building_keeps_the_lender_in_a_short_game() {
+fn a_loan_does_not_keep_its_lender_in_the_match() {
     use crate::sim::command::{BattlefieldAssistRecord, Command};
-    use crate::sim::scenario_session::ScenarioGameMode;
     use crate::sim::world::{BattlefieldAssistAction, FrameEffects};
 
     let rules = rules(usize::MAX);
-    let mut sim = Simulation::new();
-    sim.install_session_mode(ScenarioGameMode::Skirmish);
+    let (mut sim, owners) = sim_with_houses(&[0, 1]);
+    let (local, donor) = (owners[0], owners[1]);
     sim.session.game_options_mut_for_test().short_game = true;
-    let local = sim.intern("Local");
-    let donor = sim.intern("Donor");
-    sim.register_house(HouseState::new(local, 0, None, true, 0, 10));
-    sim.register_house(HouseState::new(donor, 1, None, false, 0, 10));
     sim.session.set_current_house_for_test(Some(local));
+    sim.houses
+        .get_mut(&local)
+        .unwrap()
+        .set_is_human_for_test(true);
     let building = sim
-        .spawn_object("NAREFN", "Donor", 10, 10, 0, &rules)
+        .spawn_object("NAREFN", "house1", 10, 10, 0, &rules)
         .unwrap();
     sim.fog.mark_visible_for_owner(local, 10, 10);
 
@@ -1706,14 +1708,87 @@ fn loan_of_the_last_building_keeps_the_lender_in_a_short_game() {
         let record = BattlefieldAssistRecord::encode(0, 0, action).unwrap();
         assert!(sim.apply_command_with_overlays(
             Some(0),
-            "Local",
+            "house0",
             &Command::SynchronizedRecord { record },
             &rules,
             Some(rules.overlay_registry()),
             &mut FrameEffects::default(),
         ));
     }
-    assert!(!sim.house_holds_nothing(donor, &rules));
-    sim.uninit_with_rules(building, &rules);
+    assert_eq!(sim.battlefield_assist_loan_count(local), 1);
+    assert_eq!(sim.substrate.entities.owner_of(building), Some(local));
+
     assert!(sim.house_holds_nothing(donor, &rules));
+    sim.check_defeat(Some(&rules), None);
+    assert!(sim.houses[&donor].is_defeated(), "the lender falls");
+    sim.flush_pending_delete();
+    let kept = sim
+        .substrate
+        .entities
+        .get(building)
+        .expect("what the lender lent survives it");
+    assert_eq!(kept.owner(), local, "the borrower keeps it outright");
+    assert_eq!(kept.health.current(), 1000);
+    assert!(!sim.battlefield_assist_is_borrowed(building, local));
+    assert_eq!(sim.battlefield_assist_loan_count(local), 0);
+    assert!(
+        sim.houses[&local].has_won(),
+        "the last House standing wins without returning the loan"
+    );
+}
+
+/// The same rule for a unit: the count that keeps a House in the match is the
+/// objects it owns, not the ones it lent.
+#[test]
+fn a_borrowed_unit_does_not_keep_its_lender_in_the_match() {
+    use crate::sim::command::{BattlefieldAssistRecord, Command};
+    use crate::sim::world::{BattlefieldAssistAction, FrameEffects};
+
+    let rules = rules(usize::MAX);
+    let (mut sim, owners) = sim_with_houses(&[0, 1]);
+    let (local, donor) = (owners[0], owners[1]);
+    // Units keep a House alive only outside `ShortGame`.
+    sim.session.game_options_mut_for_test().short_game = false;
+    sim.session.set_current_house_for_test(Some(local));
+    sim.houses
+        .get_mut(&local)
+        .unwrap()
+        .set_is_human_for_test(true);
+    let tank = sim
+        .spawn_object("TANK", "house1", 10, 10, 0, &rules)
+        .unwrap();
+    sim.fog.mark_visible_for_owner(local, 10, 10);
+
+    for action in [
+        BattlefieldAssistAction::SetBorrow(true),
+        BattlefieldAssistAction::ToggleUnit {
+            id: tank,
+            returning: false,
+        },
+    ] {
+        let record = BattlefieldAssistRecord::encode(0, 0, action).unwrap();
+        assert!(sim.apply_command_with_overlays(
+            Some(0),
+            "house0",
+            &Command::SynchronizedRecord { record },
+            &rules,
+            Some(rules.overlay_registry()),
+            &mut FrameEffects::default(),
+        ));
+    }
+    assert_eq!(sim.battlefield_assist_loan_count(local), 1);
+    assert_eq!(sim.substrate.entities.owner_of(tank), Some(local));
+    assert!(sim.house_holds_nothing(donor, &rules));
+    sim.check_defeat(Some(&rules), None);
+    assert!(sim.houses[&donor].is_defeated(), "the lender falls");
+    sim.flush_pending_delete();
+    let kept = sim
+        .substrate
+        .entities
+        .get(tank)
+        .expect("what the lender lent survives it");
+    assert_eq!(kept.owner(), local, "the borrower keeps it outright");
+    assert_eq!(kept.health.current(), 1000);
+    assert!(!sim.battlefield_assist_is_borrowed(tank, local));
+    assert_eq!(sim.battlefield_assist_loan_count(local), 0);
 }
