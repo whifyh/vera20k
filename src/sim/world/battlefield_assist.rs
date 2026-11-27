@@ -83,6 +83,20 @@ impl Simulation {
         self.session.battlefield_assist.borrow(source)
     }
 
+    /// Client-crate fixtures: store the switches the panel's command writes,
+    /// without a command envelope for the admitted local source.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn set_battlefield_assist_switches_for_test(
+        &mut self,
+        source: i8,
+        force: bool,
+        borrow: bool,
+    ) {
+        self.battlefield_assist
+            .switches
+            .insert(source, Switches { force, borrow });
+    }
+
     pub fn battlefield_assist_has_loans(&self) -> bool {
         !self.session.battlefield_assist.loans.is_empty()
     }
