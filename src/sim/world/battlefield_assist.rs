@@ -55,14 +55,6 @@ impl BattlefieldAssist {
         self.switches.get(&source).is_some_and(|switches| switches.borrow)
     }
 
-    pub(super) fn has_live_loan_from(&self, entities: &crate::sim::entity_store::EntityStore, original: InternedId) -> bool {
-        self.loans.values().any(|loans| {
-            loans.iter().any(|(&id, &donor)| {
-                donor == original && entities.get(id).is_some_and(live_loan_subject)
-            })
-        })
-    }
-
     fn forget_loan(&mut self, borrower: InternedId, id: u64) -> Option<InternedId> {
         let loans = self.loans.get_mut(&borrower)?;
         let original = loans.remove(&id);
@@ -93,6 +85,26 @@ impl Simulation {
 
     pub fn battlefield_assist_has_loans(&self) -> bool {
         !self.session.battlefield_assist.loans.is_empty()
+    }
+
+    /// A House leaving the match hands out what it lent: every loan from it
+    /// ends without a return, and the borrower owns the object outright. Runs
+    /// before the departing House's `Blowup_All`, so the sweep no longer
+    /// reaches those objects.
+    pub(super) fn release_battlefield_assist_loans(&mut self, original: InternedId) {
+        if !self.battlefield_assist_has_loans() {
+            return;
+        }
+        let mut released = false;
+        self.session.battlefield_assist.loans.retain(|_, loans| {
+            let before = loans.len();
+            loans.retain(|_, donor| *donor != original);
+            released |= loans.len() != before;
+            !loans.is_empty()
+        });
+        if released {
+            self.note_revision();
+        }
     }
 
     pub fn battlefield_assist_loan_count(&self, house: InternedId) -> usize {

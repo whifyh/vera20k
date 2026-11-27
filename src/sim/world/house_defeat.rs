@@ -21,7 +21,11 @@
 //! captive owned by another house is instead handed to
 //! the Civilian-side house when its controller's CaptureManager finds one
 //! (`SetOriginalOwnerToCivilian @ 0x00472330`), and dies only when none
-//! exists. An object being erased first has its Temporal chain released
+//! exists. VERA's Battlefield Assist loan ends when its lender leaves the
+//! match: the departing House hands its loans out first
+//! (`release_battlefield_assist_loans`), so the object becomes the borrower's
+//! outright and this sweep leaves it alone. A loan never keeps its lender in
+//! the match. An object being erased first has its Temporal chain released
 //! (`0x0071AD40`). Each dies through its own ReceiveDamage with its Health as
 //! `C4Warhead=` damage, no attacker, ignoring defenses and passenger escape
 //! (vtable `+0x16C`, called at `0x004FC766`): no kill credit, no survivors.
@@ -411,6 +415,9 @@ impl Simulation {
                 .get_mut(&owner)
                 .is_some_and(|house| house.take_due_to_die(self.session.binary_frame() as i32));
             if to_die {
+                // VERA loan: a House leaving the match hands out what it lent
+                // before its sweep, so those objects stay with their borrower.
+                self.release_battlefield_assist_loans(owner);
                 self.house_blowup(
                     owner,
                     HouseBlowupSubset::All,
@@ -448,6 +455,7 @@ impl Simulation {
                 && crate::sim::ext_modules::defeat_ask(&self.trigger_runtime, &self.houses, owner)
                     .is_none_or(|ask| self.decide(rules, ask).defeats())
             {
+                self.release_battlefield_assist_loans(owner);
                 self.house_blowup(
                     owner,
                     HouseBlowupSubset::All,
@@ -658,7 +666,7 @@ fn house_holds_nothing(
     let Some(house) = houses.get(&owner) else {
         return false;
     };
-    if house.is_defeated() || house.multiplay_passive() || session.battlefield_assist.has_live_loan_from(entities, owner) {
+    if house.is_defeated() || house.multiplay_passive() {
         return false;
     }
     // Pure lazy type lookups: retail consumes exactly three entries;
