@@ -144,17 +144,28 @@ impl<'a> ControlProjection<'a> {
     /// TeamAssign731060, TeamRecall7311C0, TypeSelect 732580/732770 and
     /// Unselect_If_Not_Owned 6DA770 read PlayerControl in mode 0. Other
     /// modes use HouseClass::IsHumanPlayer. Delegated actors use Tactical.
+    ///
+    /// Battlefield Assist adds its switches on top for the click and band
+    /// selection it widens. TypeSelect keeps [`Self::can_select_native`]:
+    /// Force Orders makes a foreign object selectable, not a member of the
+    /// player's own type group.
     pub fn can_select(&self, owner: InternedId) -> bool {
-        self.assist_selects_foreign()
-            || self
-                .permits(owner, CommandCapability::Tactical)
-                .unwrap_or_else(|| match self.session.native_player_identity() {
-                    NativePlayerIdentity::PlayerPointer => self.native_current_player(owner),
-                    NativePlayerIdentity::HouseFlags => self
-                        .houses
-                        .get(&owner)
-                        .is_some_and(|house| house.player_control()),
-                })
+        self.assist_selects_foreign() || self.can_select_native(owner)
+    }
+
+    /// The native owner predicate without the Battlefield Assist widening.
+    /// TypeSelect's seed check and candidate walk read this half, so the T
+    /// key still gathers only the local player's objects while Force Orders
+    /// or Borrow Units are on.
+    pub fn can_select_native(&self, owner: InternedId) -> bool {
+        self.permits(owner, CommandCapability::Tactical)
+            .unwrap_or_else(|| match self.session.native_player_identity() {
+                NativePlayerIdentity::PlayerPointer => self.native_current_player(owner),
+                NativePlayerIdentity::HouseFlags => self
+                    .houses
+                    .get(&owner)
+                    .is_some_and(|house| house.player_control()),
+            })
     }
 
     pub fn force_orders(&self) -> bool {

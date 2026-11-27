@@ -30,6 +30,8 @@ or roll the mouse wheel over the panel when more players are listed.
   object's actual ownership for transport compatibility, capture and sale
   proceeds. While it is on, a shrouded object can be clicked as well as
   box-selected; the stock game refuses the click and keeps only the box.
+  The type-select key keeps its stock meaning: **T** gathers only your own
+  objects of the selected type, on screen first and then across the map.
 - **Borrow Units (L/K)** starts off. Select units and press **L** to take
   ownership, or select buildings and press **K**. The selection as a whole
   picks the direction: a mixed selection borrows only the objects not on loan

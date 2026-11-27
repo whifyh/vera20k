@@ -1065,9 +1065,15 @@ fn type_select_candidates(
 }
 
 /// The owner arm of the T key's predicates, asked of the object's House
-/// ([ControlProjection::can_select]). A world without a local player
+/// ([ControlProjection::can_select_native]). A world without a local player
 /// keeps every owner, as the headless fixtures always have; a source without
 /// a house table falls back to exact local-owner identity.
+///
+/// The native half, not [`ControlProjection::can_select`]: Battlefield
+/// Assist's Force Orders and Borrow Units widen that predicate so a foreign
+/// object can be clicked and commanded, but TypeSelect is the stock
+/// "all of my units of this type" command. Reading the widened answer would
+/// gather every House's copy of the type, on screen and across the map.
 fn type_select_owner_admits(
     control: Option<&ControlProjection<'_>>,
     local_owner: Option<&str>,
@@ -1076,7 +1082,7 @@ fn type_select_owner_admits(
 ) -> bool {
     local_owner.is_none_or(|local| {
         control
-            .map(|control| control.can_select(entity.owner()))
+            .map(|control| control.can_select_native(entity.owner()))
             .unwrap_or_else(|| {
                 interner
                     .map_or("", |i| i.resolve(entity.owner()))
@@ -1777,6 +1783,10 @@ mod band_owner_tests;
 #[cfg(all(test, tests_app_input_d_z))]
 #[path = "entity_pick_double_click_tests.rs"]
 mod double_click_tests;
+
+#[cfg(all(test, tests_app_input_d_z))]
+#[path = "entity_pick_assist_type_select_tests.rs"]
+mod assist_type_select_tests;
 
 #[cfg(all(test, tests_app_input_d_z))]
 mod tests {
