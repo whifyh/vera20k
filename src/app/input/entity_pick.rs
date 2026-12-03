@@ -566,8 +566,13 @@ pub(crate) fn compute_click_selection_snapshot_with_playfield(
     // those keep the ordinary add/toggle rather than being forced down the
     // replace path. gamemd equivalent UNCHECKED because the state cannot arise —
     // both production call sites always pass a resolved owner and interner.
-    let selection_is_local =
-        first_selected_is_players(source, current_selection, local_owner, interner);
+    let selection_is_local = first_selected_is_players(
+        source,
+        current_selection,
+        local_owner,
+        interner,
+        |control, owner| control.can_select_for_band(owner),
+    );
 
     if !additive || current_selection.is_empty() || !selection_is_local {
         return Some(SelectionMutation {
@@ -598,6 +603,7 @@ fn first_selected_is_players(
     current_selection: &[u64],
     local_owner: Option<&str>,
     interner: Option<&crate::sim::intern::StringInterner>,
+    admits_house: impl FnOnce(&ControlProjection<'_>, InternedId) -> bool,
 ) -> bool {
     current_selection
         .first()
@@ -605,7 +611,7 @@ fn first_selected_is_players(
         .is_some_and(|entity| match (local_owner, interner) {
             (Some(owner), Some(names)) => source
                 .selection_control()
-                .map(|control| control.can_select_for_band(entity.owner()))
+                .map(|control| admits_house(&control, entity.owner()))
                 .unwrap_or_else(|| names.resolve(entity.owner()).eq_ignore_ascii_case(owner)),
             _ => true,
         })
@@ -855,15 +861,23 @@ pub(crate) fn compute_type_select_tap_with_playfield(
     let control = source.selection_control();
     let mut mutation = SelectionMutation::default();
     let mut selected = current_selection.to_vec();
-    if selected.len() == 1 {
-        // `Tactical::Unselect_If_Not_Owned @ 0x006DA770`.
-        let nonlocal = entities.get(selected[0]).is_some_and(|entity| {
-            !type_select_owner_admits(control.as_ref(), local_owner, entity, interner)
+    // Tactical::Unselect_If_Not_Owned @ 0x006DA770 handles the stock lone
+    // foreign selection. Assist admits mixed selections, so apply the same
+    // owner test to each member before it can seed TypeSelect.
+    if selected.len() == 1
+        || control
+            .as_ref()
+            .is_some_and(ControlProjection::assist_selects_foreign)
+    {
+        selected.retain(|&id| {
+            let nonlocal = entities.get(id).is_some_and(|entity| {
+                !type_select_owner_admits(control.as_ref(), local_owner, entity, interner)
+            });
+            if nonlocal {
+                mutation.deselect.push(id);
+            }
+            !nonlocal
         });
-        if nonlocal {
-            mutation.deselect.push(selected[0]);
-            selected.clear();
-        }
     }
 
     let mut seeds: Vec<TypeSelectionSeed> = Vec::new();
@@ -1128,7 +1142,13 @@ pub(crate) fn compute_type_select_click_mutation_with_playfield(
     let control = source.selection_control();
     let additive = additive
         && (current_selection.is_empty()
-            || first_selected_is_players(source, current_selection, local_owner, interner));
+            || first_selected_is_players(
+                source,
+                current_selection,
+                local_owner,
+                interner,
+                |control, owner| control.can_order_house(owner),
+            ));
     if additive && current_selection.contains(&clicked_id) {
         return SelectionMutation {
             deselect: matching_type_group(
@@ -1478,10 +1498,9 @@ pub(crate) fn is_local_player_selectable_object(
         && !entity.lifecycle.in_limbo()
         && entity.in_playfield()
         && entity.category() != EntityCategory::Structure
-        && (control.assist_selects_foreign()
-            || entity.seldom.discovery.discovered_by_current_house())
+        && entity.seldom.discovery.discovered_by_current_house()
         && type_is_selectable(interner.resolve(entity.type_ref()), rules)
-        && control.can_select_for_band(entity.owner())
+        && control.can_order_house(entity.owner())
 }
 
 /// Does a building's footprint cover this cell? The native lookup asks the cell

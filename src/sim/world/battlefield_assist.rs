@@ -147,11 +147,18 @@ impl Simulation {
             .into_iter()
             .filter_map(|id| {
                 let entity = self.substrate.entities.get(id)?;
-                if (entity.category() == EntityCategory::Structure) != buildings {
+                if (entity.category() == EntityCategory::Structure) != buildings
+                    || !live_loan_subject(entity)
+                    || entity.in_limbo()
+                    || !loan_preserves_mind_control(entity)
+                {
                     return None;
                 }
                 let borrowed = self.battlefield_assist_is_borrowed(id, house);
-                (entity.owner() != house || borrowed).then_some((id, borrowed))
+                (borrowed
+                    || (entity.owner() != house
+                        && self.battlefield_assist_can_borrow(house, entity)))
+                .then_some((id, borrowed))
             })
             .collect();
         let returning = !candidates.is_empty() && candidates.iter().all(|&(_, borrowed)| borrowed);
@@ -305,25 +312,29 @@ impl Simulation {
             || self.fog.senses_object_for_house(viewer, entity)
     }
 
-    /// On return the stock follow/dock callbacks may only take objects also on
-    /// loan to the present owner and headed back to this same House. Otherwise
-    /// handing back an airfield could give away an unborrowed aircraft.
-    pub(super) fn battlefield_assist_can_return_with(
+    /// Every loan transfer, including the stock follow/dock callbacks, must
+    /// preserve active mind-control relationships. A return may only take
+    /// objects loaned to the present owner from the same House.
+    pub(super) fn battlefield_assist_can_transfer(
         &self,
-        id: u64,
-        borrower: InternedId,
-        original: InternedId,
+        entity: &GameEntity,
+        new_owner: InternedId,
+        loan: LoanTransfer,
     ) -> bool {
-        self.battlefield_assist
-            .loans
-            .get(&borrower)
-            .and_then(|loans| loans.get(&id))
-            == Some(&original)
-            && self
-                .substrate
-                .entities
-                .get(id)
-                .is_some_and(|entity| entity.owner() == borrower && live_loan_subject(entity))
+        loan_preserves_mind_control(entity)
+            && match loan {
+                LoanTransfer::Borrow => true,
+                LoanTransfer::Return { borrower } => {
+                    entity.owner() == borrower
+                        && live_loan_subject(entity)
+                        && self
+                            .battlefield_assist
+                            .loans
+                            .get(&borrower)
+                            .and_then(|loans| loans.get(&entity.stable_id()))
+                            == Some(&new_owner)
+                }
+            }
     }
 
     pub(super) fn battlefield_assist_owner_changed(
@@ -422,6 +433,19 @@ fn live_loan_subject(entity: &GameEntity) -> bool {
         && !entity.sinking.is_active()
 }
 
+/// FreeUnit (0x00471FF0) still follows the live controller node after
+/// ChangeOwner (0x007014A0), which also clears a trigger-controlled House's
+/// saved owner. Leave those relationships intact until their owners end them.
+fn loan_preserves_mind_control(entity: &GameEntity) -> bool {
+    let control = &entity.seldom.mind_control;
+    control.controller().is_none()
+        && control.house_controller().is_none()
+        && !entity
+            .capture_manager
+            .as_ref()
+            .is_some_and(|manager| manager.has_any())
+}
+
 #[cfg(all(test, tests_sim_world_a_b))]
 mod tests {
     use super::*;
@@ -435,6 +459,9 @@ mod tests {
         let rules = RuleSet::from_ini_with_fixed_art_for_test(
             &IniFile::from_str(
                 "[VehicleTypes]\n0=TANK\n[TANK]\nStrength=100\nSpeed=6\n\
+                 [InfantryTypes]\n0=YURI\n[YURI]\nStrength=100\nSpeed=4\nPrimary=MindControl\n\
+                 [MindControl]\nDamage=1\nProjectile=PsychicControl\nWarhead=Controller\n\
+                 [PsychicControl]\nInviso=yes\n[Warheads]\n0=Controller\n[Controller]\nMindControl=yes\n\
                  [BuildingTypes]\n0=PLANT\n[PLANT]\nStrength=200\nPower=25\n",
             ),
             &IniFile::from_str("[PLANT]\nFoundation=1x1\n"),
@@ -489,8 +516,8 @@ mod tests {
         };
         assert!(apply(&mut sim, &rules, SetBorrow(true)));
         assert!(apply(&mut sim, &rules, borrow(lead)));
-        // The follower is under the shroud, so no borrow of its own can take
-        // it; the lead's follow chain carries it into the same loan.
+        // Only the lead was ordered to transfer. Its follow chain carries
+        // the shrouded follower into the same loan.
         assert!(!sim.fog().is_cell_revealed(
             local,
             sim.entities().get(follower).unwrap().position.rx(),
@@ -640,6 +667,98 @@ mod tests {
                 returning: true
             }]
         );
+    }
+
+    #[test]
+    fn active_mind_control_refuses_borrow_without_blocking_other_returns() {
+        let (mut sim, rules, [local, enemy, _]) = scenario();
+        let yuri = sim
+            .spawn_object("YURI", "Enemy", 10, 10, 0, &rules)
+            .unwrap();
+        let captive = sim
+            .spawn_object("TANK", "Rival", 11, 10, 0, &rules)
+            .unwrap();
+        let borrowed = sim
+            .spawn_object("TANK", "Enemy", 12, 10, 0, &rules)
+            .unwrap();
+        assert!(sim.capture_unit(yuri, captive, &rules, None, &mut FrameEffects::default()));
+        assert!(apply(&mut sim, &rules, SetBorrow(true)));
+        let borrow = |id| ToggleUnit {
+            id,
+            returning: false,
+        };
+        assert!(apply(&mut sim, &rules, borrow(borrowed)));
+        assert!(!apply(&mut sim, &rules, borrow(captive)));
+        assert!(!apply(&mut sim, &rules, borrow(yuri)));
+        assert_eq!(sim.entities().owner_of(captive), Some(enemy));
+        assert_eq!(sim.entities().owner_of(yuri), Some(enemy));
+        assert_eq!(
+            sim.battlefield_assist_loan_actions(local, false, [captive, borrowed, yuri]),
+            [ToggleUnit {
+                id: borrowed,
+                returning: true
+            }],
+        );
+    }
+
+    #[test]
+    fn a_follower_does_not_lose_its_mind_controller_when_the_leader_is_borrowed() {
+        let (mut sim, rules, [local, enemy, _]) = scenario();
+        let yuri = sim
+            .spawn_object("YURI", "Enemy", 10, 10, 0, &rules)
+            .unwrap();
+        let lead = sim
+            .spawn_object("TANK", "Rival", 11, 10, 0, &rules)
+            .unwrap();
+        let follower = sim
+            .spawn_object("TANK", "Rival", 12, 10, 0, &rules)
+            .unwrap();
+        sim.substrate
+            .entities
+            .get_mut(lead)
+            .unwrap()
+            .set_unit_follower(Some(follower));
+        assert!(sim.capture_unit(yuri, follower, &rules, None, &mut FrameEffects::default()));
+        assert!(apply(&mut sim, &rules, SetBorrow(true)));
+        assert!(apply(
+            &mut sim,
+            &rules,
+            ToggleUnit {
+                id: lead,
+                returning: false
+            }
+        ));
+        assert_eq!(sim.entities().owner_of(lead), Some(local));
+        assert_eq!(sim.entities().owner_of(follower), Some(enemy));
+        assert_eq!(sim.battlefield_assist_loan_count(local), 1);
+    }
+
+    #[test]
+    fn a_loaned_controller_returns_after_releasing_its_captive() {
+        let (mut sim, rules, [local, enemy, rival]) = scenario();
+        let yuri = sim
+            .spawn_object("YURI", "Enemy", 10, 10, 0, &rules)
+            .unwrap();
+        let captive = sim
+            .spawn_object("TANK", "Rival", 11, 10, 0, &rules)
+            .unwrap();
+        assert!(apply(&mut sim, &rules, SetBorrow(true)));
+        assert!(apply(
+            &mut sim,
+            &rules,
+            ToggleUnit {
+                id: yuri,
+                returning: false
+            }
+        ));
+        assert!(sim.capture_unit(yuri, captive, &rules, None, &mut FrameEffects::default()));
+        assert!(!apply(&mut sim, &rules, ReturnAll));
+        assert!(sim.battlefield_assist_is_borrowed(yuri, local));
+        assert_eq!(sim.entities().owner_of(yuri), Some(local));
+        assert!(sim.free_unit(yuri, captive, &rules, None, &mut FrameEffects::default()));
+        assert!(apply(&mut sim, &rules, ReturnAll));
+        assert_eq!(sim.entities().owner_of(yuri), Some(enemy));
+        assert_eq!(sim.entities().owner_of(captive), Some(rival));
     }
 
     #[test]

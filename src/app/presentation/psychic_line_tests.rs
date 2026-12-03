@@ -167,6 +167,51 @@ fn battlefield_assist_extends_psychic_lines_beyond_sensor_range() {
 }
 
 #[test]
+fn battlefield_assist_shows_attacks_on_live_terrain_objects() {
+    let Some(rules) = crate::rules::retail_ini_fixture::retail_unlayered_rules_with_art() else {
+        return;
+    };
+    let mut sim = crate::sim::arena_fixture::rival_arena(&rules, 3);
+    let tank = sim
+        .spawn_object("HTNK", "Russians", 8, 10, 0, &rules)
+        .expect("retail Apocalypse tank");
+    assert_eq!(
+        crate::sim::terrain_spawn::construct_terrain_objects(
+            &mut sim,
+            &[crate::map::overlay::TerrainObject {
+                rx: 10,
+                ry: 10,
+                name: "TREE01".into(),
+            }],
+            &rules,
+            false,
+        ),
+        1,
+    );
+    let (&tree, terrain) = sim.terrain_objects().objects().first_key_value().unwrap();
+    let coord = terrain.world_coord();
+    let tree_point = crate::util::lepton::absolute_leptons_to_screen(coord.x, coord.y, coord.z);
+    sim.entity_mut_for_test(tank)
+        .unwrap()
+        .attack_target
+        .set_for_test(Some(TargetKind::Entity(tree)));
+    let mut host = SimHost::default();
+    let owner = sim.interner().get("Russians").unwrap();
+    host.install(Some(SimRuntime {
+        simulation: sim,
+        resources: Arc::new(SimResources::new(rules)),
+    }));
+    host.toggle_enemy_actions_for(owner);
+    assert!(host_lines(&mut host).is_empty());
+
+    host.toggle_enemy_actions();
+    assert_eq!(host_lines(&mut host).len(), 3);
+    let line = host.frame().unwrap().enemy_action_line(tank).unwrap();
+    assert_eq!(line.kind, SelectedLineKind::Attack);
+    assert_eq!(line.end, ScreenPoint::from(tree_point));
+}
+
+#[test]
 fn battlefield_assist_shows_a_human_enemys_move_over_its_old_attack_target() {
     use crate::sim::command::Command;
     use crate::sim::mission::MissionType;

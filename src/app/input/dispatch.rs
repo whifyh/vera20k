@@ -690,8 +690,16 @@ fn tactical_left_up(state: &mut AppState) {
             |sx, sy| {
                 // A resolved context dispatch consumes the click
                 // even when its receiver admits no command.
-                try_queue_context_order(state, ContextOrderTarget::ScreenPoint(sx, sy), true)
-                    .then_some(())
+                try_queue_context_order(
+                    state,
+                    ContextOrderTarget::ScreenPoint {
+                        x: sx,
+                        y: sy,
+                        selection_release: true,
+                    },
+                    true,
+                )
+                .then_some(())
             },
         ),
         ClickActionRoute::ContextOrder(())
@@ -982,10 +990,11 @@ fn handle_tactical_right_click(state: &mut AppState) {
     if state.persistence.options_profile.right_click_orders {
         try_queue_context_order(
             state,
-            ContextOrderTarget::ScreenPoint(
-                state.match_state.input.cursor_x,
-                state.match_state.input.cursor_y,
-            ),
+            ContextOrderTarget::ScreenPoint {
+                x: state.match_state.input.cursor_x,
+                y: state.match_state.input.cursor_y,
+                selection_release: false,
+            },
             true,
         );
         state.match_state.input.queued_order_mode = OrderMode::Move;

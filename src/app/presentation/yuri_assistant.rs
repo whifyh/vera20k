@@ -378,6 +378,7 @@ enum Dropdown {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Control {
     Background,
+    IntelCard,
     Open,
     Shroud,
     Intel,
@@ -444,7 +445,7 @@ impl Layout {
             intel_offset: intel_offset.min(count.saturating_sub(STRIP_PLAYERS)),
             strip_width: (w.saturating_sub(16) as f32 / scale) as i32,
             strip_height: STRIP_HEIGHT,
-            card_heights: [STRIP_HEIGHT; STRIP_PLAYERS],
+            card_heights: [0; STRIP_PLAYERS],
             actions,
             dropdown: None,
             dropdown_offset: 0,
@@ -477,7 +478,7 @@ impl Layout {
             if index >= STRIP_PLAYERS || y >= -self.strip_height + self.card_heights[index] {
                 return None;
             }
-            return Some(Control::Background);
+            return Some(Control::IntelCard);
         }
         if y < 0 || x < 0 {
             return None;
@@ -646,13 +647,8 @@ pub(crate) fn wheel(state: &mut AppState, lines: f32) -> bool {
     };
     let position = cursor(state);
     let assistant = &mut state.match_state.match_presentation.yuri_assistant;
-    let local_y = (position[1] - layout.origin[1]) / layout.scale;
-    let local_x = (position[0] - layout.origin[0]) / layout.scale;
-    let dropdown_top = layout.menu_height() as f32;
-    if layout.dropdown.is_some()
-        && (202.0..374.0).contains(&local_x)
-        && (dropdown_top..dropdown_top + layout.dropdown_count as f32 * 36.0).contains(&local_y)
-    {
+    let hit = layout.hit(position, &assistant.rows);
+    if matches!(hit, Some(Control::House(..))) {
         let max = assistant.rows.len().saturating_sub(layout.dropdown_count);
         assistant.dropdown_offset = if lines > 0.0 {
             layout.dropdown_offset.saturating_sub(1)
@@ -665,11 +661,7 @@ pub(crate) fn wheel(state: &mut AppState, lines: f32) -> bool {
         state.platform.window.request_redraw();
         return true;
     }
-    if layout.intel
-        && (-(layout.strip_height as f32)..0.0).contains(&local_y)
-        && position[0] >= layout.origin[0]
-        && position[0] < layout.origin[0] + layout.strip_width as f32 * layout.scale
-    {
+    if hit == Some(Control::IntelCard) {
         let max = assistant.rows.len().saturating_sub(STRIP_PLAYERS);
         let next = if lines > 0.0 {
             assistant.intel_offset.saturating_sub(1)
@@ -730,7 +722,7 @@ pub(crate) fn loan_key(state: &mut AppState, key: KeyCode, repeat: bool) -> bool
 fn activate(state: &mut AppState, control: Control) {
     let assistant = &mut state.match_state.match_presentation.yuri_assistant;
     match control {
-        Control::Background => return,
+        Control::Background | Control::IntelCard => return,
         Control::Open => {
             assistant.set_open(!assistant.open);
             capture(state);
@@ -1179,6 +1171,25 @@ mod tests {
     }
 
     #[test]
+    fn intelligence_cards_leave_empty_battlefield_clickable() {
+        let mut layout = Layout::new([100, 60, 880, 540], 1.5, true, 2, true, 0, None).unwrap();
+        layout.card_heights[0] = STRIP_HEIGHT;
+        layout.card_heights[1] = 40;
+        let width = (layout.strip_width / STRIP_PLAYERS as i32) as f32;
+        let raster = layout.raster();
+        assert!(
+            layout
+                .hit(raster.point([width + 1.0, -61.0]), &[])
+                .is_some()
+        );
+        assert_eq!(layout.hit(raster.point([width + 1.0, -60.0]), &[]), None);
+        assert_eq!(
+            layout.hit(raster.point([2.0 * width + 1.0, -61.0]), &[]),
+            None,
+        );
+    }
+
+    #[test]
     fn dropdown_targets_the_scrolled_player() {
         let players: Vec<_> = (1..=12)
             .map(|id| PlayerRow {
@@ -1211,6 +1222,7 @@ mod tests {
         layout.dropdown = Some(Dropdown::Markers);
         layout.dropdown_offset = 3;
         layout.dropdown_count = 8;
+        layout.card_heights[0] = STRIP_HEIGHT;
         let point = layout
             .raster()
             .point([210.0, (ACTION_MENU_HEIGHT + 4) as f32]);
@@ -1236,7 +1248,7 @@ mod tests {
         );
         assert_eq!(
             layout.hit(layout.raster().point([5.0, -75.0]), &players),
-            Some(Control::Background)
+            Some(Control::IntelCard)
         );
     }
 }

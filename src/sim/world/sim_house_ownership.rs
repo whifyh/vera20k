@@ -459,7 +459,10 @@ impl Simulation {
             return;
         };
         if entity.category() != EntityCategory::Unit {
-            self.change_owner_inherited(stable_id, new_owner, rules, registry, effects, loan);
+            if loan.is_none_or(|loan| self.battlefield_assist_can_transfer(entity, new_owner, loan))
+            {
+                self.change_owner_inherited(stable_id, new_owner, rules, registry, effects, loan);
+            }
             return;
         }
         // UnitClass::ChangeOwner7463A0..7463F2 (original gamemd instructions)
@@ -480,8 +483,9 @@ impl Simulation {
                 return;
             }
             if entity.owner() == new_owner
-                || matches!(loan, Some(LoanTransfer::Return { borrower })
-                    if !self.battlefield_assist_can_return_with(id, borrower, new_owner))
+                || loan.is_some_and(|loan| {
+                    !self.battlefield_assist_can_transfer(entity, new_owner, loan)
+                })
             {
                 break;
             }
@@ -1130,10 +1134,13 @@ impl Simulation {
                 rules,
                 effects,
             ) == RadioResponse::Roger;
-            let follows_loan_return = !matches!(loan, Some(LoanTransfer::Return { borrower })
-                if !self.battlefield_assist_can_return_with(contact, borrower, new_owner));
+            let follows_loan = loan.is_none_or(|loan| {
+                self.substrate.entities.get(contact).is_some_and(|entity| {
+                    self.battlefield_assist_can_transfer(entity, new_owner, loan)
+                })
+            });
             if roger
-                && follows_loan_return
+                && follows_loan
                 && (weapons_factory || self.docked_at_dock_coord(building, contact, rules))
             {
                 let tethered = self

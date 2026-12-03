@@ -104,8 +104,9 @@ impl<'a> ControlProjection<'a> {
         self.force_orders || self.can_order_house(owner)
     }
 
-    /// Authority over a House-owned action, such as detonating its bomb.
-    pub(crate) fn can_order_house(&self, owner: InternedId) -> bool {
+    /// IsHumanPlayer or delegated authority, without Battlefield Assist's
+    /// object-order widening. Bomb ownership and N/M navigation use this rule.
+    pub fn can_order_house(&self, owner: InternedId) -> bool {
         self.permits(owner, CommandCapability::Tactical)
             .unwrap_or_else(|| self.native_current_player(owner))
     }
