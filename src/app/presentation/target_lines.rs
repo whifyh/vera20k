@@ -456,7 +456,14 @@ pub(super) fn enemy_action_line(
     }
     let valid = |target: &TargetKind| match *target {
         TargetKind::Entity(id) => {
-            id != entity.stable_id() && sim.entities().get(id).is_some_and(on_map)
+            // Foot4DC340 can follow Terrain targets too: 70BCB0 resolves
+            // their retained Object coordinates through the target vtable.
+            id != entity.stable_id()
+                && (sim.entities().get(id).is_some_and(on_map)
+                    || sim
+                        .terrain_objects()
+                        .get(id)
+                        .is_some_and(|terrain| terrain.is_live() && terrain.health() != 0))
         }
         TargetKind::Cell(x, y) => sim.map_cell_in_bounds((x as i16, y as i16)),
     };

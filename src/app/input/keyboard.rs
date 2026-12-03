@@ -139,6 +139,7 @@ pub(crate) fn in_game_key_edge(
         edge.location,
         state.match_state.input.hotkey_modifiers,
     );
+    let modifiers = state.match_state.input.hotkey_modifiers;
     let assistant_handled = !locked
         && !paused_at_event
         && edge.state.is_pressed()

@@ -1240,7 +1240,7 @@ fn tactical_left_up(
                 strings,
                 sounds,
                 settings,
-                ContextOrderTarget::ScreenPoint(sx, sy),
+                ContextOrderTarget::ScreenPoint { x: sx, y: sy, selection_release: true },
                 true,
             ))
         },
@@ -1733,7 +1733,11 @@ fn handle_tactical_right_click(
             strings,
             sounds,
             settings,
-            ContextOrderTarget::ScreenPoint(match_state.input.cursor_x, match_state.input.cursor_y),
+            ContextOrderTarget::ScreenPoint {
+                x: match_state.input.cursor_x,
+                y: match_state.input.cursor_y,
+                selection_release: false,
+            },
             true,
         );
         match_state.input.queued_order_mode = OrderMode::Move;

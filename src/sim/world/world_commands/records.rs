@@ -262,12 +262,7 @@ impl Simulation {
     /// house byte is its bomb's house (`bomb+0x28`, its ArrayIndex). `None`
     /// without a bomb. Delegated control carries the issuing source.
     pub fn encode_detonate_record(&self, carrier: u64) -> Option<CommandRecord> {
-        encode_detonate_record(
-            &self.bombs,
-            &self.session,
-            &self.houses,
-            carrier,
-        )
+        encode_detonate_record(&self.bombs, &self.session, &self.houses, carrier)
     }
 }
 
@@ -756,8 +751,7 @@ pub(in crate::sim::world) fn encode_archive_record(
     target: MegaMissionTarget,
 ) -> Option<CommandRecord> {
     let actor = entities.get(entity_id)?;
-    let sender =
-        tactical_subject_command_sender(session, houses, actor.owner())?;
+    let sender = tactical_subject_command_sender(session, houses, actor.owner())?;
     let mut record = encode_source_header_event(
         session.binary_frame(),
         sender,
@@ -1565,7 +1559,8 @@ fn tactical_subject_command_sender(
     owner: InternedId,
 ) -> Option<i8> {
     if session.battlefield_assist.has_control_settings()
-        && let Some((source, _)) = super::admission::local_battlefield_assist_source(session, houses)
+        && let Some((source, _)) =
+            super::admission::local_battlefield_assist_source(session, houses)
         && session.battlefield_assist.force(source)
     {
         return Some(source);

@@ -689,6 +689,9 @@ impl Simulation {
         let Some(entity) = self.substrate.entities.get(stable_id) else {
             return;
         };
+        if loan.is_some_and(|loan| !self.battlefield_assist_can_transfer(entity, new_owner, loan)) {
+            return;
+        }
         let category = entity.category();
         // NPATCH (#2969, NPExt changelog item 68): an owner change on a
         // mind-controlled building dissolves the controller's link first.
@@ -732,8 +735,9 @@ impl Simulation {
                 return;
             }
             if entity.owner() == new_owner
-                || matches!(loan, Some(LoanTransfer::Return { borrower })
-                    if !self.battlefield_assist_can_return_with(id, borrower, new_owner))
+                || loan.is_some_and(|loan| {
+                    !self.battlefield_assist_can_transfer(entity, new_owner, loan)
+                })
             {
                 break;
             }
@@ -772,7 +776,15 @@ impl Simulation {
                     .unwrap()
                     .set_is_unit_follower(true);
             }
-            self.change_owner_inherited(id, new_owner, rules, registry, effects, mind_control, loan);
+            self.change_owner_inherited(
+                id,
+                new_owner,
+                rules,
+                registry,
+                effects,
+                mind_control,
+                loan,
+            );
         }
     }
 
@@ -1772,10 +1784,13 @@ impl Simulation {
                 rules,
                 effects,
             ) == RadioResponse::Roger;
-            let follows_loan_return = !matches!(loan, Some(LoanTransfer::Return { borrower })
-                if !self.battlefield_assist_can_return_with(contact, borrower, new_owner));
+            let follows_loan = loan.is_none_or(|loan| {
+                self.substrate.entities.get(contact).is_some_and(|entity| {
+                    self.battlefield_assist_can_transfer(entity, new_owner, loan)
+                })
+            });
             if roger
-                && follows_loan_return
+                && follows_loan
                 && (weapons_factory
                     || docked_at_dock_coord(
                         &self.substrate.entities,

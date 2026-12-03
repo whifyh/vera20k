@@ -19,7 +19,9 @@ use crate::sim::world::Simulation;
 /// computer House, both able to field the same tank.
 fn world() -> (Simulation, RuleSet) {
     let rules = RuleSet::from_ini_with_fixed_art_for_test(
-        &IniFile::from_str("[VehicleTypes]\n0=TANK\n[TANK]\nStrength=100\nSpeed=6\n"),
+        &IniFile::from_str(
+            "[VehicleTypes]\n0=TANK\n1=SCOUT\n[TANK]\nStrength=100\nSpeed=6\n[SCOUT]\nStrength=100\nSpeed=6\n",
+        ),
         &IniFile::from_str(""),
     )
     .expect("rules read");
@@ -123,4 +125,50 @@ fn borrow_units_keep_the_t_tap_to_the_players_own_objects() {
     let map = tap(&sim, &rules, &[own], true);
     assert_eq!(map.mutation.select, vec![own]);
     assert!(!map.mutation.select.contains(&enemy));
+}
+
+#[test]
+fn battlefield_assist_t_drops_foreign_members_before_expanding_a_mixed_selection() {
+    let (mut sim, rules) = world();
+    let tank = sim
+        .spawn_object("TANK", "Local", 10, 10, 0, &rules)
+        .unwrap();
+    let scout = sim
+        .spawn_object("SCOUT", "Local", 12, 10, 0, &rules)
+        .unwrap();
+    let enemy_scout = sim
+        .spawn_object("SCOUT", "Enemy", 14, 10, 0, &rules)
+        .unwrap();
+    sim.set_battlefield_assist_switches_for_test(0, true, false);
+
+    let result = tap(&sim, &rules, &[tank, enemy_scout], false);
+    assert_eq!(result.mutation.deselect, [enemy_scout]);
+    assert!(!result.mutation.select.contains(&scout));
+    assert_eq!(result.outcome, TypeSelectOutcome::Map);
+}
+
+#[test]
+fn battlefield_assist_held_shift_t_replaces_a_foreign_selection() {
+    let (mut sim, rules) = world();
+    let own = sim
+        .spawn_object("TANK", "Local", 10, 10, 0, &rules)
+        .unwrap();
+    let enemy = sim
+        .spawn_object("TANK", "Enemy", 12, 10, 0, &rules)
+        .unwrap();
+    sim.set_battlefield_assist_switches_for_test(0, false, true);
+
+    let mutation = compute_type_select_click_mutation_with_playfield(
+        &sim,
+        &[own, enemy],
+        &[enemy],
+        enemy,
+        true,
+        Some("Local"),
+        Some(&rules),
+        Some(sim.interner()),
+        false,
+    );
+    assert!(mutation.clear);
+    assert_eq!(mutation.select, [own]);
 }

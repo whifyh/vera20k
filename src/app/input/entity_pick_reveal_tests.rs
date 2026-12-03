@@ -285,15 +285,24 @@ fn battlefield_assist_clicks_reach_units_and_buildings_under_the_shroud() {
         }
     }
 
+    impl ScreenPickSource for AssistPick<'_> {
+        fn screen_position(&self, entity: &crate::sim::game_entity::GameEntity) -> (f32, f32) {
+            self.entities.screen_position(entity)
+        }
+    }
+
     fn click(
-        source: impl PickSource,
+        source: impl ScreenPickSource,
         sim: &Simulation,
         rules: &RuleSet,
         order: &[u64],
         id: u64,
     ) -> Option<SelectionMutation> {
         let entity = sim.entities().get(id).unwrap();
-        let (x, y) = crate::render::locomotor_visual::screen_position(entity);
+        let (x, y) = crate::render::locomotor_visual::screen_position(
+            entity,
+            crate::render::locomotor_visual::HighTerrainLift::Native,
+        );
         compute_click_selection_snapshot_with_playfield(
             source,
             order,

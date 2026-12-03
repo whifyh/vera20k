@@ -556,6 +556,7 @@ pub(super) fn build_world_instances(
             renderer,
             frontend,
             match_state,
+            full_visibility,
             crate::app::shell_rules::active_rules(
                 rules_source,
                 shell_rules,

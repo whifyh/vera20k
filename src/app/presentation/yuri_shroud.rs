@@ -10,10 +10,14 @@ pub(crate) fn available(state: &AppState) -> bool {
     available_for(&state.platform, &state.frontend.screen, &state.match_state)
 }
 
-pub(crate) fn available_for(platform: &PlatformState, screen: &GameScreen, matched: &MatchState) -> bool {
+pub(crate) fn available_for(
+    platform: &PlatformState,
+    screen: &GameScreen,
+    matched: &MatchState,
+) -> bool {
     *screen == GameScreen::InGame
         && matched.sim_runtime.is_installed()
-        && !platform.capture_presentation.map_picture
+        && !platform.capture.map_picture()
 }
 
 /// Full visibility for drawing only. Input keeps the original view rules.

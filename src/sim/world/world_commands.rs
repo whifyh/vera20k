@@ -63,7 +63,6 @@ use crate::sim::world::planning::planning_acknowledge_generated;
 use crate::sim::world::planning::planning_detach_actor;
 use crate::sim::world::world_commands::admission::command_delegates_yard_redeploy;
 use crate::sim::world::world_commands::admission::command_entity_allowed;
-use crate::sim::world::world_commands::admission::command_house_allowed;
 use crate::sim::world::world_commands::admission::command_subject_can_receive_order;
 use crate::sim::world::world_commands::admission::network_command_actor_foreign;
 use crate::sim::world::world_commands::records::executing_sender;

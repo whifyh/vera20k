@@ -35,6 +35,104 @@ use serde::Deserialize;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
 
+fn battlefield_assist_navigation_fixture() -> (Simulation, RuleSet, u64, u64) {
+    let rules = RuleSet::from_ini(&IniFile::from_str(
+        "[VehicleTypes]\n0=TANK\n[TANK]\nStrength=100\nSpeed=6\nIsSelectableCombatant=yes\n",
+    ))
+    .unwrap();
+    let mut sim = Simulation::new();
+    let local = sim.intern("Local");
+    let enemy = sim.intern("Enemy");
+    sim.register_house(HouseState::new(local, 0, None, true, 0, 10));
+    sim.register_house(HouseState::new(enemy, 1, None, false, 0, 10));
+    sim.session_mut_for_test()
+        .set_current_house_for_test(Some(local));
+    let own = sim
+        .spawn_object("TANK", "Local", 10, 10, 0, &rules)
+        .unwrap();
+    let foreign = sim
+        .spawn_object("TANK", "Enemy", 12, 10, 0, &rules)
+        .unwrap();
+    sim.entity_mut_for_test(own)
+        .unwrap()
+        .seldom
+        .discovery
+        .set_discovered_by_current_house_for_test(true);
+    (sim, rules, own, foreign)
+}
+
+#[test]
+fn battlefield_assist_next_and_previous_skip_an_undiscovered_enemy() {
+    let (mut sim, rules, own, enemy) = battlefield_assist_navigation_fixture();
+    for id in [own, enemy] {
+        sim.entity_mut_for_test(id).unwrap().set_in_playfield(true);
+    }
+    sim.set_battlefield_assist_switches_for_test(0, true, false);
+    assert!(
+        !sim.entities()
+            .get(enemy)
+            .unwrap()
+            .seldom
+            .discovery
+            .discovered_by_current_house()
+    );
+    for direction in [ObjectDirection::Next, ObjectDirection::Previous] {
+        assert_eq!(
+            next_object(&sim, Some(&rules), Some(own), direction),
+            Some(own)
+        );
+    }
+}
+
+#[test]
+fn battlefield_assist_combatant_selection_only_adds_owned_units() {
+    let (mut sim, rules, own, enemy) = battlefield_assist_navigation_fixture();
+    sim.set_battlefield_assist_switches_for_test(0, false, true);
+    let map = combatant_selection(&sim, &rules, &[], &[own, enemy], &[], true, true);
+    assert_eq!(map.mutation.select, [own]);
+
+    // Shift+P retains an existing mixed selection, but it cannot add a
+    // different foreign object or expand the eligible candidate set.
+    let additive =
+        combatant_selection(&sim, &rules, &[], &[own, enemy], &[own, enemy], false, true);
+    assert!(!additive.mutation.clear);
+    assert!(additive.mutation.deselect.is_empty());
+    assert_eq!(additive.mutation.select, [own]);
+}
+
+#[test]
+fn battlefield_assist_category_navigation_only_seeds_owned_units_from_the_screen() {
+    let (mut sim, rules, own, enemy) = battlefield_assist_navigation_fixture();
+    sim.set_battlefield_assist_switches_for_test(0, false, true);
+    for id in [own, enemy] {
+        let entity = sim.entity_mut_for_test(id).unwrap();
+        entity.health.set_for_test(1);
+        entity
+            .veterancy
+            .set_raw_for_test(crate::util::native_x87::NativeF32Bits::from_bits(
+                2.0f32.to_bits(),
+            ));
+    }
+    for kind in [
+        CategoryNavigationKind::Health,
+        CategoryNavigationKind::Veterancy,
+    ] {
+        let mut navigation = CategoryNavigation::default();
+        let result = category_selection(
+            &sim,
+            &rules,
+            &mut navigation,
+            &TypeSelectInputState::default(),
+            kind,
+            &[own, enemy],
+            Vec::new(),
+            true,
+        )
+        .unwrap();
+        assert_eq!(result.mutation.select, [own]);
+    }
+}
+
 #[derive(Deserialize)]
 struct Corpus {
     schema: u32,

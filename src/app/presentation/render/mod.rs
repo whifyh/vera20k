@@ -1750,7 +1750,7 @@ fn upload_to_gpu(
     pool.upload("drag", &ui.drag);
     pool.upload("ground_marks", &ui.ground_marks);
     pool.upload_strokes("ground_strokes", &ui.ground_strokes);
-    pool.upload("software_cursor", software_cursor.as_slice());
+    pool.upload("software_cursor", software_cursor.as_ref());
     pool.upload("placement", &ui.placement);
     #[cfg(feature = "phobos")]
     pool.upload("placement_ghost", &ui.placement_ghost);

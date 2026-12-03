@@ -4,9 +4,8 @@ Click **Battlefield Assist** at the upper left of the battlefield. In a live
 match, **Alt+Shift+R** also opens or closes it unless you assigned that chord to
 another command. The **Player Intelligence** panel lists active players with
 their colour, starting team when known, credits, spare power, resource
-gatherers and current production. Each row previews up to two active builds
-and shows how many other builds are queued or in progress. Use the page buttons
-or roll the mouse wheel over the panel when more players are listed.
+gatherers and production. The cards group in-progress and queued builds by
+type and show as many entries as fit. Scroll over a card to see more players.
 
 - **Enemy markers** start enabled for every active opposing house. Use the
   checkbox beside a player's name to hide or show that house's markers. The
@@ -37,7 +36,9 @@ or roll the mouse wheel over the panel when more players are listed.
   picks the direction: a mixed selection borrows only the objects not on loan
   yet and keeps the earlier loans with your house, while pressing the key with
   every selected object on loan returns them all. Shroud is no barrier:
-  shrouded objects can be clicked, and borrowed, like any other.
+  shrouded objects can be clicked, and borrowed, like any other. Active
+  mind-control links must end before either side of the link can be borrowed
+  or returned.
   The teal arrows on an object indicate a loan. The panel shows the total
   your house has borrowed. **Return All** returns them even with the loan
   hotkeys switched off. A loan never keeps its original house in the match:

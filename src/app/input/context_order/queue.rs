@@ -22,7 +22,10 @@ use crate::app::input::commands::preferred_local_owner;
 use crate::app::input::dispatch::{
     is_alt_held, is_ctrl_held, is_shift_held, selected_stable_ids_in_order,
 };
-use crate::app::input::entity_pick::{HoverObject, HoverTargetKindWithId, hover_object_at_point};
+use crate::app::input::entity_pick::{
+    HoverObject, HoverTargetKindWithId, PresentedWorld, hover_object_at_point,
+    pick_entity_at_point_with_assist,
+};
 use crate::app::match_runtime::sim_host::SimWrite;
 use crate::app::match_runtime::state::MatchState;
 use crate::app::persistence::options_profile::RetailOptionsProfile;
@@ -215,7 +218,11 @@ pub(super) fn berserk_selection_click(
 
 #[derive(Debug, Clone, Copy)]
 pub(crate) enum ContextOrderTarget {
-    ScreenPoint(f32, f32),
+    ScreenPoint {
+        x: f32,
+        y: f32,
+        selection_release: bool,
+    },
     Radar(crate::render::radar::NativeRadarInputTarget),
 }
 
@@ -231,6 +238,52 @@ pub(crate) enum ContextClick {
     /// `DisplayClass::BandBox_LeftUp` clears the selection before it selects
     /// (`0x004ABDD3`, `0x004ABDE1` → `0x004ABE4A`), so Shift toggles nothing.
     Select,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum TacticalContextTarget {
+    Order(Option<HoverObject>),
+    ShiftSelection,
+}
+
+/// When native picking sees a Cell, an assist-only object may still own a
+/// Shift selection click. Keep it out of the order targets and fall through
+/// to the selection consumer. Shift on empty ground stays a move order.
+fn tactical_context_target(
+    source: PresentedWorld<'_>,
+    (world_x, world_y): (f32, f32),
+    owner: &str,
+    full_visibility: bool,
+    selection_release: bool,
+    modifier: OrderModifier,
+) -> TacticalContextTarget {
+    let hover = hover_object_at_point(source, world_x, world_y, owner, full_visibility);
+    let sim = source.sim;
+    if hover.is_none()
+        && selection_release
+        && modifier == OrderModifier::Shift
+        && !full_visibility
+        && sim.control_projection().assist_selects_foreign()
+        && let Some(rules) = source.rules
+    {
+        let order =
+            crate::app::presentation::instances::tactical_entity_encounter_order(sim, Some(rules));
+        let picked = pick_entity_at_point_with_assist(
+            source,
+            &order,
+            Some(sim.fog()),
+            Some(owner),
+            world_x,
+            world_y,
+            Some(sim.interner()),
+            sim.resolved_terrain(),
+            true,
+        );
+        if picked.is_some_and(|id| sim.can_select_object(id, rules)) {
+            return TacticalContextTarget::ShiftSelection;
+        }
+    }
+    TacticalContextTarget::Order(hover)
 }
 
 /// Attempt to issue a context-sensitive order at the given input target.
@@ -301,13 +354,13 @@ fn queue_context_order(
         return false;
     }
     let (target_rx, target_ry) = match target {
-        ContextOrderTarget::ScreenPoint(x, y) => {
+        ContextOrderTarget::ScreenPoint { x, y, .. } => {
             crate::app::match_runtime::sim_tick::screen_point_to_world_cell(match_state, x, y)
         }
         ContextOrderTarget::Radar(target) => target.cell,
     };
     let world_point = match target {
-        ContextOrderTarget::ScreenPoint(x, y) => Some(
+        ContextOrderTarget::ScreenPoint { x, y, .. } => Some(
             crate::app::match_runtime::sim_tick::screen_point_to_world(&match_state.input, x, y),
         ),
         ContextOrderTarget::Radar(_) => None,
@@ -369,21 +422,27 @@ fn queue_context_order(
         let control = sim.control_projection();
         let execute_tick = sim.session().tick();
         let hover_object = match target {
-            ContextOrderTarget::ScreenPoint(..) => {
+            ContextOrderTarget::ScreenPoint {
+                selection_release, ..
+            } => {
                 let (world_x, world_y) = world_point.expect("tactical input has a world point");
-                hover_object_at_point(
-                    crate::app::input::entity_pick::PresentedWorld {
+                let TacticalContextTarget::Order(hover) = tactical_context_target(
+                    PresentedWorld {
                         sim,
                         rules: Some(&resources.rules),
                         unit_motion: Some(&match_state.match_presentation.unit_motion),
                         translucent_viewer,
                         high_terrain: config.high_terrain_building_lift(),
                     },
-                    world_x,
-                    world_y,
+                    (world_x, world_y),
                     &owner,
                     match_state.sandbox_full_visibility,
-                )
+                    selection_release && order_mode == OrderMode::Move,
+                    modifier,
+                ) else {
+                    return false;
+                };
+                hover
             }
             // Radar653C6A asks What_Action for the tracker identity returned
             // by656750, never the tactical object at the camera-clamped cell.
@@ -890,7 +949,22 @@ fn queue_context_order(
                         .is_some_and(|actor| actor.category() == EntityCategory::Structure)
             });
             if selected_ids.is_empty() {
-                return finish_order(state, queued, speaker_id, rally_announce, None);
+                return finish_order(
+                    platform,
+                    renderer,
+                    diag,
+                    frontend,
+                    match_state,
+                    rules_source,
+                    shell_rules,
+                    strings,
+                    sounds,
+                    settings,
+                    queued,
+                    speaker_id,
+                    rally_announce,
+                    None,
+                );
             }
         }
 
@@ -1940,4 +2014,63 @@ fn queue_context_order(
         rally_announce,
         planning_cell,
     ) || consumed_attack_action
+}
+
+#[cfg(all(test, tests_app_input_a_c))]
+mod tests {
+    use super::*;
+    use crate::rules::{ini_parser::IniFile, ruleset::RuleSet};
+    use crate::sim::{house_state::HouseState, world::Simulation};
+
+    #[test]
+    fn battlefield_assist_routes_a_shrouded_shift_click_to_selection() {
+        let rules = RuleSet::from_ini(&IniFile::from_str(
+            "[VehicleTypes]\n0=TANK\n[TANK]\nStrength=100\nSpeed=6\n",
+        ))
+        .unwrap();
+        let mut sim = Simulation::new();
+        for (index, name) in ["Local", "Enemy"].into_iter().enumerate() {
+            let house = sim.intern(name);
+            sim.register_house(HouseState::new(house, index as u8, None, index == 0, 0, 10));
+        }
+        let local = sim.interner().get("Local").unwrap();
+        sim.session_mut_for_test()
+            .set_current_house_for_test(Some(local));
+        *sim.fog_mut_for_test() = crate::sim::vision::FogState::new(40, 40);
+        let target = sim
+            .spawn_object("TANK", "Enemy", 16, 16, 0, &rules)
+            .unwrap();
+        assert!(!sim.fog().is_cell_revealed(local, 16, 16));
+        sim.set_battlefield_assist_switches_for_test(0, false, true);
+        let point = crate::render::locomotor_visual::screen_position(
+            sim.entities().get(target).unwrap(),
+            crate::render::locomotor_visual::HighTerrainLift::Native,
+        );
+        let source = PresentedWorld {
+            sim: &sim,
+            rules: Some(&rules),
+            translucent_viewer: None,
+            unit_motion: None,
+            high_terrain: crate::render::locomotor_visual::HighTerrainLift::Native,
+        };
+        let pick = |point, selection_release, modifier| {
+            tactical_context_target(source, point, "Local", false, selection_release, modifier)
+        };
+        assert_eq!(
+            pick(point, true, OrderModifier::Shift),
+            TacticalContextTarget::ShiftSelection
+        );
+        assert_eq!(
+            pick((point.0 + 90.0, point.1), true, OrderModifier::Shift),
+            TacticalContextTarget::Order(None)
+        );
+        assert_eq!(
+            pick(point, false, OrderModifier::Shift),
+            TacticalContextTarget::Order(None)
+        );
+        assert_eq!(
+            pick(point, true, OrderModifier::ForceFire),
+            TacticalContextTarget::Order(None)
+        );
+    }
 }

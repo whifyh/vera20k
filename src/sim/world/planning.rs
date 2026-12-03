@@ -1823,7 +1823,8 @@ fn local_planning_authority(
     owner: InternedId,
 ) -> Option<PlanningAuthority> {
     if session.battlefield_assist.has_control_settings()
-        && let Some((source, primary)) = super::world_commands::local_battlefield_assist_source(session, houses)
+        && let Some((source, primary)) =
+            super::world_commands::local_battlefield_assist_source(session, houses)
         && primary == owner
         && session.battlefield_assist.force(source)
     {
@@ -2617,11 +2618,9 @@ pub(super) fn apply_planning_record(
     }) {
         PlanningAuthority::Source(forced)
     } else if session.has_custom_control_grants() {
-        let Some(source) = sender
-            .and_then(|source| {
-                resolve_command_grant_source(interner, session, houses, owner_name, source)
-            })
-        else {
+        let Some(source) = sender.and_then(|source| {
+            resolve_command_grant_source(interner, session, houses, owner_name, source)
+        }) else {
             return false;
         };
         PlanningAuthority::Source(source)

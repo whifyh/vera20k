@@ -3,13 +3,13 @@
 use std::ops::Range;
 
 use super::render::draw_plan_lowering::{ObjectTexture, PlannedObjectInstance, PlannedObjects};
+use crate::app::PlatformState;
 use crate::app::match_runtime::state::MatchState;
 use crate::app::persistence::options_profile::RetailOptionsProfile;
-use crate::app::renderer_state::RendererState;
-use crate::app::strings::Strings;
-use crate::app::PlatformState;
 use crate::app::presentation::display_members::ObjectKind;
 use crate::app::presentation::frame::ObjectRecord;
+use crate::app::renderer_state::RendererState;
+use crate::app::strings::Strings;
 use crate::map::entities::EntityCategory;
 use crate::render::batch::SpriteInstance;
 use crate::render::bit_font::{BitFont, TextRaster};
@@ -96,7 +96,11 @@ impl MarkerView {
         let origin = raster.map_or([0.0; 2], |raster| raster.origin);
         let scale = raster.map_or(1.0, |raster| raster.scale);
         let (x, y, width, height) = crate::app::input::camera::tactical_viewport_px(
-            platform, renderer, screen, &matched.match_presentation, settings,
+            platform,
+            renderer,
+            screen,
+            &matched.match_presentation,
+            settings,
         );
         Self {
             projection: TextRaster {
@@ -110,9 +114,11 @@ impl MarkerView {
                 origin[0] + (x + width) as f32 * scale,
                 origin[1] + (y + height) as f32 * scale,
             ],
-            ui_translation: [0.0; 2],
+            ui_translation: if raster.is_some() { [0.0; 2] } else { camera },
             size: (height as f32 * scale / 720.0).clamp(1.25, 2.5),
-            text_size: super::yuri_assistant::marker_text_scale(platform, renderer, screen, matched, settings),
+            text_size: super::yuri_assistant::marker_text_scale(
+                platform, renderer, screen, matched, settings,
+            ),
         }
     }
 
@@ -183,7 +189,10 @@ pub(crate) fn build(
     };
     let current_sight_only = sim.session().game_options().fog_of_war;
     let sources = super::house_ui::HouseUiSources::from_state(
-        matched, Some(&runtime.resources.rules), strings.table(), "",
+        matched,
+        Some(&runtime.resources.rules),
+        strings.table(),
+        "",
     );
     let view = MarkerView::new(platform, renderer, screen, matched, settings);
     let font = &renderer.bit_font;
@@ -686,7 +695,7 @@ mod tests {
         entity.lifecycle.set_in_limbo_for_test(false);
         let mut cloak = CloakRuntime::new(0);
         cloak.set_state_for_test(2);
-        entity.cloak = Some(Box::new(cloak));
+        entity.set_cloak_for_test(Some(Box::new(cloak)));
         sim.entities_mut_for_test().insert(entity);
 
         let frame = PresentationFrame::of_test(&sim, RuleSet::empty_for_test());
@@ -779,7 +788,7 @@ mod tests {
         entity.lifecycle.set_in_limbo_for_test(false);
         let mut cloak = CloakRuntime::new(0);
         cloak.set_state_for_test(2);
-        entity.cloak = Some(Box::new(cloak));
+        entity.set_cloak_for_test(Some(Box::new(cloak)));
         sim.entities_mut_for_test().insert(entity);
 
         let frame = PresentationFrame::of_test(&sim, RuleSet::empty_for_test());

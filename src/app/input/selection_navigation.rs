@@ -192,7 +192,7 @@ fn combatant_selection(
         ..Default::default()
     };
     let control = sim.control_projection();
-    let player_owned = |owner| control.can_select(owner);
+    let player_owned = |owner| control.can_select_native(owner);
     // Tactical6DA770 drops a lone non-player-controlled selection before
     // testing the shared mode. Deselect clears Follow but retains that mode.
     let dropped = selected.first().copied().filter(|id| {
@@ -510,7 +510,7 @@ fn category_selection(
                 sim.entities().get(*id).is_some_and(|entity| {
                     entity.lifecycle.object_alive()
                         && entity.category() != EntityCategory::Structure
-                        && control.can_select(entity.owner())
+                        && control.can_select_native(entity.owner())
                 })
             })
             .collect()

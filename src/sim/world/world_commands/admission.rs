@@ -129,7 +129,10 @@ pub(in crate::sim::world) fn local_battlefield_assist_source(
         return None;
     }
     let source = local_admitted_command_source(session, houses)?;
-    Some((source, battlefield_assist_source_house(session, houses, source)?))
+    Some((
+        source,
+        battlefield_assist_source_house(session, houses, source)?,
+    ))
 }
 
 pub(in crate::sim::world) fn battlefield_assist_source_house(
@@ -160,7 +163,8 @@ pub(in crate::sim::world) fn forced_command_source(
         return None;
     }
     let house = battlefield_assist_source_house(session, houses, source)?;
-    interner.key_name(command_owner)
+    interner
+        .key_name(command_owner)
         .eq_ignore_ascii_case(interner.resolve(house))
         .then_some((source, house))
 }
@@ -223,14 +227,14 @@ pub(super) fn command_entity_allowed(
                 forced_command_source(interner, session, houses, command_owner, source).is_some()
             }))
             || command_house_allowed(
-            interner,
-            session,
-            houses,
-            command_owner,
-            granted_source,
-            entity.owner(),
-            capability,
-        )
+                interner,
+                session,
+                houses,
+                command_owner,
+                granted_source,
+                entity.owner(),
+                capability,
+            )
     })
 }
 
@@ -422,7 +426,8 @@ pub(super) fn command_delegates_yard_redeploy(
                 && interner
                     .object_type(yard.type_ref(), rules)
                     .is_some_and(|object| object.construction_yard)
-                && ((!session.execution_topology().is_lockstep() && session.battlefield_assist.force(source))
+                && ((!session.execution_topology().is_lockstep()
+                    && session.battlefield_assist.force(source))
                     || control_scope_for_source(session, houses, source, yard.owner())
                         == ControlScope::FullControl)
         })
