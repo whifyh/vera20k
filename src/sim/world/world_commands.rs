@@ -466,11 +466,16 @@ impl Simulation {
                 source,
             )
         });
-        let actor_source = granted_source.or_else(|| {
-            sender.and_then(|source| admission::forced_command_source(
-                &self.interner, &self.session, &self.houses, command_owner, source,
-            ))
+        let force_order_source = sender.and_then(|source| {
+            admission::forced_command_source(
+                &self.interner,
+                &self.session,
+                &self.houses,
+                command_owner,
+                source,
+            )
         });
+        let actor_source = granted_source.or(force_order_source);
         if (has_grants && sender.is_some() && granted_source.is_none())
             || network_command_actor_foreign(
                 self.playfield_bounds(),
@@ -567,7 +572,7 @@ impl Simulation {
                 actor,
             );
         }
-        match cmd {
+        let result = match cmd {
             Command::OpenOptions => {
                 // Execute_DoList64C8D8..64C911 dispatches OPTIONS only for
                 // the current House. Event4C7929 suppresses playback, then
@@ -2248,7 +2253,28 @@ impl Simulation {
                     frame_effects,
                 ))
             }
+        };
+        if let (Ok(()), Some((_, issuer))) = (&result, force_order_source) {
+            use combat::TargetKind::Entity;
+            let attack = match *cmd {
+                Command::Attack { attacker_id, target_id } => Some((attacker_id, target_id)),
+                Command::AttackMove { entity_id, target: Some(Entity(target_id)), .. }
+                | Command::MegaMission {
+                    entity_id,
+                    mission: MissionType::Attack | MissionType::AttackMove,
+                    target: Some(Entity(target_id)),
+                    ..
+                } => Some((entity_id, target_id)),
+                _ => None,
+            };
+            if let Some((actor, target)) = attack
+                && let Some(entity) = self.substrate.entities.get_mut(actor)
+                && entity.owner() != issuer
+            {
+                entity.attack_target.mark_force_order(target);
+            }
         }
+        result
     }
 
     /// A superweapon command for `owner`. A refusal is `Prerequisite` when

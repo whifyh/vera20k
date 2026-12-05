@@ -326,6 +326,7 @@ fn hover_object_in_frame(
     use crate::app::presentation::display_members::ObjectKind;
     let sim = source.simulation();
     let fog = (!ignore_visibility).then_some(sim.fog());
+    let force_orders = sim.control_projection().force_orders();
     let pick = |order: &mut dyn Iterator<Item = &u64>| {
         pick_object_at_point(
             source,
@@ -335,7 +336,7 @@ fn hover_object_in_frame(
             world_x,
             world_y,
             sim.resolved_terrain(),
-            false,
+            force_orders,
         )
     };
     let picked = match frame {
@@ -1682,10 +1683,8 @@ pub(crate) fn pick_entity_at_point_with_assist<'a>(
 /// registered Terrain object whose type has `IsVeinhole=` (`+0x2B4`);
 /// VERA reaches one only through its cell.
 ///
-/// `assist` is set only by the selection pick: Battlefield Assist's Force
-/// Orders and Borrow Units make every House selectable, and the band box
-/// already catches objects the shroud covers, so that pick reaches them too.
-/// The cursor and order targeting pass `false` and keep the native gates.
+/// `assist` lets the pick reach objects under shroud. Force Orders applies
+/// to both selection and order targets. Borrow Units applies to selection.
 pub(crate) fn pick_object_at_point<'a>(
     source: impl ScreenPickSource,
     encounter_order: impl IntoIterator<Item = &'a u64>,

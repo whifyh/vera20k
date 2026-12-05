@@ -1201,7 +1201,7 @@ impl Simulation {
     /// (`0x004DDE64..0x004DDEBE`). The Move rungs' answer goes through it
     /// ([`Self::cell_move_action`]); the input layer asks it of the Cell
     /// attack rungs' Attack. None keeps the answer: a Building has no Foot
-    /// wrapper (`0x00447540`).
+    /// wrapper (`0x00447540`). Offline Force Orders also keeps the answer.
     pub fn foot_cell_shroud_action(
         &self,
         viewer: InternedId,
@@ -1209,6 +1209,9 @@ impl Simulation {
         cell: (u16, u16),
         rules: &RuleSet,
     ) -> Option<MoveAction> {
+        if self.control_projection().force_orders() {
+            return None;
+        }
         foot_cell_shroud_action(
             self.playfield_bounds(),
             &self.substrate.entities,

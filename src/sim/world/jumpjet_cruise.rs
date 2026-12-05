@@ -184,6 +184,7 @@ impl JumpjetFlightHost for CruiseHost<'_> {
         deselect_over_player_shroud(
             &mut self.sim.substrate.entities,
             &self.sim.session,
+            &self.sim.houses,
             &self.sim.fog,
             &mut self.sim.lifecycle_outputs,
             self.sim.map.resolved_terrain.as_ref(),

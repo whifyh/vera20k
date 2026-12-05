@@ -28,7 +28,9 @@ type and show as many entries as fit. Scroll over a card to see more players.
   passenger and building commands on objects of any player. Orders use the
   object's actual ownership for transport compatibility, capture and sale
   proceeds. While it is on, a shrouded object can be clicked as well as
-  box-selected; the stock game refuses the click and keeps only the box.
+  box-selected, and a selected unit stays selected as it moves through shroud.
+  Normal attacks and Ctrl-click force fire can target units or buildings
+  under shroud. Ctrl-click also orders force fire on a shrouded ground cell.
   The type-select key keeps its stock meaning: **T** gathers only your own
   objects of the selected type, on screen first and then across the map.
 - **Borrow Units (L/K)** starts off. Select units and press **L** to take

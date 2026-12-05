@@ -113,6 +113,7 @@ pub fn traced_snapshot_layout() -> u32 {
 
 const SNAPSHOT_PRODUCT_MAGIC: [u8; 8] = *b"VERA20K\0";
 const BATTLEFIELD_ASSIST_TRAILER: &[u8] = b"VERA20K Battlefield Assist\x01";
+const BATTLEFIELD_ASSIST_ATTACK_TRAILER: &[u8] = b"VERA20K Battlefield Assist Attack\x01";
 const SNAPSHOT_ENVELOPE_VERSION: u32 = 2;
 
 /// Neutral type identity shared by the retained sidebar and its save envelope.
@@ -876,6 +877,11 @@ impl GameSnapshot {
             bytes.extend_from_slice(BATTLEFIELD_ASSIST_TRAILER);
             bytes.extend(save_codec::serialize(assist)?);
         }
+        let attacks = sim.battlefield_assist_attack_targets();
+        if !attacks.is_empty() {
+            bytes.extend_from_slice(BATTLEFIELD_ASSIST_ATTACK_TRAILER);
+            bytes.extend(save_codec::serialize(&attacks)?);
+        }
         Ok(bytes)
     }
 
@@ -1279,10 +1285,16 @@ impl GameSnapshot {
 
     fn deserialize_body(bytes: &[u8]) -> Result<GameSnapshot, SnapshotError> {
         crate::sim::game_entity::clear_legacy_bomb_decode();
-        let (mut snapshot, trailing): (GameSnapshot, _) = save_codec::deserialize_with_remainder(bytes)?;
+        let (mut snapshot, mut trailing): (GameSnapshot, _) =
+            save_codec::deserialize_with_remainder(bytes)?;
         if let Some(data) = trailing.strip_prefix(BATTLEFIELD_ASSIST_TRAILER) {
-            let assist = save_codec::deserialize(data)?;
+            let (assist, remainder) = save_codec::deserialize_with_remainder(data)?;
             snapshot.sim.restore_battlefield_assist(assist);
+            trailing = remainder;
+        }
+        if let Some(data) = trailing.strip_prefix(BATTLEFIELD_ASSIST_ATTACK_TRAILER) {
+            let attacks = save_codec::deserialize(data)?;
+            snapshot.sim.restore_battlefield_assist_attack_targets(attacks);
         }
         Ok(snapshot)
     }

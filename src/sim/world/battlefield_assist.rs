@@ -444,6 +444,33 @@ impl Simulation {
         self.session.battlefield_assist = assist;
     }
 
+    /// Save only active target marks. The ordinary TarCom keeps the target.
+    pub(crate) fn battlefield_assist_attack_targets(&self) -> Vec<(u64, u64)> {
+        self.substrate
+            .entities
+            .values()
+            .filter_map(|entity| {
+                let target = entity.attack_target;
+                if target.is_force_order() {
+                    Some((entity.stable_id(), target.target()?.object_id()?))
+                } else {
+                    None
+                }
+            })
+            .collect()
+    }
+
+    pub(crate) fn restore_battlefield_assist_attack_targets(&mut self, targets: Vec<(u64, u64)>) {
+        if !self.battlefield_assist_mode() {
+            return;
+        }
+        for (actor, target) in targets {
+            if let Some(entity) = self.substrate.entities.get_mut(actor) {
+                entity.attack_target.mark_force_order(target);
+            }
+        }
+    }
+
     pub(crate) fn battlefield_assist_digest(&self) -> Option<u64> {
         let assist = self.battlefield_assist_state_for_save()?;
         let mut hasher = StateHasher::new();
@@ -786,6 +813,41 @@ mod tests {
         assert!(apply(&mut sim, &rules, ReturnAll));
         assert_eq!(sim.entities().owner_of(yuri), Some(enemy));
         assert_eq!(sim.entities().owner_of(captive), Some(rival));
+    }
+
+    #[test]
+    fn the_manual_attack_mark_round_trips_and_clears_on_retarget() {
+        use crate::sim::combat::TargetKind;
+
+        let (mut sim, rules, _) = scenario();
+        let actor = sim
+            .spawn_object("TANK", "Enemy", 10, 10, 0, &rules)
+            .unwrap();
+        let target = sim
+            .spawn_object("TANK", "Enemy", 11, 10, 0, &rules)
+            .unwrap();
+        let held = &mut sim.substrate.entities.get_mut(actor).unwrap().attack_target;
+        held.set_for_test(Some(TargetKind::Entity(target)));
+        held.mark_force_order(target);
+        assert!(apply(&mut sim, &rules, SetBorrow(true)));
+
+        let save = GameSnapshot::save(&sim, 0, 0, "Force attack", 0);
+        let mut loaded = GameSnapshot::load(&save)
+            .unwrap()
+            .into_simulation_for_test();
+        assert_eq!(
+            loaded.battlefield_assist_attack_targets(),
+            [(actor, target)]
+        );
+        assert!(loaded.battlefield_assist_borrow(0));
+        let held = &mut loaded
+            .substrate
+            .entities
+            .get_mut(actor)
+            .unwrap()
+            .attack_target;
+        held.set_for_test(Some(TargetKind::Cell(10, 11)));
+        assert!(loaded.battlefield_assist_attack_targets().is_empty());
     }
 
     #[test]

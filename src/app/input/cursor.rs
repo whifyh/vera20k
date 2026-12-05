@@ -526,9 +526,9 @@ fn find_cursor_feedback_kind(
     let ares = |kind: CursorFeedbackKind, overrides: &super::ares_cursor::CursorOverrides| {
         super::ares_cursor::tactical(kind, overrides, selected.len(), query.rules)
     };
-    // Over a shrouded or fogged Cell no object is offered, and the Cell's
-    // What_Action answers, drawn through the shrouded switch over shroud.
-    if !query.cell_visible(cell) {
+    // Stock input asks the Cell over shroud or fog. Force Orders can use
+    // the same shrouded object pick as the click dispatcher.
+    if !sim.control_projection().force_orders() && !query.cell_visible(cell) {
         let shrouded = query.cell_shrouded(cell);
         let (kind, overrides) = query.selection_action(cell, None);
         return kind.map(|kind| {

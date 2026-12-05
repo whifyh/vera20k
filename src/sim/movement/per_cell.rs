@@ -2565,6 +2565,7 @@ impl Simulation {
         deselect_over_player_shroud(
             &mut self.substrate.entities,
             &self.session,
+            &self.houses,
             &self.fog,
             &mut self.lifecycle_outputs,
             self.map.resolved_terrain.as_ref(),

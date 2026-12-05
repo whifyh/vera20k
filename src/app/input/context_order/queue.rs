@@ -2022,6 +2022,240 @@ mod tests {
     use crate::rules::{ini_parser::IniFile, ruleset::RuleSet};
     use crate::sim::{house_state::HouseState, world::Simulation};
 
+    fn force_orders_arena(rules: &RuleSet) -> (Simulation, InternedId, u64) {
+        let mut sim = crate::sim::arena_fixture::rival_arena(rules, 1);
+        let local = sim.interner().get("Americans").unwrap();
+        sim.session_mut_for_test()
+            .set_current_house_for_test(Some(local));
+        sim.set_input_delay_ticks(0);
+        *sim.fog_mut_for_test() = crate::sim::vision::FogState::new(32, 32);
+        let actor = sim
+            .spawn_object("MTNK", "Russians", 10, 10, 0, rules)
+            .unwrap();
+        // Retain the player's house without bringing sight to the test area.
+        sim.spawn_object("E1", "Americans", 24, 24, 0, rules)
+            .unwrap();
+        (sim, local, actor)
+    }
+
+    fn issue_and_tick(sim: &mut Simulation, rules: &RuleSet, local: InternedId, command: Command) {
+        use crate::app::input::commands::encode_ordinary_local_command;
+
+        let envelope = CommandEnvelope::new(local, sim.session().tick(), command);
+        let encoded = encode_ordinary_local_command(sim, envelope).unwrap();
+        assert!(sim.issue_local_commands([encoded]));
+        sim.advance_tick(&[], Some(rules), None, Some(rules.overlay_registry()), 33);
+    }
+
+    #[test]
+    fn force_orders_keeps_foreign_selection_through_two_moves_in_shroud() {
+        let Some(battle) = crate::rules::retail_ini_fixture::retail_battle_rules() else {
+            return;
+        };
+        let rules = &battle.rules;
+        let (mut sim, local, actor) = force_orders_arena(rules);
+        sim.set_battlefield_assist_switches_for_test(1, true, false);
+        issue_and_tick(
+            &mut sim,
+            rules,
+            local,
+            Command::Select {
+                entity_ids: vec![actor],
+                additive: false,
+            },
+        );
+        assert!(
+            sim.entities()
+                .get(actor)
+                .unwrap()
+                .seldom
+                .selection
+                .is_selected()
+        );
+
+        for clicked in [(14, 10), (14, 14)] {
+            assert_eq!(sim.clicked_cell_is_shrouded(local, clicked), Ok(true));
+            let selected = selected_stable_ids_in_order(Some(&sim), Some(rules), &[actor], false);
+            assert_eq!(selected, [actor]);
+            let (target_rx, target_ry) = crate::app::input::commands::ordinary_cell_move_goal(
+                &sim,
+                rules,
+                local,
+                selected[0],
+                clicked,
+                false,
+            )
+            .expect("a selected foreign tank can move in shroud");
+            issue_and_tick(
+                &mut sim,
+                rules,
+                local,
+                Command::Move {
+                    entity_id: actor,
+                    target_rx,
+                    target_ry,
+                },
+            );
+            let mut arrived = false;
+            for _ in 0..180 {
+                let tank = sim.entities().get(actor).unwrap();
+                assert!(tank.seldom.selection.is_selected());
+                if (tank.position.rx(), tank.position.ry()) == (target_rx, target_ry) {
+                    arrived = true;
+                    break;
+                }
+                sim.advance_tick(&[], Some(rules), None, Some(rules.overlay_registry()), 33);
+            }
+            assert!(arrived, "the tank should reach move order {clicked:?}");
+        }
+    }
+
+    #[test]
+    fn force_orders_attacks_shrouded_objects_and_cells() {
+        use crate::app::input::cursor::ActionQuery;
+        use crate::app::types::CursorFeedbackKind;
+
+        let Some(battle) = crate::rules::retail_ini_fixture::retail_battle_rules() else {
+            return;
+        };
+        let rules = &battle.rules;
+        let overlays = rules.overlay_registry();
+        let (mut sim, local, actor) = force_orders_arena(rules);
+        let target_cell = (14, 10);
+        let target = sim
+            .spawn_object("MTNK", "Russians", target_cell.0, target_cell.1, 0, rules)
+            .unwrap();
+        let point = crate::render::locomotor_visual::screen_position(
+            sim.entities().get(target).unwrap(),
+            crate::render::locomotor_visual::HighTerrainLift::Native,
+        );
+        let pick = |sim: &Simulation, modifier| {
+            tactical_context_target(
+                PresentedWorld {
+                    sim,
+                    rules: Some(rules),
+                    translucent_viewer: None,
+                    unit_motion: None,
+                    high_terrain: crate::render::locomotor_visual::HighTerrainLift::Native,
+                },
+                point,
+                "Americans",
+                false,
+                true,
+                modifier,
+            )
+        };
+        sim.resolve_type_handles(rules);
+        let ground = (14, 14);
+        assert_eq!(sim.clicked_cell_is_shrouded(local, target_cell), Ok(true));
+        assert_eq!(sim.clicked_cell_is_shrouded(local, ground), Ok(true));
+        assert_eq!(
+            pick(&sim, OrderModifier::Normal),
+            TacticalContextTarget::Order(None)
+        );
+        assert!(
+            sim.foot_cell_shroud_action(local, actor, ground, rules)
+                .is_some()
+        );
+        sim.set_battlefield_assist_switches_for_test(1, true, false);
+
+        for modifier in [OrderModifier::Normal, OrderModifier::ForceFire] {
+            let TacticalContextTarget::Order(Some(hover)) = pick(&sim, modifier) else {
+                panic!("Force Orders should pick the shrouded tank");
+            };
+            assert_eq!(hover.id(), target);
+            let query = ActionQuery {
+                sim: &sim,
+                rules: Some(rules),
+                overlays: Some(overlays),
+                viewer: Some(local),
+                selected: &[actor],
+                modifier,
+                force_move_key: false,
+                force_fire_key: modifier == OrderModifier::ForceFire,
+                order_mode: OrderMode::Move,
+                planning: false,
+                mouse_over: true,
+                full_visibility: false,
+            };
+            assert!(matches!(
+                query.selection_action(target_cell, Some(hover)).0,
+                Some(CursorFeedbackKind::EnemyUnit | CursorFeedbackKind::EnemyOutOfRange)
+            ));
+            let attack = if modifier == OrderModifier::ForceFire {
+                let dispatch = attack_branch_orders(
+                    &sim,
+                    rules,
+                    &[actor],
+                    TargetKind::Entity(target),
+                    true,
+                    OrderMode::Move,
+                    overlays,
+                );
+                assert_eq!(dispatch.commands.len(), 1);
+                dispatch.commands.into_iter().next()
+            } else {
+                object_attack_click_command_with(
+                    &sim,
+                    &sim.control_projection(),
+                    rules,
+                    overlays,
+                    local,
+                    OrderMode::Move,
+                    modifier,
+                    false,
+                    false,
+                    actor,
+                    target,
+                )
+            };
+            assert_eq!(
+                attack,
+                Some(Command::Attack {
+                    attacker_id: actor,
+                    target_id: target
+                })
+            );
+            issue_and_tick(&mut sim, rules, local, attack.unwrap());
+            assert_eq!(
+                sim.entities().get(actor).unwrap().attack_target.target(),
+                Some(TargetKind::Entity(target))
+            );
+        }
+
+        let health_before = sim.entities().get(target).unwrap().health.current();
+        for _ in 0..120 {
+            sim.advance_tick(&[], Some(rules), None, Some(overlays), 33);
+            if sim.entities().get(target).unwrap().health.current() < health_before {
+                break;
+            }
+        }
+        assert!(sim.entities().get(target).unwrap().health.current() < health_before);
+
+        assert_eq!(
+            sim.foot_cell_shroud_action(local, actor, ground, rules),
+            None
+        );
+        let cell = TargetKind::Cell(ground.0, ground.1);
+        let dispatch =
+            attack_branch_orders(&sim, rules, &[actor], cell, true, OrderMode::Move, overlays);
+        assert_eq!(
+            dispatch.commands,
+            [Command::ForceAttackCell {
+                attacker_id: actor,
+                target_rx: ground.0,
+                target_ry: ground.1
+            }]
+        );
+        for command in dispatch.commands {
+            issue_and_tick(&mut sim, rules, local, command);
+        }
+        assert_eq!(
+            sim.entities().get(actor).unwrap().attack_target.target(),
+            Some(cell)
+        );
+    }
+
     #[test]
     fn battlefield_assist_routes_a_shrouded_shift_click_to_selection() {
         let rules = RuleSet::from_ini(&IniFile::from_str(

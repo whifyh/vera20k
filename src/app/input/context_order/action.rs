@@ -711,6 +711,9 @@ pub(super) fn shrouded_object_action(
     actor_id: u64,
     object: u64,
 ) -> Option<crate::sim::world::MoveAction> {
+    if control.force_orders() {
+        return None;
+    }
     let player = sim.session().current_house()?;
     let shrouded = sim.foot_object_shroud_action(player, actor_id, object, rules)?;
     let viewer = context_actor_viewer(sim, sim.entities().get(actor_id)?.owner())?;
@@ -820,7 +823,7 @@ fn aircraft_cell_attack_under_object(
     let Some(viewer) = context_actor_viewer(sim, actor.owner()) else {
         return false;
     };
-    sim.clicked_cell_is_shrouded(viewer, cell) == Ok(false)
+    (control.force_orders() || sim.clicked_cell_is_shrouded(viewer, cell) == Ok(false))
         && sim.cell_attack_rung_admits_with(control, actor_id, cell, rules, overlay_registry)
         && attack_action_with(
             sim,

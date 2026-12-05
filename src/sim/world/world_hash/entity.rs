@@ -759,6 +759,9 @@ pub(super) fn hash_entity_owed(
         1u8.hash(hasher);
 
         target.hash(hasher);
+        if entity.attack_target.is_force_order() {
+            b"battlefield-assist-attack".hash(hasher);
+        }
     } else {
         0u8.hash(hasher);
     }

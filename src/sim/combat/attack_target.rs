@@ -145,12 +145,25 @@ impl TargetKind {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct TarCom {
     target: Option<TargetKind>,
+    // Persisted by the Battlefield Assist snapshot trailer.
+    #[serde(skip)]
+    force_order: bool,
 }
 
 impl TarCom {
     /// The held target: an object by stable id, or a cell.
     pub const fn target(self) -> Option<TargetKind> {
         self.target
+    }
+
+    pub(crate) const fn is_force_order(self) -> bool {
+        self.force_order
+    }
+
+    pub(crate) fn mark_force_order(&mut self, target_id: u64) {
+        if self.target == Some(TargetKind::Entity(target_id)) {
+            self.force_order = true;
+        }
     }
 
     /// Store `target`. The writers:
@@ -168,6 +181,7 @@ impl TarCom {
     /// (`0x0051B273..0x0051B299`) and keeps the target.
     pub(crate) fn set(&mut self, target: Option<TargetKind>, _: crate::sim::game_entity::NameNote) {
         self.target = target;
+        self.force_order = false;
     }
 
     /// Install a fixture's target without the setter's effects.
@@ -502,8 +516,13 @@ mod tests {
             Some(TargetKind::Cell(1, 2)),
         ] {
             let before = target.map(|target| AttackTargetBefore { target });
+            let mut tarcom = TarCom {
+                target,
+                ..Default::default()
+            };
+            tarcom.mark_force_order(7);
             assert_eq!(
-                crate::util::save_codec::serialize(&TarCom { target }).unwrap(),
+                crate::util::save_codec::serialize(&tarcom).unwrap(),
                 crate::util::save_codec::serialize(&before).unwrap(),
                 "{target:?}"
             );

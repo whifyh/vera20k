@@ -1169,6 +1169,7 @@ fn fly_horizontal_step(
     deselect_over_player_shroud(
         &mut *entities,
         scenario_session,
+        houses,
         fog,
         &mut *lifecycle_outputs,
         map.resolved_terrain.as_ref(),

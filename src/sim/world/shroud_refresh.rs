@@ -354,6 +354,7 @@ pub(super) fn offline_player_map(session: &ScenarioSession) -> Option<InternedId
 pub(crate) fn deselect_over_player_shroud(
     entities: &mut EntityStore,
     session: &ScenarioSession,
+    houses: &Houses,
     fog: &FogState,
     lifecycle_outputs: &mut FrameChannel<LifecycleOutput>,
     resolved_terrain: Option<&ResolvedTerrainGrid>,
@@ -376,14 +377,17 @@ pub(crate) fn deselect_over_player_shroud(
     else {
         return;
     };
-    if player_owned(
-        &*entities,
-        session,
-        fog,
-        &*lifecycle_outputs,
-        resolved_terrain,
-        entity.owner(),
-    ) {
+    // A Force Orders selection remains usable as the unit moves through shroud.
+    if super::world_orders::control_projection(session, houses).force_orders()
+        || player_owned(
+            &*entities,
+            session,
+            fog,
+            &*lifecycle_outputs,
+            resolved_terrain,
+            entity.owner(),
+        )
+    {
         return;
     }
     let location = crate::sim::movement::ground_pose::object_location(entity, Some(terrain));

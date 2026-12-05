@@ -1532,7 +1532,9 @@ pub(in crate::sim::world) fn allied_target_drops(
     };
     let house = combat_weapon::controlled_transport_house(entities, rules, interner, entity)
         .unwrap_or(entity.owner());
-    if owner_is_human(session, houses, house) {
+    // The admitted player order keeps its specific target until TarCom
+    // changes. AI-acquired targets still use the object's actual alliances.
+    if entity.attack_target.is_force_order() || owner_is_human(session, houses, house) {
         return false;
     }
     let Some(obj) = interner.object_type(entity.type_ref(), rules) else {
