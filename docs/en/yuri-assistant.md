@@ -48,7 +48,14 @@ type and show as many entries as fit. Scroll over a card to see more players.
   lent becomes your house's outright — the arrows and the borrowed count drop
   with the loan.
 
-Both controls are available in single-player campaigns and skirmishes. Orders,
+- **Player Protection** starts off. Turn it on to intercept attacks targeting
+  your units or buildings. **Stop**, the default response, applies the same
+  command as the S key. **Berserk** briefly puts the attacker into the
+  Chaos Drone's berserk state. **Retreat** issues a Move order to a cell near
+  one of the attacker's own surviving buildings. If it has no usable base
+  destination, it stops instead.
+
+These controls are available in single-player campaigns and skirmishes. Orders,
 loans and returns take effect when the game's command queue executes them.
 The display choices reset when a scenario is started or restored.
 

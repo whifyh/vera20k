@@ -15,6 +15,7 @@ use crate::sim::world::FrameEffects;
 use super::Simulation;
 use crate::map::entities::EntityCategory;
 use crate::map::resolved_terrain::ResolvedTerrainGrid;
+use crate::rules::overlay_types::OverlayTypeRegistry;
 use crate::rules::ruleset::RuleSet;
 use crate::sim::anim_class::spawn_move_flash;
 use crate::sim::ares_garrison::ares_respond_to_trench_redirect;
@@ -210,6 +211,8 @@ enum MegaMissionExecution {
     /// A repeated Enter onto the building the actor is already linked to,
     /// consumed before any write (`0x004C729F..0x004C72E2`).
     RepeatedEnter,
+    /// Player protection consumed the attack and applied its response.
+    Protected,
     /// The arm ran through its setters.
     Executed,
 }
@@ -220,7 +223,7 @@ impl MegaMissionExecution {
     fn result(self) -> Result<(), CommandRefusal> {
         match self {
             Self::ActorRefused => Err(CommandRefusal::Gone),
-            Self::TokenRefused => Err(CommandRefusal::IllegalTarget),
+            Self::TokenRefused | Self::Protected => Err(CommandRefusal::IllegalTarget),
             Self::RepeatedEnter | Self::Executed => Ok(()),
         }
     }
@@ -823,248 +826,7 @@ impl Simulation {
                 )
                 .result(),
             Command::Stop { entity_id } => {
-                // Event IDLE 0x004C74CB..0x004C76BB replaces the Event
-                // receiver with its decoded actor at 0x004C74D3. It never
-                // compares the sender's House with the actor's owner; sender
-                // eligibility belongs to Execute_DoList's House scan.
-                // Source: original gamemd.exe instructions.
-                // `0x004C74DE..0x004C74FE`: IDLE admits an actor that exists,
-                // is alive (`+0x90`) and is out of limbo (`+0x81`). Unlike the
-                // MEGAMISSION gate (`order_actor_admits`) it reads no
-                // strength, so an object at 0 strength still stops. VERA's
-                // dying mark stands for the UnInit that clears `+0x90`.
-                if !self
-                    .substrate
-                    .entities
-                    .get(*entity_id)
-                    .is_some_and(|e| e.is_active() && !e.lifecycle.in_limbo())
-                {
-                    return Err(CommandRefusal::Other);
-                }
-                // The IDLE arm returns at `0x004C7504..0x004C750C` when the
-                // object's tether byte (`+0x418`) is set: a miner that has
-                // entered its dock ignores Stop and finishes unloading, and so
-                // does a vehicle still leaving its war factory (the tether's
-                // other writer). Current missions 0x12/0x13
-                // also return before radio, destination and target writes.
-                if self
-                    .substrate
-                    .entities
-                    .get(*entity_id)
-                    .is_some_and(|entity| {
-                        entity.seldom.tether.partner().is_some()
-                            || matches!(entity.mission.current().raw(), 0x12 | 0x13)
-                    })
-                {
-                    return Ok(());
-                }
-                // `0x004C752A..0x004C7577`: off a bridge, an actor on a flat
-                // cell whose screen projection lands in another cell (low
-                // ground drawn behind a cliff) ends the event here, before any
-                // write, as DEPLOY's arm does. A harvesting miner there keeps
-                // its mission and NavCom.
-                if crate::sim::movement::ground_pose::event_hidden_flat_cell(
-                    &self.substrate.entities,
-                    self.map.resolved_terrain.as_ref(),
-                    *entity_id,
-                ) {
-                    return Ok(());
-                }
-                // Event6 IDLE4C74CB..4C76BB retains the committed/queued
-                // mission and its dispatch timer. Only the ore-miner exception
-                // below writes Guard. Ordinary Move/Attack handlers see the
-                // cleared NavCom/TarCom on their next dispatch and own the idle
-                // transition, including Temporal LetGo at that later boundary.
-                // `0x004C757D..0x004C759C`: a Foot's navigation list is
-                // emptied (twice: inline, then `0x004DA1C0`). The writes that
-                // follow (`0x004C75BD..0x004C75D4`: `+0x520` = -1, `+0x524`,
-                // `+0x528`, `+0x686`) reset the legacy waypoint path, whose
-                // index YR never sets (`aircraft::move_mission`); VERA keeps no
-                // state for it.
-                if let Some(entity) = self.substrate.entities.get_mut(*entity_id)
-                    && entity.category() != crate::map::entities::EntityCategory::Structure
-                {
-                    entity.navigation.clear_nav_list();
-                }
-                // Event6 sends BREAK to every sparse contact (vt28065ACE0
-                // at4C75E0), before NULL destination4C75ED/target4C75F8.
-                // Unlike MEGAMISSION it never clears Foot pending-entry+500.
-                crate::sim::radio::broadcast_object_message(
-                    &mut self.substrate,
-                    &self.interner,
-                    &self.house_alliances,
-                    &self.houses,
-                    &self.ares_tunnels,
-                    &self.terrain_objects,
-                    self.map.resolved_terrain.as_ref(),
-                    self.session.binary_frame(),
-                    &mut self.lifecycle_test_events,
-                    *entity_id,
-                    crate::sim::radio::RadioMessage::Break,
-                    rules,
-                );
-                // `0x004C75ED`: the class setter's null destination, which
-                // reaches the active locomotor's Stop_Moving (a Teleport's
-                // drops only an armed warp, a moving Jumpjet's re-targets the
-                // cell under it). A Unit's returns before any write without a
-                // NavCom unless its `+0x1F8` override is up (`0x00741A80`); a
-                // human infantryman's refuses during a deploy action, and Walk
-                // Stop `0x0075ADA0` consumes a pending Deploy through owner
-                // +0x54C and keeps a paid head. An attacking Aircraft with a
-                // TarCom skips the Stop (`0x004D9672`). Building455D50 clears
-                // an eligible rally ArchiveTarget without touching Foot NavCom;
-                // its native matrix is factory_destination.json.
-                assign_null_destination(
-                    self.playfield_bounds(),
-                    self.playfield_size_height(),
-                    self.object_placement_scope_depth(),
-                    &mut self.substrate,
-                    &mut self.interner,
-                    &self.terrain_objects,
-                    &self.session,
-                    &self.debug_tools,
-                    &mut self.scenario_rng,
-                    &self.fog,
-                    &self.house_alliances,
-                    &mut self.lifecycle_test_events,
-                    &mut self.sound_events,
-                    &self.team_script_vm,
-                    &self.houses,
-                    self.map.zone_grid.as_ref(),
-                    &self.map.path_grid,
-                    &self.map.resolved_terrain,
-                    &self.map.shared_cell_dummy,
-                    self.map.overlay_grid.as_ref(),
-                    &self.ares_firestorm,
-                    &self.ares_tunnels,
-                    &self.trigger_runtime,
-                    *entity_id,
-                    rules,
-                );
-                self.apply_call_follow_ups(rules, frame_effects);
-                // Event Stop4C75F8 invokes virtual+3C8 AFTER its null
-                // destination4C75ED, including the Infantry class effects.
-                let _ = self.assign_target_represented(*entity_id, None, rules, frame_effects);
-                // NPatch (NPExt item 74, #2962): Stop must drop what this
-                // techno holds aloft, not only its radio and destination.
-                if rules.npatch_fixes()
-                    && self
-                        .substrate
-                        .entities
-                        .get(*entity_id)
-                        .is_some_and(|entity| entity.lift.target().is_some())
-                {
-                    self.release_locomotor(
-                        *entity_id,
-                        true,
-                        rules,
-                        overlay_registry,
-                        frame_effects,
-                    );
-                }
-                // `0x004C75FE..0x004C7624`: a `BalloonHover=` type takes both
-                // again. Its setter's arm (`0x00741983`) kept the NavCom while
-                // the Target stood; without the Target this one clears it.
-                let balloon = self
-                    .substrate
-                    .entities
-                    .get(*entity_id)
-                    .and_then(|entity| self.object_type(entity.type_ref(), rules))
-                    .is_some_and(|object| object.balloon_hover);
-                if balloon {
-                    assign_null_destination(
-                        self.playfield_bounds(),
-                        self.playfield_size_height(),
-                        self.object_placement_scope_depth(),
-                        &mut self.substrate,
-                        &mut self.interner,
-                        &self.terrain_objects,
-                        &self.session,
-                        &self.debug_tools,
-                        &mut self.scenario_rng,
-                        &self.fog,
-                        &self.house_alliances,
-                        &mut self.lifecycle_test_events,
-                        &mut self.sound_events,
-                        &self.team_script_vm,
-                        &self.houses,
-                        self.map.zone_grid.as_ref(),
-                        &self.map.path_grid,
-                        &self.map.resolved_terrain,
-                        &self.map.shared_cell_dummy,
-                        self.map.overlay_grid.as_ref(),
-                        &self.ares_firestorm,
-                        &self.ares_tunnels,
-                        &self.trigger_runtime,
-                        *entity_id,
-                        rules,
-                    );
-                    self.apply_call_follow_ups(rules, frame_effects);
-                    let _ = self.assign_target_represented(*entity_id, None, rules, frame_effects);
-                }
-                // `0x004C762A..0x004C7634`: a spawner's manager drops its
-                // targets, so a queued launch is cancelled and an attacking
-                // wing is recalled at the next pass.
-                crate::sim::spawn_manager::clear_all_spawn_targets(
-                    self,
-                    *entity_id,
-                    rules,
-                    frame_effects,
-                );
-                // The IDLE arm leaves the installed locomotor alone: a stopped
-                // Chrono Miner's harvest Drive ends at the next frame's
-                // FootClass::AI tail (`0x004DAE5F..0x004DAEC3`, `object_turn`),
-                // when Is_Ok_To_End (`0x004AF970`) allows, so an order after
-                // the Stop in the same frame still finds the Drive.
-                // Ore-miner arm, last — retail runs it after the radio break,
-                // the navigation clear, the target clear and the path-cursor
-                // reset. A vehicle carrying the miner type flag whose committed
-                // mission is Harvest or Return is force-assigned Guard and
-                // commenced in the same command, so it is off the harvest loop
-                // until it is re-ordered. Without it the miner halts for a beat
-                // and then drives straight back to the ore field, ignoring the
-                // order outright.
-                //
-                // `0x004C7639..0x004C7650`: an open-topped transport's riders
-                // let go of their targets too.
-                open_topped_passengers_take_target(
-                    &self.substrate.entities,
-                    &mut self.substrate.call_follow_ups,
-                    &self.substrate.voxel_anims,
-                    &self.interner,
-                    &self.terrain_objects,
-                    &self.session,
-                    &self.house_alliances,
-                    &self.houses,
-                    &self.map,
-                    *entity_id,
-                    None,
-                    rules,
-                );
-                self.apply_call_follow_ups(rules, frame_effects);
-                // `0x004C7655..0x004C765F`: only a Unit (vt+0x2C is 1) goes on
-                // to the miner arm and `0x004C769C..0x004C76AC`, which takes a
-                // Slave Miner off its hunt (`sim::slave_manager`). A selected
-                // Slave refinery's slaves keep working.
-                if self
-                    .substrate
-                    .entities
-                    .get(*entity_id)
-                    .is_some_and(|e| e.category() == crate::map::entities::EntityCategory::Unit)
-                {
-                    commit_stop_miner_guard(
-                        &mut self.substrate,
-                        &self.interner,
-                        &self.houses,
-                        self.map.resolved_terrain.as_ref(),
-                        self.session.binary_frame(),
-                        *entity_id,
-                        rules,
-                    );
-                    reset_slave_manager(&mut self.substrate, &self.session, *entity_id);
-                    self.apply_call_follow_ups(rules, frame_effects);
-                }
-                Ok(())
+                self.apply_stop_order(*entity_id, rules, overlay_registry, frame_effects)
             }
             // A Cell target is the Ctrl click on the ground.
             Command::Attack {
@@ -2277,6 +2039,264 @@ impl Simulation {
         result
     }
 
+    pub(super) fn apply_stop_order(
+        &mut self,
+        entity_id: u64,
+        rules: &RuleSet,
+        overlay_registry: Option<&OverlayTypeRegistry>,
+        frame_effects: &mut FrameEffects<'_>,
+    ) -> Result<(), CommandRefusal> {
+        // Event IDLE 0x004C74CB..0x004C76BB replaces the Event
+        // receiver with its decoded actor at 0x004C74D3. It never
+        // compares the sender's House with the actor's owner; sender
+        // eligibility belongs to Execute_DoList's House scan.
+        // Source: original gamemd.exe instructions.
+        // `0x004C74DE..0x004C74FE`: IDLE admits an actor that exists,
+        // is alive (`+0x90`) and is out of limbo (`+0x81`). Unlike the
+        // MEGAMISSION gate (`order_actor_admits`) it reads no
+        // strength, so an object at 0 strength still stops. VERA's
+        // dying mark stands for the UnInit that clears `+0x90`.
+        if !self
+            .substrate
+            .entities
+            .get(entity_id)
+            .is_some_and(|e| e.is_active() && !e.lifecycle.in_limbo())
+        {
+            return Err(CommandRefusal::Other);
+        }
+        // The IDLE arm returns at `0x004C7504..0x004C750C` when the
+        // object's tether byte (`+0x418`) is set: a miner that has
+        // entered its dock ignores Stop and finishes unloading, and so
+        // does a vehicle still leaving its war factory (the tether's
+        // other writer). Current missions 0x12/0x13
+        // also return before radio, destination and target writes.
+        if self
+            .substrate
+            .entities
+            .get(entity_id)
+            .is_some_and(|entity| {
+                entity.seldom.tether.partner().is_some()
+                    || matches!(entity.mission.current().raw(), 0x12 | 0x13)
+            })
+        {
+            return Ok(());
+        }
+        // `0x004C752A..0x004C7577`: off a bridge, an actor on a flat
+        // cell whose screen projection lands in another cell (low
+        // ground drawn behind a cliff) ends the event here, before any
+        // write, as DEPLOY's arm does. A harvesting miner there keeps
+        // its mission and NavCom.
+        if crate::sim::movement::ground_pose::event_hidden_flat_cell(
+            &self.substrate.entities,
+            self.map.resolved_terrain.as_ref(),
+            entity_id,
+        ) {
+            return Ok(());
+        }
+        // Event6 IDLE4C74CB..4C76BB retains the committed/queued
+        // mission and its dispatch timer. Only the ore-miner exception
+        // below writes Guard. Ordinary Move/Attack handlers see the
+        // cleared NavCom/TarCom on their next dispatch and own the idle
+        // transition, including Temporal LetGo at that later boundary.
+        // `0x004C757D..0x004C759C`: a Foot's navigation list is
+        // emptied (twice: inline, then `0x004DA1C0`). The writes that
+        // follow (`0x004C75BD..0x004C75D4`: `+0x520` = -1, `+0x524`,
+        // `+0x528`, `+0x686`) reset the legacy waypoint path, whose
+        // index YR never sets (`aircraft::move_mission`); VERA keeps no
+        // state for it.
+        if let Some(entity) = self.substrate.entities.get_mut(entity_id)
+            && entity.category() != crate::map::entities::EntityCategory::Structure
+        {
+            entity.navigation.clear_nav_list();
+        }
+        // Event6 sends BREAK to every sparse contact (vt28065ACE0
+        // at4C75E0), before NULL destination4C75ED/target4C75F8.
+        // Unlike MEGAMISSION it never clears Foot pending-entry+500.
+        crate::sim::radio::broadcast_object_message(
+            &mut self.substrate,
+            &self.interner,
+            &self.house_alliances,
+            &self.houses,
+            &self.ares_tunnels,
+            &self.terrain_objects,
+            self.map.resolved_terrain.as_ref(),
+            self.session.binary_frame(),
+            &mut self.lifecycle_test_events,
+            entity_id,
+            crate::sim::radio::RadioMessage::Break,
+            rules,
+        );
+        // `0x004C75ED`: the class setter's null destination, which
+        // reaches the active locomotor's Stop_Moving (a Teleport's
+        // drops only an armed warp, a moving Jumpjet's re-targets the
+        // cell under it). A Unit's returns before any write without a
+        // NavCom unless its `+0x1F8` override is up (`0x00741A80`); a
+        // human infantryman's refuses during a deploy action, and Walk
+        // Stop `0x0075ADA0` consumes a pending Deploy through owner
+        // +0x54C and keeps a paid head. An attacking Aircraft with a
+        // TarCom skips the Stop (`0x004D9672`). Building455D50 clears
+        // an eligible rally ArchiveTarget without touching Foot NavCom;
+        // its native matrix is factory_destination.json.
+        assign_null_destination(
+            self.playfield_bounds(),
+            self.playfield_size_height(),
+            self.object_placement_scope_depth(),
+            &mut self.substrate,
+            &mut self.interner,
+            &self.terrain_objects,
+            &self.session,
+            &self.debug_tools,
+            &mut self.scenario_rng,
+            &self.fog,
+            &self.house_alliances,
+            &mut self.lifecycle_test_events,
+            &mut self.sound_events,
+            &self.team_script_vm,
+            &self.houses,
+            self.map.zone_grid.as_ref(),
+            &self.map.path_grid,
+            &self.map.resolved_terrain,
+            &self.map.shared_cell_dummy,
+            self.map.overlay_grid.as_ref(),
+            &self.ares_firestorm,
+            &self.ares_tunnels,
+            &self.trigger_runtime,
+            entity_id,
+            rules,
+        );
+        self.apply_call_follow_ups(rules, frame_effects);
+        // Event Stop4C75F8 invokes virtual+3C8 AFTER its null
+        // destination4C75ED, including the Infantry class effects.
+        let _ = self.assign_target_represented(entity_id, None, rules, frame_effects);
+        // NPatch (NPExt item 74, #2962): Stop must drop what this
+        // techno holds aloft, not only its radio and destination.
+        if rules.npatch_fixes()
+            && self
+                .substrate
+                .entities
+                .get(entity_id)
+                .is_some_and(|entity| entity.lift.target().is_some())
+        {
+            self.release_locomotor(entity_id, true, rules, overlay_registry, frame_effects);
+        }
+        // `0x004C75FE..0x004C7624`: a `BalloonHover=` type takes both
+        // again. Its setter's arm (`0x00741983`) kept the NavCom while
+        // the Target stood; without the Target this one clears it.
+        let balloon = self
+            .substrate
+            .entities
+            .get(entity_id)
+            .and_then(|entity| self.object_type(entity.type_ref(), rules))
+            .is_some_and(|object| object.balloon_hover);
+        if balloon {
+            assign_null_destination(
+                self.playfield_bounds(),
+                self.playfield_size_height(),
+                self.object_placement_scope_depth(),
+                &mut self.substrate,
+                &mut self.interner,
+                &self.terrain_objects,
+                &self.session,
+                &self.debug_tools,
+                &mut self.scenario_rng,
+                &self.fog,
+                &self.house_alliances,
+                &mut self.lifecycle_test_events,
+                &mut self.sound_events,
+                &self.team_script_vm,
+                &self.houses,
+                self.map.zone_grid.as_ref(),
+                &self.map.path_grid,
+                &self.map.resolved_terrain,
+                &self.map.shared_cell_dummy,
+                self.map.overlay_grid.as_ref(),
+                &self.ares_firestorm,
+                &self.ares_tunnels,
+                &self.trigger_runtime,
+                entity_id,
+                rules,
+            );
+            self.apply_call_follow_ups(rules, frame_effects);
+            let _ = self.assign_target_represented(entity_id, None, rules, frame_effects);
+        }
+        // `0x004C762A..0x004C7634`: a spawner's manager drops its
+        // targets, so a queued launch is cancelled and an attacking
+        // wing is recalled at the next pass.
+        crate::sim::spawn_manager::clear_all_spawn_targets(self, entity_id, rules, frame_effects);
+        // The IDLE arm leaves the installed locomotor alone: a stopped
+        // Chrono Miner's harvest Drive ends at the next frame's
+        // FootClass::AI tail (`0x004DAE5F..0x004DAEC3`, `object_turn`),
+        // when Is_Ok_To_End (`0x004AF970`) allows, so an order after
+        // the Stop in the same frame still finds the Drive.
+        // Ore-miner arm, last — retail runs it after the radio break,
+        // the navigation clear, the target clear and the path-cursor
+        // reset. A vehicle carrying the miner type flag whose committed
+        // mission is Harvest or Return is force-assigned Guard and
+        // commenced in the same command, so it is off the harvest loop
+        // until it is re-ordered. Without it the miner halts for a beat
+        // and then drives straight back to the ore field, ignoring the
+        // order outright.
+        //
+        // `0x004C7639..0x004C7650`: an open-topped transport's riders
+        // let go of their targets too.
+        open_topped_passengers_take_target(
+            &self.substrate.entities,
+            &mut self.substrate.call_follow_ups,
+            &self.substrate.voxel_anims,
+            &self.interner,
+            &self.terrain_objects,
+            &self.session,
+            &self.house_alliances,
+            &self.houses,
+            &self.map,
+            entity_id,
+            None,
+            rules,
+        );
+        self.apply_call_follow_ups(rules, frame_effects);
+        // `0x004C7655..0x004C765F`: only a Unit (vt+0x2C is 1) goes on
+        // to the miner arm and `0x004C769C..0x004C76AC`, which takes a
+        // Slave Miner off its hunt (`sim::slave_manager`). A selected
+        // Slave refinery's slaves keep working.
+        if self
+            .substrate
+            .entities
+            .get(entity_id)
+            .is_some_and(|e| e.category() == crate::map::entities::EntityCategory::Unit)
+        {
+            commit_stop_miner_guard(
+                &mut self.substrate,
+                &self.interner,
+                &self.houses,
+                self.map.resolved_terrain.as_ref(),
+                self.session.binary_frame(),
+                entity_id,
+                rules,
+            );
+            reset_slave_manager(&mut self.substrate, &self.session, entity_id);
+            self.apply_call_follow_ups(rules, frame_effects);
+        }
+        Ok(())
+    }
+
+    pub(super) fn move_protection_attacker(
+        &mut self,
+        attacker: u64,
+        (x, y): (u16, u16),
+        rules: &RuleSet,
+        effects: &mut FrameEffects<'_>,
+    ) {
+        self.apply_megamission_command(
+            attacker,
+            MissionType::Move,
+            None,
+            Some(combat::TargetKind::Cell(x, y)),
+            MegaMissionTarget::Null,
+            rules,
+            effects,
+        );
+    }
+
     /// A superweapon command for `owner`. A refusal is `Prerequisite` when
     /// the house holds no granted Super of the command's type, `NotReady`
     /// when that Super is not charged, `Other` otherwise (VERA-only reasons,
@@ -2800,6 +2820,17 @@ impl Simulation {
             )
         {
             return MegaMissionExecution::RepeatedEnter;
+        }
+        if matches!(mission, MissionType::Attack | MissionType::AttackMove)
+            && self.protect_against_attack(
+                entity_id,
+                target,
+                rules,
+                Some(rules.overlay_registry()),
+                frame_effects,
+            )
+        {
+            return MegaMissionExecution::Protected;
         }
         // Assign_Target_Command reads the event tokens only for mission 29.
         // The destination/radio owners handle any existing dock contact.

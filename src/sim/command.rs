@@ -572,6 +572,18 @@ impl BattlefieldAssistRecord {
                 returning: false,
             } => (3, id),
             ReturnAll => (4, 0),
+            SetProtectionEnabled(enabled) => (7, u64::from(enabled)),
+            SetProtectionResponse(response) => {
+                use crate::sim::world::ProtectionResponse::*;
+                (
+                    8,
+                    match response {
+                        Stop => 0,
+                        Berserk => 1,
+                        Retreat => 2,
+                    },
+                )
+            }
             ToggleUnit {
                 id,
                 returning: true,
@@ -610,6 +622,16 @@ impl BattlefieldAssistRecord {
                 returning: record.payload()[0] == 6,
             }),
             4 if value == 0 => Some(ReturnAll),
+            7 if value <= 1 => Some(SetProtectionEnabled(value != 0)),
+            8 => {
+                use crate::sim::world::ProtectionResponse::*;
+                Some(SetProtectionResponse(match value {
+                    0 => Stop,
+                    1 => Berserk,
+                    2 => Retreat,
+                    _ => return None,
+                }))
+            }
             _ => None,
         }
     }

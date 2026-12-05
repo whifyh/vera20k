@@ -1069,6 +1069,8 @@ impl Simulation {
             }
         }
 
+        self.protect_against_assigned_attack(id, rules, ctx.overlay_registry, &mut ctx.effects);
+
         // Building43FB20 samples its operational edge before delayed Health0
         // cleanup. A live dying-animation diversion must not skip that edge.
         // An edge runs the4549B0 dispatcher, then43FBEF stores the sample;

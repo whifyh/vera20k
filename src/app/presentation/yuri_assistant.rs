@@ -21,7 +21,9 @@ use crate::render::batch::{InstanceBufferPool, SpriteInstance};
 use crate::render::bit_font::{BitFont, TextRaster};
 use crate::render::shell_text::{ScissorRect, TextRect};
 use crate::sim::intern::InternedId;
-use crate::sim::world::{BattlefieldAssistAction, Simulation};
+use crate::sim::world::{
+    BattlefieldAssistAction, PlayerProtection, ProtectionResponse, Simulation,
+};
 use crate::skirmish_launch::LaunchTeam;
 use crate::ui::game_screen::GameScreen;
 
@@ -31,7 +33,16 @@ const SAMPLE_FRAMES: u64 = 12;
 const WIDTH: i32 = 384;
 const TITLE: i32 = 32;
 const DISPLAY_MENU_HEIGHT: i32 = 96;
-const ACTION_MENU_HEIGHT: i32 = 150;
+const ACTION_MENU_HEIGHT: i32 = 177;
+const PROTECTION_ROW: i32 = 119;
+const CONTROL_HEIGHT: i32 = 25;
+const MODE_X: i32 = 202;
+const MODE_WIDTH: i32 = 56;
+const PROTECTION_MODES: [(ProtectionResponse, &str); 3] = [
+    (ProtectionResponse::Stop, "VERA:YuriProtectionStop"),
+    (ProtectionResponse::Berserk, "VERA:YuriProtectionBerserk"),
+    (ProtectionResponse::Retreat, "VERA:YuriProtectionRetreat"),
+];
 const STRIP_HEIGHT: i32 = 100;
 const STRIP_TEXT_SCALE: f32 = 0.75;
 const STRIP_PLAYERS: usize = 8;
@@ -42,6 +53,8 @@ const TEXT: [f32; 3] = [0.91, 0.95, 0.93];
 const SUBTLE: [f32; 3] = [0.71, 0.79, 0.75];
 const ACCENT: [f32; 3] = [0.81, 0.93, 0.59];
 const LOW_POWER: [f32; 3] = [1.0, 0.25, 0.25];
+const CARD_FILL: [f32; 3] = [0.036, 0.071, 0.061];
+const CONTROL_FILL: [f32; 3] = [0.09, 0.16, 0.13];
 
 #[derive(Default)]
 pub(crate) struct YuriAssistant {
@@ -389,6 +402,8 @@ enum Control {
     Intel,
     ForceOrders,
     BorrowUnits,
+    Protection,
+    ProtectionMode(ProtectionResponse),
     ReturnAll,
     Dropdown(Dropdown),
     Switch(Dropdown),
@@ -399,6 +414,7 @@ enum Control {
 struct ActionState {
     force_orders: bool,
     borrow_units: bool,
+    protection: PlayerProtection,
     borrowed: usize,
 }
 
@@ -503,6 +519,17 @@ impl Layout {
         if x >= WIDTH || y >= menu_height {
             return None;
         }
+        if self.actions.is_some() && (PROTECTION_ROW..PROTECTION_ROW + CONTROL_HEIGHT).contains(&y)
+        {
+            if (10..194).contains(&x) {
+                return Some(Control::Protection);
+            }
+            if let Ok(offset) = usize::try_from(x - MODE_X)
+                && let Some((mode, _)) = PROTECTION_MODES.get(offset / MODE_WIDTH as usize)
+            {
+                return Some(Control::ProtectionMode(*mode));
+            }
+        }
         Some(match (x, y) {
             (346..=383, 0..=31) => Control::Open,
             (10..=193, 38..=62) => Control::Shroud,
@@ -513,7 +540,7 @@ impl Layout {
             (226..=373, 65..=89) => Control::Dropdown(Dropdown::Psychic),
             (10..=193, 92..=116) if self.actions.is_some() => Control::ForceOrders,
             (202..=373, 92..=116) if self.actions.is_some() => Control::BorrowUnits,
-            (202..=373, 119..=143) if self.actions.is_some_and(|actions| actions.borrowed > 0) => {
+            (202..=373, 146..=170) if self.actions.is_some_and(|actions| actions.borrowed > 0) => {
                 Control::ReturnAll
             }
             _ => Control::Background,
@@ -536,6 +563,7 @@ fn action_state(matched: &MatchState) -> Option<ActionState> {
         force_orders: sim.battlefield_assist_force(source),
         borrow_units: sim.battlefield_assist_borrow(source),
         borrowed: sim.battlefield_assist_loan_count(house),
+        protection: sim.battlefield_assist_protection(house),
     })
 }
 
@@ -779,7 +807,11 @@ fn activate(state: &mut AppState, control: Control) {
             assistant.changed();
             capture(state);
         }
-        Control::ForceOrders | Control::BorrowUnits | Control::ReturnAll => {
+        Control::ForceOrders
+        | Control::BorrowUnits
+        | Control::ReturnAll
+        | Control::Protection
+        | Control::ProtectionMode(_) => {
             if let Some(actions) = action_state(&state.match_state) {
                 let action = match control {
                     Control::ForceOrders => {
@@ -788,7 +820,15 @@ fn activate(state: &mut AppState, control: Control) {
                     Control::BorrowUnits => {
                         BattlefieldAssistAction::SetBorrow(!actions.borrow_units)
                     }
-                    _ if actions.borrowed > 0 => BattlefieldAssistAction::ReturnAll,
+                    Control::Protection => {
+                        BattlefieldAssistAction::SetProtectionEnabled(!actions.protection.enabled)
+                    }
+                    Control::ProtectionMode(mode) if mode != actions.protection.response => {
+                        BattlefieldAssistAction::SetProtectionResponse(mode)
+                    }
+                    Control::ReturnAll if actions.borrowed > 0 => {
+                        BattlefieldAssistAction::ReturnAll
+                    }
                     _ => return,
                 };
                 queue_battlefield_assist(state, [action]);
@@ -975,8 +1015,7 @@ fn panel_instances(
             let x = index as i32 * width;
             let height = layout.card_heights[index];
             let color = row.color.map(|value| f32::from(value) / 255.0);
-            rect([x, top, width, height], [0.036, 0.071, 0.061], 0.72);
-            rect([x, top, 2, height], color, 0.9);
+            panel_card(&mut rect, x, top, width, height, color);
             let (stats, power_range) = card_stats(row);
             let idle = tr("VERA:YuriIdle");
             let production = if row.production.is_empty() {
@@ -1063,21 +1102,19 @@ fn panel_instances(
         }
     }
     if !layout.open {
-        rect([0, 0, 126, TITLE], [0.09, 0.16, 0.13], 0.94);
-        rect([0, 0, 2, TITLE], ACCENT, 1.0);
-        label(&tr("VERA:YuriPanel"), 10, 7, 106, ACCENT);
+        panel_card(&mut rect, 0, 0, 126, TITLE, ACCENT);
+        label(&tr("VERA:YuriPanel"), 10, 7, 98, ACCENT);
+        label("+", 112, 7, 10, SUBTLE);
     } else {
         let menu_height = layout.menu_height();
-        rect([0, 0, WIDTH, menu_height], [0.036, 0.071, 0.061], 0.72);
-        rect([0, 0, WIDTH, TITLE], [0.09, 0.16, 0.13], 0.75);
-        rect([0, TITLE, WIDTH, 1], ACCENT, 0.8);
+        panel_card(&mut rect, 0, 0, WIDTH, menu_height, ACCENT);
         label(&tr("VERA:YuriPanel"), 10, 7, 290, ACCENT);
         label("×", 357, 7, 20, TEXT);
         for (x, y, width, active, key) in [
             (10, 38, 184, assistant.shroud_disabled, "VERA:YuriShroud"),
             (10, 65, 184, assistant.intel_open, "VERA:YuriIntel"),
         ] {
-            rect([x, y, width, 25], [0.11, 0.19, 0.16], 0.68);
+            rect([x, y, width, 25], CONTROL_FILL, 0.72);
             checkbox(&mut rect, x + 8, y + 6, active);
             label(&tr(key), x + 27, y + 4, 137, TEXT);
         }
@@ -1085,7 +1122,7 @@ fn panel_instances(
             (38, !assistant.markers_disabled, "VERA:YuriMarkers"),
             (65, host.enemy_actions_on(), "VERA:YuriPsychicDetection"),
         ] {
-            rect([202, y, 172, 25], [0.11, 0.19, 0.16], 0.68);
+            rect([202, y, 172, 25], CONTROL_FILL, 0.72);
             checkbox(&mut rect, 210, y + 6, active);
             label(&tr(key), 229, y + 4, 122, TEXT);
             label("v", 355, y + 4, 15, TEXT);
@@ -1095,19 +1132,60 @@ fn panel_instances(
                 (10, 184, actions.force_orders, "VERA:YuriForceOrders"),
                 (202, 172, actions.borrow_units, "VERA:YuriBorrowUnits"),
             ] {
-                rect([x, 92, width, 25], [0.11, 0.19, 0.16], 0.68);
+                rect([x, 92, width, 25], CONTROL_FILL, 0.72);
                 checkbox(&mut rect, x + 8, 98, active);
                 label(&tr(text), x + 27, 96, (width - 34) as u32, TEXT);
             }
+            rect(
+                [10, PROTECTION_ROW, 184, CONTROL_HEIGHT],
+                CONTROL_FILL,
+                0.72,
+            );
+            checkbox(
+                &mut rect,
+                18,
+                PROTECTION_ROW + 6,
+                actions.protection.enabled,
+            );
+            label(
+                &tr("VERA:YuriProtection"),
+                37,
+                PROTECTION_ROW + 4,
+                150,
+                TEXT,
+            );
+            for (index, (mode, key)) in PROTECTION_MODES.into_iter().enumerate() {
+                let x = MODE_X + index as i32 * MODE_WIDTH;
+                let selected = mode == actions.protection.response;
+                rect(
+                    [x, PROTECTION_ROW, MODE_WIDTH - 1, CONTROL_HEIGHT],
+                    CONTROL_FILL,
+                    0.72,
+                );
+                if selected {
+                    rect(
+                        [x, PROTECTION_ROW + CONTROL_HEIGHT - 2, MODE_WIDTH - 1, 2],
+                        ACCENT,
+                        0.9,
+                    );
+                }
+                label(
+                    &tr(key),
+                    x + 5,
+                    PROTECTION_ROW + 4,
+                    (MODE_WIDTH - 10) as u32,
+                    if selected { ACCENT } else { SUBTLE },
+                );
+            }
             let count =
                 tr("VERA:YuriBorrowedCount").replace("{count}", &actions.borrowed.to_string());
-            label(&count, 18, 123, 170, SUBTLE);
+            label(&count, 18, 150, 170, SUBTLE);
             let can_return = actions.borrowed > 0;
-            rect([202, 119, 172, 25], [0.11, 0.19, 0.16], 0.68);
+            rect([202, 146, 172, 25], CONTROL_FILL, 0.72);
             label(
                 &tr("VERA:YuriReturnAll"),
                 212,
-                123,
+                150,
                 152,
                 if can_return { ACCENT } else { SUBTLE },
             );
@@ -1151,6 +1229,18 @@ fn panel_instances(
     text.extend(queue_text);
     font.set_raster(restore);
     (fill, text)
+}
+
+fn panel_card(
+    rect: &mut impl FnMut([i32; 4], [f32; 3], f32),
+    x: i32,
+    y: i32,
+    width: i32,
+    height: i32,
+    accent: [f32; 3],
+) {
+    rect([x, y, width, height], CARD_FILL, 0.72);
+    rect([x, y, 2, height], accent, 0.9);
 }
 
 fn checkbox(rect: &mut impl FnMut([i32; 4], [f32; 3], f32), x: i32, y: i32, on: bool) {
@@ -1269,6 +1359,7 @@ mod tests {
             force_orders: false,
             borrow_units: false,
             borrowed: 1,
+            protection: PlayerProtection::default(),
         });
         let mut layout = Layout::new(
             [100, 60, 880, 540],
@@ -1304,9 +1395,20 @@ mod tests {
             Some(Control::BorrowUnits)
         );
         assert_eq!(
-            layout.hit(layout.raster().point([210.0, 130.0]), &players),
+            layout.hit(layout.raster().point([210.0, 157.0]), &players),
             Some(Control::ReturnAll)
         );
+        assert_eq!(
+            layout.hit(layout.raster().point([18.0, 130.0]), &players),
+            Some(Control::Protection)
+        );
+        for (index, (mode, _)) in PROTECTION_MODES.into_iter().enumerate() {
+            let x = MODE_X + MODE_WIDTH * index as i32 + 3;
+            assert_eq!(
+                layout.hit(layout.raster().point([x as f32, 130.0]), &players),
+                Some(Control::ProtectionMode(mode))
+            );
+        }
         assert_eq!(
             layout.hit(layout.raster().point([5.0, -75.0]), &players),
             Some(Control::IntelCard)

@@ -6,8 +6,10 @@ use std::hash::{Hash, Hasher};
 use crate::map::entities::EntityCategory;
 use crate::rules::overlay_types::OverlayTypeRegistry;
 use crate::rules::ruleset::RuleSet;
+use crate::sim::combat::TargetKind;
 use crate::sim::game_entity::GameEntity;
 use crate::sim::intern::InternedId;
+use crate::sim::mission::{MissionId, MissionType, authority::LiveReadyInputProvider};
 use crate::util::state_hasher::StateHasher;
 
 use super::{FrameEffects, Simulation};
@@ -19,7 +21,30 @@ pub enum BattlefieldAssistAction {
     ToggleUnit { id: u64, returning: bool },
     ToggleBuilding { id: u64, returning: bool },
     ReturnAll,
+    SetProtectionEnabled(bool),
+    SetProtectionResponse(ProtectionResponse),
 }
+
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize,
+)]
+pub enum ProtectionResponse {
+    #[default]
+    Stop,
+    Berserk,
+    Retreat,
+}
+
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize,
+)]
+pub struct PlayerProtection {
+    pub enabled: bool,
+    pub response: ProtectionResponse,
+}
+
+/// A single short Chaos Drone-style burst, in simulation frames.
+const PROTECTION_BERSERK_FRAMES: i32 = 90;
 
 #[derive(Clone, Copy)]
 pub(super) enum LoanTransfer {
@@ -33,13 +58,16 @@ struct Switches {
     borrow: bool,
 }
 
-#[derive(Debug, Clone, Default, Hash, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
 pub(crate) struct BattlefieldAssist {
     /// The current campaign or skirmish House enables its own controls.
     switches: BTreeMap<i8, Switches>,
     /// Borrower House -> stable object ID -> original House. Every ownership
     /// store and object retirement updates this table with its actual subject.
     loans: BTreeMap<InternedId, BTreeMap<u64, InternedId>>,
+    /// Stored in its own snapshot trailer so the original assist layout stays readable.
+    #[serde(skip)]
+    protection: BTreeMap<InternedId, PlayerProtection>,
 }
 
 impl BattlefieldAssist {
@@ -78,6 +106,268 @@ pub(super) fn battlefield_assist_mode(
 }
 
 impl Simulation {
+    pub fn battlefield_assist_protection(&self, house: InternedId) -> PlayerProtection {
+        self.session
+            .battlefield_assist
+            .protection
+            .get(&house)
+            .copied()
+            .unwrap_or_default()
+    }
+
+    pub(crate) fn battlefield_protection_for_save(
+        &self,
+    ) -> Option<&BTreeMap<InternedId, PlayerProtection>> {
+        let protection = &self.session.battlefield_assist.protection;
+        (!protection.is_empty()).then_some(protection)
+    }
+
+    pub(crate) fn restore_battlefield_protection(
+        &mut self,
+        mut protection: BTreeMap<InternedId, PlayerProtection>,
+    ) {
+        if self.battlefield_assist_mode() {
+            protection.retain(|house, settings| {
+                *settings != PlayerProtection::default()
+                    && self.houses.contains_key(house)
+                    && self.interner.try_resolve(*house).is_some()
+            });
+            self.session.battlefield_assist.protection = protection;
+        }
+    }
+
+    /// The currently played house owns protection in an offline match.
+    fn active_protection(&self) -> Option<(InternedId, ProtectionResponse)> {
+        if self.session.battlefield_assist.protection.is_empty() || !self.battlefield_assist_mode()
+        {
+            return None;
+        }
+        let house = self.session.current_house()?;
+        let settings = self.battlefield_assist_protection(house);
+        (settings.enabled
+            && self
+                .houses
+                .get(&house)
+                .is_some_and(|house| !house.is_defeated()))
+        .then_some((house, settings.response))
+    }
+
+    /// Team scripts install their attack missions directly. Catch those orders
+    /// before the unit acts on them. Guard/Hunt may acquire and fire in the same
+    /// turn, so the FireAt boundary also checks direct shots.
+    pub(super) fn protect_against_assigned_attack(
+        &mut self,
+        attacker: u64,
+        rules: &RuleSet,
+        registry: Option<&OverlayTypeRegistry>,
+        effects: &mut FrameEffects<'_>,
+    ) {
+        let Some((house, _)) = self.active_protection() else {
+            return;
+        };
+        let Some(actor) = self.substrate.entities.get(attacker) else {
+            return;
+        };
+        let combat_order = [actor.mission.current(), actor.mission.queued()]
+            .into_iter()
+            .any(|mission| {
+                matches!(
+                    mission.known(),
+                    Some(MissionType::Attack | MissionType::AttackMove)
+                )
+            });
+        if combat_order
+            && !self
+                .house_alliances
+                .is_allied(self.interner(), house, actor.owner())
+        {
+            self.protect_against_attack(
+                attacker,
+                actor.attack_target.target(),
+                rules,
+                registry,
+                effects,
+            );
+        }
+    }
+
+    /// Consume an attack on a live Techno belonging to the protected player.
+    /// Returns true when the caller should drop the original order or shot.
+    pub(crate) fn protect_against_attack(
+        &mut self,
+        attacker: u64,
+        target: Option<TargetKind>,
+        rules: &RuleSet,
+        registry: Option<&OverlayTypeRegistry>,
+        effects: &mut FrameEffects<'_>,
+    ) -> bool {
+        let Some((house, response)) = self.active_protection() else {
+            return false;
+        };
+        let Some(TargetKind::Entity(target)) = target else {
+            return false;
+        };
+        if target == attacker
+            || !self.substrate.entities.get(target).is_some_and(|entity| {
+                entity.owner() == house && live_assist_subject(entity) && !entity.in_limbo()
+            })
+            || !self
+                .substrate
+                .entities
+                .get(attacker)
+                .is_some_and(|entity| live_assist_subject(entity) && !entity.in_limbo())
+        {
+            return false;
+        }
+        match response {
+            ProtectionResponse::Stop => {
+                let _ = self.apply_stop_order(attacker, rules, registry, effects);
+            }
+            ProtectionResponse::Berserk => {
+                self.protection_berserk(attacker, rules, effects);
+            }
+            ProtectionResponse::Retreat => {
+                if let Some(cell) = self.protection_retreat_cell(attacker, rules) {
+                    self.leave_protection_attacker_team(attacker, true, rules, effects);
+                    self.move_protection_attacker(attacker, cell, rules, effects);
+                } else {
+                    let _ = self.apply_stop_order(attacker, rules, registry, effects);
+                }
+            }
+        }
+        // A native Stop may leave an order alone during a tethered action.
+        // Retire the intercepted target even then so the retained order
+        // cannot keep triggering protection on later object turns.
+        if self
+            .substrate
+            .entities
+            .get(attacker)
+            .is_some_and(|actor| actor.attack_target.target() == Some(TargetKind::Entity(target)))
+        {
+            let _ = self.assign_target_represented(attacker, None, rules, effects);
+        }
+        true
+    }
+
+    fn leave_protection_attacker_team(
+        &mut self,
+        attacker: u64,
+        no_idle: bool,
+        rules: &RuleSet,
+        effects: &mut FrameEffects<'_>,
+    ) {
+        crate::sim::team_script_vm::leave_team(
+            self.object_placement_scope_depth(),
+            &mut self.substrate.entities,
+            &mut self.substrate.call_follow_ups,
+            &self.session,
+            &mut self.team_script_vm,
+            &self.houses,
+            &mut self.trigger_runtime,
+            attacker,
+            no_idle,
+        );
+        self.apply_call_follow_ups(rules, effects);
+    }
+
+    fn protection_berserk(
+        &mut self,
+        attacker: u64,
+        rules: &RuleSet,
+        effects: &mut FrameEffects<'_>,
+    ) {
+        let Some(actor) = self.substrate.entities.get(attacker) else {
+            return;
+        };
+        let already_berserk = actor.berserk.is_active();
+        if !already_berserk {
+            // The Psychedelic receiver also leaves the team before setting its
+            // timer, then clears its target and queues Hunt.
+            self.leave_protection_attacker_team(attacker, false, rules, effects);
+            let Some(actor) = self.substrate.entities.get_mut(attacker) else {
+                return;
+            };
+            actor.berserk.start(PROTECTION_BERSERK_FRAMES);
+        }
+        let _ = self.assign_target_represented(attacker, None, rules, effects);
+        if !already_berserk {
+            let _ = self.mission_queue_exact(
+                attacker,
+                MissionId::from_known(MissionType::Hunt),
+                0,
+                self.session.binary_frame(),
+                &LiveReadyInputProvider { rules },
+            );
+        }
+    }
+
+    fn protection_retreat_cell(&self, attacker: u64, rules: &RuleSet) -> Option<(u16, u16)> {
+        use crate::rules::locomotor_type::SpeedType;
+        use crate::sim::find_nearby_cell::{
+            NearbyArgs, NearbyFootprint, PassabilityArgs, nearby_passable_cell,
+        };
+
+        let actor = self.substrate.entities.get(attacker)?;
+        if !actor.category().is_foot() {
+            return None;
+        }
+        let house = self.houses.get(&actor.owner())?;
+        let object = self.object_type(actor.type_ref(), rules)?;
+        let from = (actor.position.rx(), actor.position.ry());
+        let origin = house.base_center().unwrap_or(from);
+        let terrain = self.map.resolved_terrain.as_ref()?;
+        let required_zone_id = if object.speed_type == SpeedType::Winged {
+            None
+        } else {
+            self.map.zone_grid.as_ref().and_then(|zones| {
+                zones.get_zone_id_native(terrain, from, object.movement_zone, actor.on_bridge())
+            })
+        };
+        let mut buildings: Vec<_> = house
+            .base_projection()
+            .buildings()
+            .iter()
+            .filter_map(|&id| self.substrate.entities.get(id))
+            .filter(|building| {
+                building.owner() == actor.owner()
+                    && live_assist_subject(building)
+                    && !building.in_limbo()
+            })
+            .map(|building| (building.position.rx(), building.position.ry()))
+            .collect();
+        buildings.sort_by_key(|&(x, y)| x.abs_diff(origin.0) as u32 + y.abs_diff(origin.1) as u32);
+        buildings.into_iter().find_map(|anchor| {
+            let seed = (i32::from(anchor.0), i32::from(anchor.1));
+            let mut args = NearbyArgs::plain(
+                PassabilityArgs {
+                    speed_type: object.speed_type,
+                    required_zone_id,
+                    movement_zone: object.movement_zone,
+                    bridge_aware_zone: actor.on_bridge(),
+                },
+                NearbyFootprint::SINGLE,
+            );
+            args.check_occupancy = true;
+            args.target_cell = Some(seed);
+            nearby_passable_cell(
+                self.playfield_bounds(),
+                self.playfield_size_height(),
+                &self.substrate.occupancy,
+                &self.substrate.raw_cell_occupation,
+                &self.substrate.entities,
+                &self.terrain_objects,
+                self.map.zone_grid.as_ref(),
+                self.map.path_grid.as_deref(),
+                Some(terrain),
+                self.map.overlay_grid.as_ref(),
+                self.session.binary_frame(),
+                seed,
+                args,
+            )
+            .filter(|&(x, y)| x.abs_diff(anchor.0).max(y.abs_diff(anchor.1)) <= 5)
+        })
+    }
+
     pub(in crate::sim::world) fn battlefield_assist_mode(&self) -> bool {
         battlefield_assist_mode(&self.session)
     }
@@ -163,7 +453,7 @@ impl Simulation {
             .filter_map(|id| {
                 let entity = self.substrate.entities.get(id)?;
                 if (entity.category() == EntityCategory::Structure) != buildings
-                    || !live_loan_subject(entity)
+                    || !live_assist_subject(entity)
                     || entity.in_limbo()
                     || !loan_preserves_mind_control(entity)
                 {
@@ -217,13 +507,34 @@ impl Simulation {
                 }
                 was != on
             }
+            BattlefieldAssistAction::SetProtectionEnabled(_)
+            | BattlefieldAssistAction::SetProtectionResponse(_) => {
+                let old = self.battlefield_assist_protection(house);
+                let mut settings = old;
+                match action {
+                    BattlefieldAssistAction::SetProtectionEnabled(enabled) => {
+                        settings.enabled = enabled
+                    }
+                    BattlefieldAssistAction::SetProtectionResponse(response) => {
+                        settings.response = response
+                    }
+                    _ => unreachable!(),
+                }
+                let protection = &mut self.session.battlefield_assist.protection;
+                if settings == PlayerProtection::default() {
+                    protection.remove(&house);
+                } else {
+                    protection.insert(house, settings);
+                }
+                old != settings
+            }
             BattlefieldAssistAction::ToggleUnit { id, returning }
             | BattlefieldAssistAction::ToggleBuilding { id, returning } => {
                 if !self.battlefield_assist_borrow(source) {
                     return false;
                 }
                 let Some(entity) = self.substrate.entities.get(id).filter(|entity| {
-                    live_loan_subject(entity)
+                    live_assist_subject(entity)
                         && !entity.in_limbo()
                         && (entity.category() == EntityCategory::Structure)
                             == matches!(action, BattlefieldAssistAction::ToggleBuilding { .. })
@@ -303,7 +614,7 @@ impl Simulation {
             .substrate
             .entities
             .get(id)
-            .is_some_and(|entity| entity.owner() == borrower && live_loan_subject(entity))
+            .is_some_and(|entity| entity.owner() == borrower && live_assist_subject(entity))
         {
             self.session.battlefield_assist.forget_loan(borrower, id);
             return true;
@@ -346,7 +657,7 @@ impl Simulation {
                 LoanTransfer::Borrow => true,
                 LoanTransfer::Return { borrower } => {
                     entity.owner() == borrower
-                        && live_loan_subject(entity)
+                        && live_assist_subject(entity)
                         && self
                             .session
                             .battlefield_assist
@@ -373,7 +684,7 @@ impl Simulation {
                 .substrate
                 .entities
                 .get(id)
-                .is_some_and(live_loan_subject)
+                .is_some_and(live_assist_subject)
         {
             self.session
                 .battlefield_assist
@@ -403,7 +714,7 @@ impl Simulation {
                 .substrate
                 .entities
                 .get(destination)
-                .is_some_and(|entity| entity.owner() == borrower && live_loan_subject(entity))
+                .is_some_and(|entity| entity.owner() == borrower && live_assist_subject(entity))
             && let Some(loans) = self.session.battlefield_assist.loans.get_mut(&borrower)
             && let Some(original) = loans.remove(&source)
         {
@@ -436,7 +747,7 @@ impl Simulation {
                     && self.houses.contains_key(original)
                     && self.interner.try_resolve(*original).is_some()
                     && self.substrate.entities.get(id).is_some_and(|entity| {
-                        entity.owner() == *borrower && live_loan_subject(entity)
+                        entity.owner() == *borrower && live_assist_subject(entity)
                     })
             });
             !loans.is_empty()
@@ -472,15 +783,26 @@ impl Simulation {
     }
 
     pub(crate) fn battlefield_assist_digest(&self) -> Option<u64> {
-        let assist = self.battlefield_assist_state_for_save()?;
+        let controls = self.battlefield_assist_state_for_save();
+        let protection = self.battlefield_protection_for_save();
+        if controls.is_none() && protection.is_none() {
+            return None;
+        }
         let mut hasher = StateHasher::new();
-        b"battlefield-assist-v1".hash(&mut hasher);
-        assist.hash(&mut hasher);
+        if let Some(assist) = controls {
+            b"battlefield-assist-v1".hash(&mut hasher);
+            assist.switches.hash(&mut hasher);
+            assist.loans.hash(&mut hasher);
+        }
+        if let Some(protection) = protection {
+            b"battlefield-assist-protection-v1".hash(&mut hasher);
+            protection.hash(&mut hasher);
+        }
         Some(hasher.finish())
     }
 }
 
-fn live_loan_subject(entity: &GameEntity) -> bool {
+fn live_assist_subject(entity: &GameEntity) -> bool {
     entity.is_object_alive()
         && entity.is_alive()
         && !entity.crash.is_crashing()
@@ -540,6 +862,186 @@ mod tests {
             &mut FrameEffects::default(),
         )
         .is_ok()
+    }
+
+    fn issue_attack(sim: &mut Simulation, rules: &RuleSet, attacker: u64, target: u64) -> bool {
+        let local = sim.session.current_house().unwrap();
+        let record = sim
+            .encode_megamission_record(
+                local,
+                &Command::Attack {
+                    attacker_id: attacker,
+                    target_id: target,
+                },
+            )
+            .unwrap();
+        sim.apply_command_with_overlays(
+            crate::sim::command::CommandSender::Player(Some(record.house_id())),
+            "Local",
+            &Command::SynchronizedRecord { record },
+            rules,
+            Some(rules.overlay_registry()),
+            &mut FrameEffects::default(),
+        )
+        .is_ok()
+    }
+
+    #[test]
+    fn protection_starts_off_and_only_intercepts_attacks_on_the_players_objects() {
+        let (mut sim, rules, [local, _, _]) = scenario();
+        let attacker = sim
+            .spawn_object("TANK", "Enemy", 10, 10, 0, &rules)
+            .unwrap();
+        let ally = sim
+            .spawn_object("TANK", "Rival", 13, 10, 0, &rules)
+            .unwrap();
+        let unit = sim
+            .spawn_object("TANK", "Local", 11, 10, 0, &rules)
+            .unwrap();
+        let building = sim
+            .spawn_object("PLANT", "Local", 12, 10, 0, &rules)
+            .unwrap();
+
+        assert_eq!(
+            sim.battlefield_assist_protection(local),
+            PlayerProtection::default()
+        );
+        assert!(issue_attack(&mut sim, &rules, attacker, unit));
+        assert!(apply(
+            &mut sim,
+            &rules,
+            BattlefieldAssistAction::SetProtectionEnabled(true)
+        ));
+        for victim in [unit, building] {
+            assert!(!issue_attack(&mut sim, &rules, attacker, victim));
+            assert_eq!(
+                sim.entities().get(attacker).unwrap().attack_target.target(),
+                None
+            );
+        }
+        assert!(issue_attack(&mut sim, &rules, attacker, ally));
+        assert_eq!(
+            sim.entities().get(attacker).unwrap().attack_target.target(),
+            Some(TargetKind::Entity(ally)),
+        );
+    }
+
+    #[test]
+    fn protection_berserk_queues_hunt_and_does_not_restart_an_active_timer() {
+        let (mut sim, rules, _) = scenario();
+        let attacker = sim
+            .spawn_object("TANK", "Enemy", 10, 10, 0, &rules)
+            .unwrap();
+        let target = sim
+            .spawn_object("TANK", "Local", 11, 10, 0, &rules)
+            .unwrap();
+        assert!(apply(
+            &mut sim,
+            &rules,
+            BattlefieldAssistAction::SetProtectionEnabled(true)
+        ));
+        assert!(apply(
+            &mut sim,
+            &rules,
+            BattlefieldAssistAction::SetProtectionResponse(ProtectionResponse::Berserk),
+        ));
+
+        assert!(!issue_attack(&mut sim, &rules, attacker, target));
+        let actor = sim.substrate.entities.get_mut(attacker).unwrap();
+        assert_eq!(actor.mission.queued().known(), Some(MissionType::Hunt));
+        assert_eq!(actor.berserk.timer(), PROTECTION_BERSERK_FRAMES);
+        actor.berserk.count_down();
+        assert!(!issue_attack(&mut sim, &rules, attacker, target));
+        assert_eq!(
+            sim.entities().get(attacker).unwrap().berserk.timer(),
+            PROTECTION_BERSERK_FRAMES - 1
+        );
+    }
+
+    #[test]
+    fn protection_retreat_issues_a_move_beside_the_attackers_own_building() {
+        use crate::sim::components::NavTargetRef;
+
+        let (mut sim, _, _) = scenario();
+        let rules = RuleSet::from_ini(&crate::sim::arena_fixture::clear_ground_ini(
+            "[VehicleTypes]\n0=TANK\n[TANK]\nStrength=100\nSpeed=6\n\
+             Locomotor={4A582741-9839-11D1-B709-00A024DDAFD1}\n\
+             [BuildingTypes]\n0=PLANT\n[PLANT]\nStrength=200\nFoundation=1x1\n",
+        ))
+        .unwrap();
+        crate::sim::arena_fixture::flat_ground(&mut sim, &rules);
+        let actor = sim
+            .spawn_object("TANK", "Enemy", 10, 10, 0, &rules)
+            .unwrap();
+        let unit = sim
+            .spawn_object("TANK", "Local", 11, 10, 0, &rules)
+            .unwrap();
+        sim.spawn_object("PLANT", "Enemy", 19, 19, 0, &rules)
+            .unwrap();
+        assert!(apply(
+            &mut sim,
+            &rules,
+            BattlefieldAssistAction::SetProtectionEnabled(true)
+        ));
+        assert!(apply(
+            &mut sim,
+            &rules,
+            BattlefieldAssistAction::SetProtectionResponse(ProtectionResponse::Retreat),
+        ));
+
+        assert!(!issue_attack(&mut sim, &rules, actor, unit));
+        let attacker = sim.entities().get(actor).unwrap();
+        assert_eq!(attacker.attack_target.target(), None);
+        assert_eq!(attacker.mission.queued().known(), Some(MissionType::Move));
+        let Some(NavTargetRef::Cell { rx, ry }) = attacker.navigation.nav_com() else {
+            panic!("expected a retreat destination");
+        };
+        let distance = rx.abs_diff(19).max(ry.abs_diff(19));
+        assert!((1..=5).contains(&distance), "retreat cell {:?}", (rx, ry));
+    }
+
+    #[test]
+    fn protection_retreat_without_a_live_base_stops_and_ignores_stale_base_center() {
+        let (mut sim, rules, [local, enemy, _]) = scenario();
+        crate::sim::arena_fixture::flat_ground(&mut sim, &rules);
+        let actor = sim
+            .spawn_object("TANK", "Enemy", 10, 10, 0, &rules)
+            .unwrap();
+        let unit = sim
+            .spawn_object("TANK", "Local", 11, 10, 0, &rules)
+            .unwrap();
+        sim.houses
+            .get_mut(&enemy)
+            .unwrap()
+            .set_base_center((20, 20));
+        assert!(issue_attack(&mut sim, &rules, actor, unit));
+        assert!(apply(
+            &mut sim,
+            &rules,
+            BattlefieldAssistAction::SetProtectionEnabled(true)
+        ));
+        assert!(apply(
+            &mut sim,
+            &rules,
+            BattlefieldAssistAction::SetProtectionResponse(ProtectionResponse::Retreat),
+        ));
+
+        assert!(!issue_attack(&mut sim, &rules, actor, unit));
+        let attacker = sim.entities().get(actor).unwrap();
+        assert_eq!(attacker.attack_target.target(), None);
+        assert_ne!(attacker.mission.queued().known(), Some(MissionType::Move));
+
+        let save = GameSnapshot::save(&sim, 0, 0, "Player protection", 0);
+        let restored = GameSnapshot::load(&save)
+            .unwrap()
+            .into_simulation_for_test();
+        assert_eq!(
+            restored.battlefield_assist_protection(local),
+            PlayerProtection {
+                enabled: true,
+                response: ProtectionResponse::Retreat
+            },
+        );
     }
 
     #[test]

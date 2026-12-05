@@ -1909,6 +1909,17 @@ pub(super) fn emit_admitted_fire(
     overlay_registry: Option<&OverlayTypeRegistry>,
     effects: &mut FrameEffects<'_>,
 ) -> Option<u64> {
+    if shot.selected.weapon.damage >= 0
+        && world.protect_against_attack(
+            shot.snap.stable_id,
+            Some(shot.snap.target),
+            rules,
+            overlay_registry,
+            effects,
+        )
+    {
+        return None;
+    }
     // Infantry51DF70 clears68D for every direct FireAt caller, including
     // Guard521432 and a launch subsequently refused by Techno6FDD50.
     if shot.snap.category == EntityCategory::Infantry
