@@ -3145,6 +3145,19 @@ impl Simulation {
                 return Ok(BuildingEntryResult::default());
             }
         };
+        if self.protect_against_building_entry(
+            engineer_id,
+            building_id,
+            MissionType::Capture,
+            rules,
+            registry,
+            frame_effects,
+        ) {
+            return Ok(BuildingEntryResult {
+                return_before_foot: true,
+                ..Default::default()
+            });
+        }
         //519B3E..519B53 raises the BUILDING attachment with this Infantry
         //as actor, before the Engineer type gate. Synchronous actions may
         //change either object; reload the Infantry after returning.

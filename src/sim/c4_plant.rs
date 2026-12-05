@@ -345,6 +345,19 @@ impl Simulation {
         else {
             return self.infantry_per_cell_c4_cell(id, rules, registry, effects);
         };
+        if self.protect_against_building_entry(
+            id,
+            building,
+            MissionType::Sabotage,
+            rules,
+            registry,
+            effects,
+        ) {
+            return Ok(C4Arrival {
+                returns: true,
+                bridge_state_changed: false,
+            });
+        }
         // 0x0051A507..0x0051A51C: the building's Tag hears event 1 with the
         // planter as actor on every arrival, before the refusals below.
         // Synchronous actions may change either object; both are reloaded.

@@ -2260,6 +2260,16 @@ impl Simulation {
             building,
             id,
         ) {
+            if self.protect_against_building_entry(
+                id,
+                building,
+                MissionType::Capture,
+                rules,
+                registry,
+                effects,
+            ) {
+                return Ok(true);
+            }
             let context = UninitContext::new(rules).with_effects(effects);
             self.dispatch_object_tag_event(building, 1, Some(id), None, context);
             crate::sim::passenger::add_garrison_occupant(

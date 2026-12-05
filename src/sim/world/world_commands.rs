@@ -2821,15 +2821,15 @@ impl Simulation {
         {
             return MegaMissionExecution::RepeatedEnter;
         }
-        if matches!(mission, MissionType::Attack | MissionType::AttackMove)
-            && self.protect_against_attack(
-                entity_id,
-                target,
-                rules,
-                Some(rules.overlay_registry()),
-                frame_effects,
-            )
-        {
+        if self.protect_against_order(
+            entity_id,
+            mission,
+            target,
+            destination,
+            rules,
+            Some(rules.overlay_registry()),
+            frame_effects,
+        ) {
             return MegaMissionExecution::Protected;
         }
         // Assign_Target_Command reads the event tokens only for mission 29.

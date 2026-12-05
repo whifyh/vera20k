@@ -1,12 +1,13 @@
 //! Offline Battlefield Assist switches and temporary ownership records.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::hash::{Hash, Hasher};
 
 use crate::map::entities::EntityCategory;
 use crate::rules::overlay_types::OverlayTypeRegistry;
 use crate::rules::ruleset::RuleSet;
 use crate::sim::combat::TargetKind;
+use crate::sim::components::NavTargetRef;
 use crate::sim::game_entity::GameEntity;
 use crate::sim::intern::InternedId;
 use crate::sim::mission::{MissionId, MissionType, authority::LiveReadyInputProvider};
@@ -68,6 +69,10 @@ pub(crate) struct BattlefieldAssist {
     /// Stored in its own snapshot trailer so the original assist layout stays readable.
     #[serde(skip)]
     protection: BTreeMap<InternedId, PlayerProtection>,
+    /// Open-topped riders take separate Logic turns during one volley. Only
+    /// the first interception in the frame retasks their shared carrier.
+    #[serde(skip)]
+    carrier_reactions: (u32, BTreeSet<u64>),
 }
 
 impl BattlefieldAssist {
@@ -155,7 +160,7 @@ impl Simulation {
     /// Team scripts install their attack missions directly. Catch those orders
     /// before the unit acts on them. Guard/Hunt may acquire and fire in the same
     /// turn, so the FireAt boundary also checks direct shots.
-    pub(super) fn protect_against_assigned_attack(
+    pub(super) fn protect_against_assigned_order(
         &mut self,
         attacker: u64,
         rules: &RuleSet,
@@ -168,27 +173,104 @@ impl Simulation {
         let Some(actor) = self.substrate.entities.get(attacker) else {
             return;
         };
-        let combat_order = [actor.mission.current(), actor.mission.queued()]
-            .into_iter()
-            .any(|mission| {
-                matches!(
-                    mission.known(),
-                    Some(MissionType::Attack | MissionType::AttackMove)
-                )
-            });
-        if combat_order
-            && !self
-                .house_alliances
-                .is_allied(self.interner(), house, actor.owner())
+        if self
+            .house_alliances
+            .is_allied(self.interner(), house, actor.owner())
         {
-            self.protect_against_attack(
-                attacker,
-                actor.attack_target.target(),
-                rules,
-                registry,
-                effects,
-            );
+            return;
         }
+        let target = actor.attack_target.target();
+        let destination = actor.navigation.nav_com().map(Into::into);
+        for mission in [actor.mission.current(), actor.mission.queued()] {
+            if let Some(mission) = mission.known()
+                && self.protect_against_order(
+                    attacker,
+                    mission,
+                    target,
+                    destination,
+                    rules,
+                    registry,
+                    effects,
+                )
+            {
+                break;
+            }
+        }
+    }
+
+    pub(super) fn protect_against_order(
+        &mut self,
+        attacker: u64,
+        mission: MissionType,
+        target: Option<TargetKind>,
+        destination: Option<TargetKind>,
+        rules: &RuleSet,
+        registry: Option<&OverlayTypeRegistry>,
+        effects: &mut FrameEffects<'_>,
+    ) -> bool {
+        match mission {
+            MissionType::Attack | MissionType::AttackMove => {
+                self.protect_against_attack(attacker, target, rules, registry, effects)
+            }
+            MissionType::Capture | MissionType::Sabotage => destination
+                .and_then(TargetKind::object_id)
+                .or_else(|| target.and_then(TargetKind::object_id))
+                .is_some_and(|building| {
+                    self.protect_against_building_entry(
+                        attacker, building, mission, rules, registry, effects,
+                    )
+                }),
+            _ => false,
+        }
+    }
+
+    /// Catch an infantry building entry before its side effects. Capture is
+    /// also used for allied engineers' repairs, while a Sabotage order can
+    /// plant its charge even on an allied building.
+    pub(crate) fn protect_against_building_entry(
+        &mut self,
+        attacker: u64,
+        building: u64,
+        mission: MissionType,
+        rules: &RuleSet,
+        registry: Option<&OverlayTypeRegistry>,
+        effects: &mut FrameEffects<'_>,
+    ) -> bool {
+        let Some((house, _)) = self.active_protection() else {
+            return false;
+        };
+        if !self.substrate.entities.get(building).is_some_and(|entity| {
+            entity.category() == EntityCategory::Structure && entity.owner() == house
+        }) || !self.substrate.entities.get(attacker).is_some_and(|actor| {
+            actor.category() == EntityCategory::Infantry
+                && !actor.in_limbo()
+                && (mission == MissionType::Sabotage
+                    || !self
+                        .house_alliances
+                        .is_allied(self.interner(), actor.owner(), house))
+        }) {
+            return false;
+        }
+        if !self.protect_against_attack(
+            attacker,
+            Some(TargetKind::Entity(building)),
+            rules,
+            registry,
+            effects,
+        ) {
+            return false;
+        }
+        // In particular, Berserk clears TarCom but can retain the Walk
+        // destination. Cancel a retained entry without clearing a retreat.
+        if self
+            .substrate
+            .entities
+            .get(attacker)
+            .is_some_and(|actor| actor.navigation.nav_com() == Some(NavTargetRef::object(building)))
+        {
+            let _ = self.assign_destination_represented(attacker, None, rules, effects);
+        }
+        true
     }
 
     /// Consume an attack on a live Techno belonging to the protected player.
@@ -207,18 +289,82 @@ impl Simulation {
         let Some(TargetKind::Entity(target)) = target else {
             return false;
         };
-        if target == attacker
-            || !self.substrate.entities.get(target).is_some_and(|entity| {
-                entity.owner() == house && live_assist_subject(entity) && !entity.in_limbo()
-            })
-            || !self
-                .substrate
-                .entities
-                .get(attacker)
-                .is_some_and(|entity| live_assist_subject(entity) && !entity.in_limbo())
+        if !self.substrate.entities.get(target).is_some_and(|entity| {
+            entity.owner() == house && live_assist_subject(entity) && !entity.in_limbo()
+        }) || attacker == target
         {
             return false;
         }
+        let Some(shooter) = self
+            .substrate
+            .entities
+            .get(attacker)
+            .filter(|entity| live_assist_subject(entity))
+        else {
+            return false;
+        };
+        let transport = shooter.passenger_role().open_transport_id();
+        let actor = transport.unwrap_or(attacker);
+        let Some(executor) = self
+            .substrate
+            .entities
+            .get(actor)
+            .filter(|entity| live_assist_subject(entity) && !entity.in_limbo())
+        else {
+            return false;
+        };
+        let riders = executor
+            .passenger_role()
+            .cargo()
+            .map(|cargo| cargo.passengers())
+            .filter(|riders| {
+                !riders.is_empty()
+                    && self
+                        .object_type(executor.type_ref(), rules)
+                        .is_some_and(|kind| kind.open_topped)
+            });
+        if transport.is_some() && riders.is_none_or(|riders| !riders.contains(&attacker)) {
+            return false;
+        }
+        let riders = riders.map(<[u64]>::to_vec);
+        if riders.is_some() {
+            let frame = self.session.binary_frame();
+            let (last_frame, reacted) = &mut self.session.battlefield_assist.carrier_reactions;
+            if *last_frame != frame {
+                *last_frame = frame;
+                reacted.clear();
+            }
+            if !reacted.insert(actor) {
+                self.clear_intercepted_target(attacker, target, rules, effects);
+                return true;
+            }
+        }
+        self.apply_protection_response(actor, target, response, rules, registry, effects);
+        for rider in riders.into_iter().flatten() {
+            if let Some(victim) = self
+                .substrate
+                .entities
+                .get(rider)
+                .filter(|entity| entity.passenger_role().open_transport_id() == Some(actor))
+                .and_then(|entity| entity.attack_target.target())
+                .and_then(TargetKind::object_id)
+                .filter(|&victim| self.substrate.entities.owner_of(victim) == Some(house))
+            {
+                self.clear_intercepted_target(rider, victim, rules, effects);
+            }
+        }
+        true
+    }
+
+    fn apply_protection_response(
+        &mut self,
+        attacker: u64,
+        target: u64,
+        response: ProtectionResponse,
+        rules: &RuleSet,
+        registry: Option<&OverlayTypeRegistry>,
+        effects: &mut FrameEffects<'_>,
+    ) {
         match response {
             ProtectionResponse::Stop => {
                 let _ = self.apply_stop_order(attacker, rules, registry, effects);
@@ -238,6 +384,16 @@ impl Simulation {
         // A native Stop may leave an order alone during a tethered action.
         // Retire the intercepted target even then so the retained order
         // cannot keep triggering protection on later object turns.
+        self.clear_intercepted_target(attacker, target, rules, effects);
+    }
+
+    fn clear_intercepted_target(
+        &mut self,
+        attacker: u64,
+        target: u64,
+        rules: &RuleSet,
+        effects: &mut FrameEffects<'_>,
+    ) {
         if self
             .substrate
             .entities
@@ -246,7 +402,6 @@ impl Simulation {
         {
             let _ = self.assign_target_represented(attacker, None, rules, effects);
         }
-        true
     }
 
     fn leave_protection_attacker_team(
@@ -865,16 +1020,19 @@ mod tests {
     }
 
     fn issue_attack(sim: &mut Simulation, rules: &RuleSet, attacker: u64, target: u64) -> bool {
+        issue_order(
+            sim,
+            rules,
+            Command::Attack {
+                attacker_id: attacker,
+                target_id: target,
+            },
+        )
+    }
+
+    fn issue_order(sim: &mut Simulation, rules: &RuleSet, command: Command) -> bool {
         let local = sim.session.current_house().unwrap();
-        let record = sim
-            .encode_megamission_record(
-                local,
-                &Command::Attack {
-                    attacker_id: attacker,
-                    target_id: target,
-                },
-            )
-            .unwrap();
+        let record = sim.encode_megamission_record(local, &command).unwrap();
         sim.apply_command_with_overlays(
             crate::sim::command::CommandSender::Player(Some(record.house_id())),
             "Local",
@@ -884,6 +1042,258 @@ mod tests {
             &mut FrameEffects::default(),
         )
         .is_ok()
+    }
+
+    fn protection_scene() -> (Simulation, RuleSet, InternedId) {
+        let (mut sim, _, [local, _, _]) = scenario();
+        let rules = RuleSet::from_ini(&crate::sim::arena_fixture::clear_ground_ini(
+            "[VehicleTypes]\n0=FORTRESS\n[FORTRESS]\nStrength=300\nSpeed=6\n\
+             Passengers=5\nOpenTopped=yes\nLocomotor={4A582741-9839-11D1-B709-00A024DDAFD1}\n\
+             [InfantryTypes]\n0=RIDER\n1=ENGINEER\n2=SPY\n3=SABOTEUR\n\
+             [RIDER]\nStrength=100\nSpeed=4\nPrimary=Rifle\n\
+             [ENGINEER]\nStrength=100\nSpeed=4\nEngineer=yes\n\
+             [SPY]\nStrength=100\nSpeed=4\nAgent=yes\nInfiltrate=yes\n\
+             [SABOTEUR]\nStrength=100\nSpeed=4\nC4=yes\n\
+             [Rifle]\nDamage=20\nRange=6\nROF=20\nProjectile=TestBullet\nWarhead=SA\nSpeed=20\n\
+             [TestBullet]\nImage=none\n\
+             [Warheads]\n0=SA\n[SA]\nVerses=100%,100%,100%,100%,100%,100%,100%,100%,100%,100%,100%\n\
+             [BuildingTypes]\n0=PLANT\n[PLANT]\nStrength=200\nFoundation=1x1\n\
+             Capturable=yes\nSpyable=yes\n",
+        ))
+        .unwrap();
+        crate::sim::arena_fixture::flat_ground(&mut sim, &rules);
+        (sim, rules, local)
+    }
+
+    #[test]
+    fn protection_open_topped_shots_retask_the_carrier_once_per_frame() {
+        use crate::sim::combat::world_fire::FireVisit;
+        use crate::sim::passenger::{BoardingArm, board_passenger};
+
+        for response in [
+            ProtectionResponse::Stop,
+            ProtectionResponse::Berserk,
+            ProtectionResponse::Retreat,
+        ] {
+            let (mut sim, rules, _) = protection_scene();
+            let carrier = sim
+                .spawn_object("FORTRESS", "Enemy", 10, 10, 0, &rules)
+                .unwrap();
+            let victim = sim
+                .spawn_object("PLANT", "Local", 13, 10, 0, &rules)
+                .unwrap();
+            sim.spawn_object("PLANT", "Enemy", 19, 19, 0, &rules)
+                .unwrap();
+            let riders = [10, 11].map(|y| {
+                let rider = sim
+                    .spawn_object("RIDER", "Enemy", 11, y, 0, &rules)
+                    .unwrap();
+                assert!(board_passenger(
+                    &mut sim,
+                    &rules,
+                    rider,
+                    carrier,
+                    BoardingArm::InfantryTransport,
+                    None,
+                    &mut FrameEffects::default(),
+                ));
+                rider
+            });
+            assert!(apply(
+                &mut sim,
+                &rules,
+                BattlefieldAssistAction::SetProtectionEnabled(true)
+            ));
+            if response != ProtectionResponse::Stop {
+                assert!(apply(
+                    &mut sim,
+                    &rules,
+                    BattlefieldAssistAction::SetProtectionResponse(response)
+                ));
+            }
+            let target = TargetKind::Entity(victim);
+            let fire = |sim: &mut Simulation, id| {
+                sim.commit_fire_visit(
+                    FireVisit::Direct {
+                        id,
+                        target,
+                        weapon_index: 0,
+                    },
+                    &rules,
+                    None,
+                    &mut FrameEffects::default(),
+                );
+            };
+            let detour = Some(NavTargetRef::cell(8, 8));
+            sim.substrate
+                .entities
+                .get_mut(carrier)
+                .unwrap()
+                .navigation
+                .set_nav_com_for_test(detour);
+            for id in riders {
+                let rider = sim.substrate.entities.get_mut(id).unwrap();
+                assert!(rider.in_limbo());
+                assert_eq!(rider.passenger_role().open_transport_id(), Some(carrier));
+                rider.attack_target.set_for_test(Some(target));
+            }
+            fire(&mut sim, riders[0]);
+            let vehicle = sim.entities().get(carrier).unwrap();
+            match response {
+                ProtectionResponse::Stop => assert_eq!(vehicle.navigation.nav_com(), None),
+                ProtectionResponse::Berserk => assert!(vehicle.berserk.is_active()),
+                ProtectionResponse::Retreat => {
+                    assert_eq!(vehicle.mission.queued().known(), Some(MissionType::Move));
+                    let Some(NavTargetRef::Cell { rx, ry }) = vehicle.navigation.nav_com() else {
+                        panic!("carrier must move to a retreat cell");
+                    };
+                    assert!((1..=5).contains(&rx.abs_diff(19).max(ry.abs_diff(19))));
+                }
+            }
+            assert!(riders.into_iter().all(|id| {
+                let rider = sim.entities().get(id).unwrap();
+                rider.attack_target.target().is_none()
+                    && !rider.berserk.is_active()
+                    && rider.passenger_role().open_transport_id() == Some(carrier)
+            }));
+            // A second FireAt may already have been aimed. Its shot stays
+            // blocked, and an unrelated carrier order does not get replaced.
+            sim.substrate
+                .entities
+                .get_mut(carrier)
+                .unwrap()
+                .navigation
+                .set_nav_com_for_test(detour);
+            fire(&mut sim, riders[1]);
+            assert_eq!(
+                sim.entities().get(carrier).unwrap().navigation.nav_com(),
+                detour
+            );
+            assert_eq!(sim.projectiles.len(), 0);
+        }
+    }
+
+    #[test]
+    fn protection_refuses_hostile_capture_and_sabotage_orders_but_allows_repair() {
+        let (mut sim, rules, _) = protection_scene();
+        let building = sim
+            .spawn_object("PLANT", "Local", 13, 10, 0, &rules)
+            .unwrap();
+        let friendly = sim
+            .spawn_object("ENGINEER", "Local", 10, 9, 0, &rules)
+            .unwrap();
+        sim.substrate
+            .entities
+            .get_mut(building)
+            .unwrap()
+            .health
+            .set_for_test(100);
+        assert!(apply(
+            &mut sim,
+            &rules,
+            BattlefieldAssistAction::SetProtectionEnabled(true)
+        ));
+        for (kind, y) in [("ENGINEER", 10), ("SPY", 11), ("SABOTEUR", 12)] {
+            let actor = sim.spawn_object(kind, "Enemy", 10, y, 0, &rules).unwrap();
+            let command = if kind == "SABOTEUR" {
+                Command::PlantC4 {
+                    attacker_id: actor,
+                    target_building_id: building,
+                }
+            } else {
+                Command::CaptureBuilding {
+                    engineer_id: actor,
+                    target_building_id: building,
+                }
+            };
+            assert!(!issue_order(&mut sim, &rules, command), "{kind}");
+            assert_eq!(
+                sim.entities().get(actor).unwrap().navigation.nav_com(),
+                None
+            );
+        }
+        assert!(issue_order(
+            &mut sim,
+            &rules,
+            Command::CaptureBuilding {
+                engineer_id: friendly,
+                target_building_id: building,
+            }
+        ));
+        assert_eq!(
+            sim.entities().get(friendly).unwrap().navigation.nav_com(),
+            Some(NavTargetRef::object(building))
+        );
+    }
+
+    #[test]
+    fn protection_blocks_preexisting_capture_infiltration_and_c4_on_arrival() {
+        use crate::sim::components::DriveCoord;
+
+        for (kind, mission) in [
+            ("ENGINEER", MissionType::Capture),
+            ("SPY", MissionType::Capture),
+            ("SABOTEUR", MissionType::Sabotage),
+        ] {
+            let (mut sim, rules, local) = protection_scene();
+            let building = sim
+                .spawn_object("PLANT", "Local", 13, 10, 0, &rules)
+                .unwrap();
+            let actor = sim.spawn_object(kind, "Enemy", 10, 10, 0, &rules).unwrap();
+            sim.substrate
+                .mission_assign_exact(actor, MissionId::from_known(mission), 0)
+                .unwrap();
+            sim.substrate
+                .entities
+                .get_mut(actor)
+                .unwrap()
+                .navigation
+                .set_nav_com_for_test(Some(NavTargetRef::object(building)));
+            sim.foot_set_location_marked(
+                actor,
+                DriveCoord {
+                    x: 13 * 256 + 128,
+                    y: 10 * 256 + 128,
+                    z: 0,
+                },
+                &rules,
+                None,
+            );
+            assert!(apply(
+                &mut sim,
+                &rules,
+                BattlefieldAssistAction::SetProtectionEnabled(true)
+            ));
+            assert!(apply(
+                &mut sim,
+                &rules,
+                BattlefieldAssistAction::SetProtectionResponse(ProtectionResponse::Berserk)
+            ));
+            if mission == MissionType::Sabotage {
+                assert!(
+                    sim.infantry_per_cell_c4(actor, &rules, None, &mut FrameEffects::default())
+                        .unwrap()
+                        .returns
+                );
+            } else {
+                assert!(
+                    sim.infantry_per_cell_building_entry(
+                        actor,
+                        &rules,
+                        None,
+                        &mut FrameEffects::default()
+                    )
+                    .unwrap()
+                    .return_before_foot
+                );
+            }
+            let actor = sim.entities().get(actor).unwrap();
+            assert!(actor.berserk.is_active(), "{kind}");
+            assert_eq!(actor.navigation.nav_com(), None);
+            let building = sim.entities().get(building).unwrap();
+            assert_eq!(building.owner(), local);
+            assert!(building.building.pending_c4_detonation.pending().is_none());
+        }
     }
 
     #[test]

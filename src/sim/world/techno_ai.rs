@@ -1069,7 +1069,7 @@ impl Simulation {
             }
         }
 
-        self.protect_against_assigned_attack(id, rules, ctx.overlay_registry, &mut ctx.effects);
+        self.protect_against_assigned_order(id, rules, ctx.overlay_registry, &mut ctx.effects);
 
         // Building43FB20 samples its operational edge before delayed Health0
         // cleanup. A live dying-animation diversion must not skip that edge.
