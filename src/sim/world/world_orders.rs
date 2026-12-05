@@ -53,7 +53,7 @@ pub struct ControlProjection<'a> {
     houses: &'a Houses,
     source: Option<(i8, InternedId)>,
     force_orders: bool,
-    borrow_selection: bool,
+    assist_band_selection: bool,
 }
 
 impl<'a> ControlProjection<'a> {
@@ -64,7 +64,7 @@ impl<'a> ControlProjection<'a> {
             houses,
             source: None,
             force_orders: false,
-            borrow_selection: false,
+            assist_band_selection: false,
         }
     }
 
@@ -200,11 +200,11 @@ impl<'a> ControlProjection<'a> {
     }
 
     pub fn assist_selects_foreign(&self) -> bool {
-        self.force_orders || self.borrow_selection
+        self.force_orders || self.assist_band_selection
     }
 
     pub fn can_select_for_band(&self, owner: InternedId) -> bool {
-        self.borrow_selection || self.can_order(owner)
+        self.assist_band_selection || self.can_order(owner)
     }
 
     fn can_order_as_native_owner(&self, owner: InternedId, player: InternedId) -> bool {
@@ -1977,7 +1977,8 @@ pub fn control_projection<'w>(
         .has_custom_control_grants()
         .then(|| local_grant_source(session, houses))
         .flatten();
-    let assist_source = session.battlefield_assist.has_control_settings()
+    let assist = &session.battlefield_assist;
+    let assist_source = (assist.has_control_settings() || assist.mig_enabled())
         .then(|| super::world_commands::local_battlefield_assist_source(session, houses))
         .flatten()
         .map(|(source, _)| source);
@@ -1985,8 +1986,8 @@ pub fn control_projection<'w>(
         session,
         houses,
         source,
-        force_orders: assist_source.is_some_and(|source| session.battlefield_assist.force(source)),
-        borrow_selection: assist_source.is_some_and(|source| session.battlefield_assist.borrow(source)),
+        force_orders: assist_source.is_some_and(|source| assist.force(source)),
+        assist_band_selection: assist_source.is_some_and(|source| assist.borrow(source) || assist.mig_enabled()),
     }
 }
 

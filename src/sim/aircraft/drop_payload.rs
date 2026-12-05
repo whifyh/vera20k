@@ -188,6 +188,60 @@ pub(crate) fn drop_payload(
     rules: &RuleSet,
     effects: &mut FrameEffects<'_>,
 ) {
+    drop_one(sim, id, rules, effects, None);
+}
+
+/// Release the batch on the same overfly visit, with distinct landing cells
+/// around the selected point. Failed placements stay aboard for another pass.
+pub(super) fn drop_battlefield_batch(
+    sim: &mut Simulation,
+    plane: u64,
+    target: (u16, u16),
+    rules: &RuleSet,
+    effects: &mut FrameEffects<'_>,
+) {
+    let Some(aircraft) = sim.substrate.entities.get(plane) else {
+        return;
+    };
+    let altitude = ground_pose::object_world_z_leptons(aircraft, sim.map.resolved_terrain.as_ref());
+    let Some(cargo) = aircraft.passenger_role().cargo() else {
+        return;
+    };
+    let count = cargo.count();
+    let mut cells = Vec::new();
+    for dy in -5_i32..=5 {
+        for dx in -5_i32..=5 {
+            if let (Ok(x), Ok(y)) = (
+                u16::try_from(i32::from(target.0) + dx),
+                u16::try_from(i32::from(target.1) + dy),
+            ) && sim.battlefield_airdrop_contains((x, y))
+            {
+                cells.push((x, y));
+            }
+        }
+    }
+    cells.sort_unstable_by_key(|&(x, y)| {
+        (
+            x.abs_diff(target.0).pow(2) + y.abs_diff(target.1).pow(2),
+            x,
+            y,
+        )
+    });
+    let mut cells = cells.into_iter();
+    for _ in 0..count {
+        if !drop_one(sim, plane, rules, effects, Some((altitude, &mut cells))) {
+            break;
+        }
+    }
+}
+
+fn drop_one(
+    sim: &mut Simulation,
+    id: u64,
+    rules: &RuleSet,
+    effects: &mut FrameEffects<'_>,
+    battlefield: Option<(i32, &mut std::vec::IntoIter<(u16, u16)>)>,
+) -> bool {
     let mut head = None;
     let result = depart_cargo_head(
         sim,
@@ -197,27 +251,49 @@ pub(crate) fn drop_payload(
         |sim, passenger, effects| {
             head = Some(passenger);
             let ammo = add_ammo(&mut sim.substrate, id, -1);
-            let (landing, spot) = drop_passenger(
-                sim.playfield_bounds(),
-                &sim.substrate,
-                &sim.interner,
-                &sim.terrain_objects,
-                &sim.session,
-                &sim.debug_tools,
-                &sim.object_placement_scope,
-                &mut sim.scenario_rng,
-                &sim.fog,
-                &sim.house_alliances,
-                &sim.team_script_vm,
-                &sim.houses,
-                &sim.map,
-                &sim.ares_firestorm,
-                rules,
-                id,
-                passenger,
-                ammo,
-            )?;
-            spawn_parachuted(sim, rules, passenger, landing, spot, effects)?;
+            let landing = if let Some((altitude, cells)) = battlefield {
+                let category = sim
+                    .substrate
+                    .entities
+                    .get(passenger)
+                    .ok_or(DepartureFailure::MissingPassenger)?
+                    .category();
+                cells
+                    .find_map(|cell| {
+                        sim.drop_battlefield_unit(
+                            passenger,
+                            cell,
+                            category.into(),
+                            Some(altitude),
+                            rules,
+                            effects,
+                        )
+                    })
+                    .ok_or(DepartureFailure::Placement)?
+            } else {
+                let (landing, spot) = drop_passenger(
+                    sim.playfield_bounds(),
+                    &sim.substrate,
+                    &sim.interner,
+                    &sim.terrain_objects,
+                    &sim.session,
+                    &sim.debug_tools,
+                    &sim.object_placement_scope,
+                    &mut sim.scenario_rng,
+                    &sim.fog,
+                    &sim.house_alliances,
+                    &sim.team_script_vm,
+                    &sim.houses,
+                    &sim.map,
+                    &sim.ares_firestorm,
+                    rules,
+                    id,
+                    passenger,
+                    ammo,
+                )?;
+                spawn_parachuted(sim, rules, passenger, landing, spot, effects)?;
+                landing
+            };
             land_tail(
                 &mut sim.substrate,
                 &mut sim.sound_events,
@@ -250,6 +326,7 @@ pub(crate) fn drop_payload(
         );
         add_ammo(&mut sim.substrate, id, 1);
     }
+    result.is_ok()
 }
 
 /// Adds `delta` to the plane's Ammo (`+0x2FC`, a signed int that wraps) and

@@ -35,8 +35,10 @@ const WIDTH: i32 = 384;
 const TITLE: i32 = 32;
 const DISPLAY_MENU_HEIGHT: i32 = 96;
 const DROP_ROW: i32 = 173;
-const ACTION_MENU_HEIGHT: i32 = 204;
-const DROP_LIST_TOP: i32 = 64;
+const MIG_ROW: i32 = 200;
+const ACTION_MENU_HEIGHT: i32 = 231;
+const DROP_LIST_TOP: i32 = 90;
+const DROP_FOOTER: i32 = 205;
 const DROP_LIST_ROW: i32 = 23;
 const DROP_PAGE_SIZE: usize = 10;
 const DROP_CATEGORIES: [(ObjectCategory, &str); 3] = [
@@ -77,6 +79,7 @@ pub(crate) struct YuriAssistant {
     dropdown_offset: usize,
     pointer: [Option<Control>; 3],
     drop_picker: Option<DropPicker>,
+    drop_faction: DropFaction,
     armed_drop: Option<DropUnit>,
     drop_pressed: bool,
     /// Eligible House -> marker enabled. Both this map and the player's
@@ -403,6 +406,46 @@ fn player_rows(
     rows
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum DropFaction {
+    #[default]
+    Allied,
+    Soviet,
+    Yuri,
+    Neutral,
+}
+
+const DROP_FACTIONS: [(DropFaction, &str); 4] = [
+    (DropFaction::Allied, "VERA:YuriDropAllied"),
+    (DropFaction::Soviet, "VERA:YuriDropSoviet"),
+    (DropFaction::Yuri, "VERA:YuriDropYuri"),
+    (DropFaction::Neutral, "VERA:YuriDropNeutral"),
+];
+
+impl DropFaction {
+    fn from_country(rules: &crate::rules::ruleset::RuleSet, country: &str) -> Self {
+        let side = rules
+            .country_side_index(country)
+            .and_then(|side| rules.side_name(side))
+            .unwrap_or(country);
+        match side.to_ascii_lowercase().as_str() {
+            "gdi" | "allied" | "allies" => Self::Allied,
+            "nod" | "soviet" | "soviets" => Self::Soviet,
+            "thirdside" | "yuri" | "yuricountry" => Self::Yuri,
+            _ => Self::Neutral,
+        }
+    }
+
+    fn includes(self, rules: &crate::rules::ruleset::RuleSet, owners: &[String]) -> bool {
+        if owners.is_empty() {
+            return self == Self::Neutral;
+        }
+        owners
+            .iter()
+            .any(|owner| Self::from_country(rules, owner) == self)
+    }
+}
+
 #[derive(Clone)]
 struct DropUnit {
     index: u32,
@@ -449,9 +492,11 @@ enum Control {
     ProtectionMode(ProtectionResponse),
     ReturnAll,
     UnlimitedSupers,
+    MigStrikes,
     OpenDropPicker,
     CloseDropPicker,
     CancelDrop,
+    DropFaction(DropFaction),
     DropCategory(ObjectCategory),
     DropPage(bool),
     DropUnit(usize),
@@ -466,6 +511,7 @@ struct ActionState {
     borrow_units: bool,
     protection: PlayerProtection,
     unlimited_supers: bool,
+    mig_strikes: bool,
     borrowed: usize,
 }
 
@@ -568,14 +614,17 @@ impl Layout {
             return Some(match (x, y) {
                 (346..=383, 0..=31) => Control::CloseDropPicker,
                 (10..=373, 34..=58) => {
+                    Control::DropFaction(DROP_FACTIONS[(x as usize - 10) / 91].0)
+                }
+                (10..=373, 61..=85) => {
                     Control::DropCategory(DROP_CATEGORIES[(x as usize - 10) / 122].0)
                 }
-                (10..=373, DROP_LIST_TOP..=178) => {
+                (10..=373, DROP_LIST_TOP..=204) => {
                     let row = ((y - DROP_LIST_TOP) / DROP_LIST_ROW) as usize;
                     Control::DropUnit(row * 2 + usize::from(x >= 192))
                 }
-                (10..=147, 179..=203) => Control::DropPage(false),
-                (236..=373, 179..=203) => Control::DropPage(true),
+                (10..=147, DROP_FOOTER..=224) => Control::DropPage(false),
+                (236..=373, DROP_FOOTER..=224) => Control::DropPage(true),
                 _ => Control::Background,
             });
         }
@@ -612,6 +661,7 @@ impl Layout {
             (10..=193, 92..=116) if self.actions.is_some() => Control::ForceOrders,
             (10..=193, DROP_ROW..=197) if self.actions.is_some() => Control::OpenDropPicker,
             (202..=373, DROP_ROW..=197) if self.actions.is_some() => Control::UnlimitedSupers,
+            (10..=193, MIG_ROW..=224) if self.actions.is_some() => Control::MigStrikes,
             (202..=373, 92..=116) if self.actions.is_some() => Control::BorrowUnits,
             (202..=373, 146..=170) if self.actions.is_some_and(|actions| actions.borrowed > 0) => {
                 Control::ReturnAll
@@ -638,6 +688,7 @@ fn action_state(matched: &MatchState) -> Option<ActionState> {
         borrowed: sim.battlefield_assist_loan_count(house),
         protection: sim.battlefield_assist_protection(house),
         unlimited_supers: sim.battlefield_unlimited_supers(house),
+        mig_strikes: sim.battlefield_mig_enabled(),
     })
 }
 
@@ -850,15 +901,18 @@ pub(crate) fn cancel_pointer(matched: &mut MatchState) {
     assistant.drop_pressed = false;
 }
 
-pub(crate) fn loan_key(state: &mut AppState, key: KeyCode, repeat: bool) -> bool {
-    let buildings = match key {
-        KeyCode::KeyL => false,
-        KeyCode::KeyK => true,
-        _ => return false,
-    };
-    if !assist_player(&state.match_state)
-        .is_some_and(|(sim, source, _)| sim.battlefield_assist_borrow(source))
-    {
+pub(crate) fn assist_key(state: &mut AppState, key: KeyCode, repeat: bool) -> bool {
+    let mig = key == KeyCode::KeyJ;
+    if !matches!(key, KeyCode::KeyL | KeyCode::KeyK | KeyCode::KeyJ) {
+        return false;
+    }
+    if !assist_player(&state.match_state).is_some_and(|(sim, source, _)| {
+        if mig {
+            sim.battlefield_mig_enabled()
+        } else {
+            sim.battlefield_assist_borrow(source)
+        }
+    }) {
         return false;
     }
     if !repeat
@@ -878,7 +932,11 @@ pub(crate) fn loan_key(state: &mut AppState, key: KeyCode, repeat: bool) -> bool
         );
         let selected = selected_in_order(&state.match_state, rules);
         if let Some((sim, _, house)) = assist_player(&state.match_state) {
-            let actions = sim.battlefield_assist_loan_actions(house, buildings, selected);
+            let actions = if mig {
+                sim.battlefield_mig_actions(selected)
+            } else {
+                sim.battlefield_assist_loan_actions(house, key == KeyCode::KeyK, selected)
+            };
             if !actions.is_empty() {
                 queue_battlefield_assist(state, actions);
             }
@@ -970,12 +1028,15 @@ pub(crate) fn drop_pointer(
         )
     };
     if let Some(cell) = cell.filter(|&cell| sim.battlefield_airdrop_contains(cell)) {
-        queue_battlefield_assist(state, [BattlefieldAssistAction::AirDrop { unit, cell }]);
+        queue_battlefield_assist(
+            state,
+            [BattlefieldAssistAction::TransportDrop { unit, cell }],
+        );
     }
     true
 }
 
-fn open_drop_picker(state: &mut AppState, category: ObjectCategory) {
+fn open_drop_picker(state: &mut AppState, faction: DropFaction, category: ObjectCategory) {
     if assist_player(&state.match_state).is_none() {
         return;
     }
@@ -987,7 +1048,9 @@ fn open_drop_picker(state: &mut AppState, category: ObjectCategory) {
         .rules
         .all_objects()
         .enumerate()
-        .filter(|(_, ty)| ty.category == category)
+        .filter(|(_, ty)| {
+            ty.category == category && faction.includes(&runtime.resources.rules, &ty.owner)
+        })
         .map(|(index, ty)| DropUnit {
             index: index as u32,
             id: ty.id.clone(),
@@ -1001,6 +1064,7 @@ fn open_drop_picker(state: &mut AppState, category: ObjectCategory) {
     let assistant = &mut state.match_state.match_presentation.yuri_assistant;
     assistant.dropdown = None;
     assistant.armed_drop = None;
+    assistant.drop_faction = faction;
     assistant.drop_picker = Some(DropPicker {
         category,
         units,
@@ -1026,8 +1090,21 @@ fn activate(state: &mut AppState, control: Control) {
             assistant.changed();
             capture(state);
         }
-        Control::OpenDropPicker => open_drop_picker(state, ObjectCategory::Infantry),
-        Control::DropCategory(category) => open_drop_picker(state, category),
+        Control::OpenDropPicker => {
+            let faction = assistant.drop_faction;
+            open_drop_picker(state, faction, ObjectCategory::Infantry);
+        }
+        Control::DropFaction(faction) => {
+            let category = assistant
+                .drop_picker
+                .as_ref()
+                .map_or(ObjectCategory::Infantry, |picker| picker.category);
+            open_drop_picker(state, faction, category);
+        }
+        Control::DropCategory(category) => {
+            let faction = assistant.drop_faction;
+            open_drop_picker(state, faction, category);
+        }
         Control::CloseDropPicker => {
             assistant.drop_picker = None;
         }
@@ -1052,6 +1129,7 @@ fn activate(state: &mut AppState, control: Control) {
         }
         Control::ForceOrders
         | Control::UnlimitedSupers
+        | Control::MigStrikes
         | Control::BorrowUnits
         | Control::ReturnAll
         | Control::Protection
@@ -1063,6 +1141,9 @@ fn activate(state: &mut AppState, control: Control) {
                     }
                     Control::BorrowUnits => {
                         BattlefieldAssistAction::SetBorrow(!actions.borrow_units)
+                    }
+                    Control::MigStrikes => {
+                        BattlefieldAssistAction::SetMigStrikes(!actions.mig_strikes)
                     }
                     Control::UnlimitedSupers => {
                         BattlefieldAssistAction::SetUnlimitedSupers(!actions.unlimited_supers)
@@ -1360,13 +1441,21 @@ fn panel_instances(
         panel_card(&mut rect, 0, 0, WIDTH, ACTION_MENU_HEIGHT, ACCENT);
         label(&tr("VERA:YuriAirDrop"), 10, 7, 290, ACCENT);
         label("×", 357, 7, 20, TEXT);
+        for (index, (faction, key)) in DROP_FACTIONS.into_iter().enumerate() {
+            let x = 10 + index as i32 * 91;
+            rect([x, 34, 89, 25], CONTROL_FILL, 0.72);
+            if assistant.drop_faction == faction {
+                rect([x, 57, 89, 2], ACCENT, 0.9);
+            }
+            label(&tr(key), x + 6, 38, 77, TEXT);
+        }
         for (index, (category, key)) in DROP_CATEGORIES.into_iter().enumerate() {
             let x = 10 + index as i32 * 122;
-            rect([x, 34, 120, 25], CONTROL_FILL, 0.72);
+            rect([x, 61, 120, 25], CONTROL_FILL, 0.72);
             if picker.category == category {
-                rect([x, 57, 120, 2], ACCENT, 0.9);
+                rect([x, 84, 120, 2], ACCENT, 0.9);
             }
-            label(&tr(key), x + 6, 38, 108, TEXT);
+            label(&tr(key), x + 6, 65, 108, TEXT);
         }
         for (index, unit) in picker
             .units
@@ -1385,6 +1474,15 @@ fn panel_instances(
             };
             label(&name, x + 6, y + 3, 168, TEXT);
         }
+        if picker.units.is_empty() {
+            label(
+                &tr("VERA:YuriDropEmpty"),
+                16,
+                DROP_LIST_TOP + 3,
+                350,
+                SUBTLE,
+            );
+        }
         for (x, key, enabled) in [
             (10, "VERA:YuriDropPrevious", picker.page > 0),
             (
@@ -1393,11 +1491,11 @@ fn panel_instances(
                 picker.page + 1 < picker.page_count(),
             ),
         ] {
-            rect([x, 179, 138, 19], CONTROL_FILL, 0.72);
+            rect([x, DROP_FOOTER, 138, 19], CONTROL_FILL, 0.72);
             label(
                 &tr(key),
                 x + 6,
-                179,
+                DROP_FOOTER,
                 124,
                 if enabled { TEXT } else { SUBTLE },
             );
@@ -1405,7 +1503,7 @@ fn panel_instances(
         label(
             &format!("{}/{}", picker.page + 1, picker.page_count()),
             160,
-            179,
+            DROP_FOOTER,
             68,
             SUBTLE,
         );
@@ -1496,6 +1594,9 @@ fn panel_instances(
                 137,
                 TEXT,
             );
+            rect([10, MIG_ROW, 184, 25], CONTROL_FILL, 0.72);
+            checkbox(&mut rect, 18, MIG_ROW + 6, actions.mig_strikes);
+            label(&tr("VERA:YuriMigStrikes"), 37, MIG_ROW + 4, 150, TEXT);
             let count =
                 tr("VERA:YuriBorrowedCount").replace("{count}", &actions.borrowed.to_string());
             label(&count, 18, 150, 170, SUBTLE);
@@ -1660,12 +1761,30 @@ mod tests {
     }
 
     #[test]
+    fn drop_factions_use_country_ownership_and_keep_shared_units_reachable() {
+        let rules =
+            crate::rules::ruleset::RuleSet::from_ini(&crate::rules::ini_parser::IniFile::from_str(
+                "[Countries]\n0=Americans\n1=Russians\n2=YuriCountry\n3=Neutral\n\
+                 [Sides]\nGDI=Americans\nNod=Russians\nThirdSide=YuriCountry\nCivilian=Neutral\n",
+            ))
+            .unwrap();
+        let shared = ["Americans".to_owned(), "Russians".to_owned()];
+        assert!(DropFaction::Allied.includes(&rules, &shared));
+        assert!(DropFaction::Soviet.includes(&rules, &shared));
+        assert!(!DropFaction::Neutral.includes(&rules, &shared));
+        assert!(DropFaction::Yuri.includes(&rules, &["YuriCountry".into()]));
+        assert!(DropFaction::Neutral.includes(&rules, &["Neutral".into()]));
+        assert!(DropFaction::Neutral.includes(&rules, &[]));
+    }
+
+    #[test]
     fn drop_picker_keeps_unit_cells_and_paging_inside_the_panel() {
         let actions = ActionState {
             force_orders: false,
             borrow_units: false,
             protection: PlayerProtection::default(),
             unlimited_supers: false,
+            mig_strikes: false,
             borrowed: 0,
         };
         let mut layout =
@@ -1674,13 +1793,18 @@ mod tests {
         assert_eq!(hit(layout, 18.0, 185.0), Some(Control::OpenDropPicker));
         assert_eq!(hit(layout, 212.0, 185.0), Some(Control::UnlimitedSupers));
 
+        assert_eq!(hit(layout, 20.0, 211.0), Some(Control::MigStrikes));
         layout.drop_picker = true;
         assert_eq!(
-            hit(layout, 280.0, 40.0),
+            hit(layout, 290.0, 40.0),
+            Some(Control::DropFaction(DropFaction::Neutral))
+        );
+        assert_eq!(
+            hit(layout, 280.0, 66.0),
             Some(Control::DropCategory(ObjectCategory::Aircraft))
         );
-        assert_eq!(hit(layout, 260.0, 166.0), Some(Control::DropUnit(9)));
-        assert_eq!(hit(layout, 260.0, 190.0), Some(Control::DropPage(true)));
+        assert_eq!(hit(layout, 260.0, 192.0), Some(Control::DropUnit(9)));
+        assert_eq!(hit(layout, 260.0, 216.0), Some(Control::DropPage(true)));
     }
 
     #[test]
@@ -1704,6 +1828,7 @@ mod tests {
             borrowed: 1,
             protection: PlayerProtection::default(),
             unlimited_supers: false,
+            mig_strikes: false,
         });
         let mut layout = Layout::new(
             [100, 60, 880, 540],

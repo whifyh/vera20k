@@ -27,6 +27,7 @@
 
 use crate::map::resolved_terrain::ResolvedTerrainGrid;
 use crate::rules::ruleset::RuleSet;
+use crate::sim::combat::TargetKind;
 use crate::sim::ext_modules::ModuleEvent;
 use crate::sim::ext_modules::module_target_before;
 use crate::sim::mission::MissionType;
@@ -176,7 +177,13 @@ pub(super) fn overfly(
         )
     });
     if over_playfield {
-        super::drop_payload::drop_payload(sim, id, rules, frame_effects);
+        if sim.is_battlefield_drop_plane(id)
+            && let TargetKind::Cell(x, y) = target
+        {
+            super::drop_payload::drop_battlefield_batch(sim, id, (x, y), rules, frame_effects);
+        } else {
+            super::drop_payload::drop_payload(sim, id, rules, frame_effects);
+        }
     }
     OVERFLY_FRAMES
 }

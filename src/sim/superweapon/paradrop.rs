@@ -646,6 +646,8 @@ pub(crate) enum Payload<'a> {
     None,
     /// SendParadropPlanes: `count` of one InfantryType.
     Infantry(&'a str, u32),
+    /// Offline Battlefield Assist uses the same flight with its selected Techno type.
+    Battlefield(&'a crate::rules::object_type::ObjectType, u32),
     /// Ares SendPDPlane: each type its count times.
     Ares(&'a [TechnoTypeReference], &'a [i32]),
 }
@@ -771,6 +773,19 @@ pub(crate) fn send_planes(
     }
     match payload {
         Payload::None => {}
+        Payload::Battlefield(unit, count) => {
+            board_passengers(
+                sim,
+                rules,
+                plane,
+                owner,
+                unit.category,
+                &unit.id,
+                count,
+                frame_effects,
+            );
+            sim.track_battlefield_drop_plane(plane);
+        }
         Payload::Infantry(infantry, count) => board_passengers(
             sim,
             rules,

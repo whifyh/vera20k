@@ -612,7 +612,10 @@ impl Simulation {
                 rules,
             ),
             FrameStep::Kamikaze => self.kamikaze_update(rules, effects),
-            FrameStep::TeamScript => self.run_team_ai_pass(rules, overlay_registry, effects),
+            FrameStep::TeamScript => {
+                self.run_team_ai_pass(rules, overlay_registry, effects);
+                self.tick_battlefield_mig_strikes(rules, effects);
+            }
             FrameStep::DiskLasers => {
                 // FireAt births below wait until next tick.
                 frame.bridge_state_changed |=

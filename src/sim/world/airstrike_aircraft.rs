@@ -39,13 +39,12 @@ impl Simulation {
         rules: &RuleSet,
         effects: &mut FrameEffects<'_>,
     ) -> AirstrikeAircraftSpawn {
-        let mut result = AirstrikeAircraftSpawn::default();
         let Some(boris) = self.substrate.entities.get(owner) else {
-            return result;
+            return AirstrikeAircraftSpawn::default();
         };
         let house_id = boris.owner();
         let Some(target_entity) = self.substrate.entities.get(target) else {
-            return result;
+            return AirstrikeAircraftSpawn::default();
         };
         //41D8C9 calls GetCoords (+48), not TargetCoords (+A4), and divides
         //towards zero before narrowing to the CellStruct words. Phobos
@@ -66,6 +65,28 @@ impl Simulation {
                 crate::util::lepton::lepton_to_cell_packed(coord.y) as u16,
             )
         };
+        self.spawn_airstrike_aircraft(
+            house_id,
+            target,
+            Some(owner),
+            type_id,
+            count,
+            rules,
+            effects,
+        )
+    }
+
+    pub(crate) fn spawn_airstrike_aircraft(
+        &mut self,
+        house_id: crate::sim::intern::InternedId,
+        target: TargetKind,
+        designator: Option<u64>,
+        type_id: &str,
+        count: i32,
+        rules: &RuleSet,
+        effects: &mut FrameEffects<'_>,
+    ) -> AirstrikeAircraftSpawn {
+        let mut result = AirstrikeAircraftSpawn::default();
         let (authored, waypoint) = self.houses.get(&house_id).map_or((-1, 0), |house| {
             (house.authored_edge(), house.waypoint_edge())
         });
@@ -102,7 +123,9 @@ impl Simulation {
             let Some(plane) = plane else {
                 break;
             };
-            self.substrate.link_airstrike_aircraft(owner, plane);
+            if let Some(owner) = designator {
+                self.substrate.link_airstrike_aircraft(owner, plane);
+            }
             self.substrate
                 .entities
                 .get_mut(plane)
@@ -159,8 +182,17 @@ impl Simulation {
                 result.count -= 1;
                 break;
             }
+            let aircraft = self.substrate.entities.get_mut(plane).unwrap();
+            if designator.is_none() {
+                // Unlimbo's normal idle entry queues Hunt for a loaner. This
+                // flight already has an explicitly marked object to attack.
+                crate::sim::mission::authority::queue_entity_mission_deferred(
+                    aircraft,
+                    MissionId::from_known(MissionType::Attack),
+                );
+            }
             crate::sim::mission::authority::commence_entity_mission(
-                self.substrate.entities.get_mut(plane).unwrap(),
+                aircraft,
                 self.session.binary_frame(),
             );
             result.aircraft.push(plane);

@@ -574,6 +574,12 @@ impl BattlefieldAssistRecord {
             ReturnAll => (4, 0),
             SetProtectionEnabled(enabled) => (7, u64::from(enabled)),
             SetUnlimitedSupers(enabled) => (9, u64::from(enabled)),
+            SetMigStrikes(enabled) => (12, u64::from(enabled)),
+            SetMigTarget { id, marked } => (if marked { 13 } else { 14 }, id),
+            TransportDrop { unit, cell: (x, y) } => (
+                11,
+                u64::from(unit) | (u64::from(x) << 32) | (u64::from(y) << 48),
+            ),
             AirDrop { unit, cell: (x, y) } => (
                 10,
                 u64::from(unit) | (u64::from(x) << 32) | (u64::from(y) << 48),
@@ -629,6 +635,15 @@ impl BattlefieldAssistRecord {
             4 if value == 0 => Some(ReturnAll),
             7 if value <= 1 => Some(SetProtectionEnabled(value != 0)),
             9 if value <= 1 => Some(SetUnlimitedSupers(value != 0)),
+            12 if value <= 1 => Some(SetMigStrikes(value != 0)),
+            13 | 14 if value != 0 => Some(SetMigTarget {
+                id: value,
+                marked: record.payload()[0] == 13,
+            }),
+            11 => Some(TransportDrop {
+                unit: value as u32,
+                cell: ((value >> 32) as u16, (value >> 48) as u16),
+            }),
             10 => Some(AirDrop {
                 unit: value as u32,
                 cell: ((value >> 32) as u16, (value >> 48) as u16),

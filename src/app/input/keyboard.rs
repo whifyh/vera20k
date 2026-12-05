@@ -118,7 +118,7 @@ pub(crate) fn in_game_key_edge(
         && !paused_at_event
         && edge.state.is_pressed()
         && state.match_state.input.hotkey_modifiers.is_empty()
-        && crate::app::presentation::yuri_assistant::loan_key(state, edge.physical, edge.repeat)
+        && crate::app::presentation::yuri_assistant::assist_key(state, edge.physical, edge.repeat)
     {
         return;
     }

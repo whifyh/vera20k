@@ -58,12 +58,17 @@ type and show as many entries as fit. Scroll over a card to see more players.
   transport, the transport takes the response once for that frame, and the
   passengers' attacks on your house are intercepted.
 
-- **Air-Drop Units** opens a roster of infantry, vehicles, ships and aircraft
-  from the current rules. Choose a unit, then left-click the battlefield or
-  radar to parachute it in for your house. You can target cells under shroud
-  and repeat the drop by clicking again. If the unit cannot land on the chosen
-  cell, the game looks for suitable terrain nearby. Right-click or **Esc**
-  cancels the drop.
+- **Air-Drop Units** groups the roster by Allied, Soviet, Yuri and neutral
+  ownership, with filters for infantry, vehicles and ships, and aircraft.
+  Pick a type and left-click the battlefield or radar. A transport flies in
+  from the map edge and parachutes five units for your house near that spot.
+  Shrouded cells can be targeted. Left-click again to send another transport,
+  or right-click or press **Esc** to exit the targeting mode.
+- **MiG Strikes (J)** enables a hotkey for the selected units or buildings.
+  Press **J** to mark the selection for repeated Boris-style strikes. If the
+  whole selection is already marked, **J** clears it. The target carries an
+  amber marker while the MiGs keep returning after their recharge. Clearing
+  the mark or switching off MiG Strikes sends the active aircraft away.
 - **Unlimited Superweapons** starts off. Turn it on to get the superweapons
   of every faction on your sidebar, ready to fire without the usual charge,
   power or building requirements. A weapon still uses its normal targeting

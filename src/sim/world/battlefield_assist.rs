@@ -15,6 +15,10 @@ use crate::util::state_hasher::StateHasher;
 
 use super::{FrameEffects, Simulation};
 
+#[path = "battlefield_air_support.rs"]
+mod air_support;
+pub(crate) use air_support::BattlefieldAirSupport;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum BattlefieldAssistAction {
     SetForce(bool),
@@ -25,7 +29,11 @@ pub enum BattlefieldAssistAction {
     SetProtectionEnabled(bool),
     SetProtectionResponse(ProtectionResponse),
     SetUnlimitedSupers(bool),
+    // Opcode 10 remains the direct drop used by existing replays.
     AirDrop { unit: u32, cell: (u16, u16) },
+    TransportDrop { unit: u32, cell: (u16, u16) },
+    SetMigStrikes(bool),
+    SetMigTarget { id: u64, marked: bool },
 }
 
 #[derive(
@@ -75,6 +83,8 @@ pub(crate) struct BattlefieldAssist {
     /// the first interception in the frame retasks their shared carrier.
     #[serde(skip)]
     carrier_reactions: (u32, BTreeSet<u64>),
+    #[serde(skip)]
+    air_support: BattlefieldAirSupport,
 }
 
 impl BattlefieldAssist {
@@ -688,6 +698,15 @@ impl Simulation {
             BattlefieldAssistAction::SetUnlimitedSupers(on) => {
                 self.set_battlefield_unlimited_supers(house, on, rules, effects)
             }
+            BattlefieldAssistAction::TransportDrop { unit, cell } => {
+                self.battlefield_transport_drop(house, unit, cell, rules, effects)
+            }
+            BattlefieldAssistAction::SetMigStrikes(enabled) => {
+                self.set_battlefield_mig_strikes(enabled, rules, effects)
+            }
+            BattlefieldAssistAction::SetMigTarget { id, marked } => {
+                self.set_battlefield_mig_target(id, marked, rules, effects)
+            }
             BattlefieldAssistAction::AirDrop { unit, cell } => {
                 self.battlefield_airdrop(house, unit, cell, rules, effects)
             }
@@ -963,7 +982,12 @@ impl Simulation {
         let controls = self.battlefield_assist_state_for_save();
         let protection = self.battlefield_protection_for_save();
         let unlimited_supers = self.battlefield_unlimited_supers_for_save();
-        if controls.is_none() && protection.is_none() && unlimited_supers.is_none() {
+        let air_support = self.battlefield_air_support_for_save();
+        if controls.is_none()
+            && protection.is_none()
+            && unlimited_supers.is_none()
+            && air_support.is_none()
+        {
             return None;
         }
         let mut hasher = StateHasher::new();
@@ -979,6 +1003,10 @@ impl Simulation {
         if let Some(house) = unlimited_supers {
             b"battlefield-assist-unlimited-supers-v1".hash(&mut hasher);
             house.hash(&mut hasher);
+        }
+        if let Some(air_support) = air_support {
+            b"battlefield-assist-air-support-v1".hash(&mut hasher);
+            air_support.hash(&mut hasher);
         }
         Some(hasher.finish())
     }
@@ -1022,7 +1050,10 @@ impl Simulation {
         ) else {
             return false;
         };
-        if self.drop_battlefield_unit(id, cell, ty.category, rules, effects) {
+        if self
+            .drop_battlefield_unit(id, cell, ty.category, None, rules, effects)
+            .is_some()
+        {
             return true;
         }
         let seed = (i32::from(cell.0), i32::from(cell.1));
@@ -1056,7 +1087,10 @@ impl Simulation {
             },
         );
         if nearby.is_some_and(|nearby| {
-            nearby != cell && self.drop_battlefield_unit(id, nearby, ty.category, rules, effects)
+            nearby != cell
+                && self
+                    .drop_battlefield_unit(id, nearby, ty.category, None, rules, effects)
+                    .is_some()
         }) {
             return true;
         }
@@ -1064,23 +1098,21 @@ impl Simulation {
         false
     }
 
-    fn drop_battlefield_unit(
+    pub(crate) fn drop_battlefield_unit(
         &mut self,
         id: u64,
         cell: (u16, u16),
         category: crate::rules::object_type::ObjectCategory,
+        altitude: Option<i32>,
         rules: &RuleSet,
         effects: &mut FrameEffects<'_>,
-    ) -> bool {
+    ) -> Option<crate::sim::components::DriveCoord> {
         use crate::sim::components::DriveCoord;
-        let Some(entity) = self
+        let entity = self
             .substrate
             .entities
             .get_mut(id)
-            .filter(|entity| entity.in_limbo())
-        else {
-            return false;
-        };
+            .filter(|entity| entity.in_limbo())?;
         // The retail parachute call can leave this bit set on a refused drop.
         entity.on_bridge.store(false);
         if let Some(locomotor) = entity.locomotor.as_mut() {
@@ -1095,21 +1127,21 @@ impl Simulation {
         let mut landing = DriveCoord {
             x: point.x,
             y: point.y,
-            z: point.z.saturating_add(rules.general.flight_level.max(500)),
+            z: altitude.map_or_else(
+                || point.z.saturating_add(rules.general.flight_level.max(500)),
+                |altitude| altitude.max(point.z.saturating_add(104)),
+            ),
         };
         let mut spot = 0;
         if category == crate::rules::object_type::ObjectCategory::Infantry {
-            let Some(slot) = Self::place_infantry_in_ground_cell(
+            spot = Self::place_infantry_in_ground_cell(
                 &self.interner,
                 &mut self.scenario_rng,
                 &self.substrate,
                 &self.map.resolved_terrain,
                 rules,
                 landing,
-            ) else {
-                return false;
-            };
-            spot = slot;
+            )?;
             let head =
                 crate::sim::movement::walk_head::selected_head(landing, spot, landing.z, false);
             landing.x = head.x;
@@ -1118,7 +1150,8 @@ impl Simulation {
         crate::sim::aircraft::drop_payload::spawn_parachuted(
             self, rules, id, landing, spot, effects,
         )
-        .is_ok()
+        .ok()
+        .map(|()| landing)
     }
 }
 
@@ -1241,6 +1274,219 @@ mod tests {
             ));
         }
         assert_eq!(sim.entities().values().count(), count);
+    }
+
+    fn battlefield_air_support_scene() -> (Simulation, RuleSet, InternedId) {
+        let (mut sim, _, [local, _, _]) = scenario();
+        let rules = RuleSet::from_ini(&crate::sim::arena_fixture::clear_ground_ini(
+            "[General]\nParadropRadius=1024\n\
+             [InfantryTypes]\n0=RIDER\n[RIDER]\nStrength=100\nSpeed=4\n\
+             [AircraftTypes]\n0=PDPLANE\n1=BPLN\n\
+             [PDPLANE]\nStrength=400\nSpeed=15\nAmmo=100\nLandable=no\nSelectable=no\n\
+             Primary=ParaDropWeapon\nMoveToShroud=yes\nPitchAngle=0\nROT=2\nSpawned=yes\n\
+             Locomotor={4A582746-9839-11D1-B709-00A024DDAFD1}\nMovementZone=Fly\n\
+             [BPLN]\nStrength=200\nSpeed=16\nAmmo=1\nLandable=no\nSelectable=no\n\
+             Fighter=yes\nPrimary=TestMissile\n\
+             Locomotor={4A582746-9839-11D1-B709-00A024DDAFD1}\nMovementZone=Fly\n\
+             [ParaDropWeapon]\nDamage=1\nROF=100\nRange=4\nSpeed=30\nProjectile=TestRocket\nWarhead=AP\n\
+             [TestMissile]\nDamage=20\nROF=10\nRange=4\nSpeed=70\nProjectile=TestRocket\nWarhead=AP\n\
+             [TestRocket]\nAG=yes\nAA=yes\nROT=5\nImage=none\n\
+             [Warheads]\n0=AP\n[AP]\nVerses=100%,100%,100%,100%,100%,100%,100%,100%,100%,100%,100%\n\
+             [VehicleTypes]\n0=TANK\n[TANK]\nStrength=200\nSpeed=6\n\
+             Locomotor={4A582741-9839-11D1-B709-00A024DDAFD1}\n",
+        ))
+        .unwrap();
+        crate::sim::arena_fixture::flat_ground(&mut sim, &rules);
+        *sim.map.overlay_grid = Some(crate::sim::overlay_grid::OverlayGrid::new(32, 32));
+        sim.set_playfield_bounds_for_test(Some(
+            crate::map::playfield::PlayfieldBounds::from_raw_local_size(16, 16, [2, 2, 12, 12]),
+        ));
+        sim.set_playfield_size_height_for_test(Some(16));
+        (sim, rules, local)
+    }
+
+    fn restore_battlefield_air_support_scene(sim: &Simulation, rules: &RuleSet) -> Simulation {
+        let terrain = sim.map.resolved_terrain.as_ref().unwrap().clone();
+        let saved = GameSnapshot::save(sim, 0, 0, "Battlefield air support", 0);
+        let mut restored = GameSnapshot::load(&saved)
+            .unwrap()
+            .restore_references_for_test()
+            .unwrap();
+        restored.rebuild_caches_after_load(terrain, Default::default(), rules);
+        restored
+            .restore_map_authority_after_snapshot_load(rules, rules.overlay_registry(), None)
+            .unwrap();
+        restored.resolve_type_handles(rules);
+        restored
+    }
+
+    #[test]
+    fn battlefield_transport_carries_a_batch_then_parachutes_it_after_approach() {
+        let (mut sim, rules, local) = battlefield_air_support_scene();
+        let cell = (16, 16);
+        sim.spawn_object("TANK", "Local", 14, 14, 0, &rules)
+            .unwrap();
+        sim.spawn_object("TANK", "Enemy", 17, 17, 0, &rules)
+            .unwrap();
+        let unit = rules.all_objects().position(|ty| ty.id == "RIDER").unwrap() as u32;
+        assert!(apply(
+            &mut sim,
+            &rules,
+            BattlefieldAssistAction::TransportDrop { unit, cell }
+        ));
+        let plane = sim
+            .entities()
+            .values()
+            .find(|entity| sim.is_battlefield_drop_plane(entity.stable_id()))
+            .unwrap();
+        let plane_id = plane.stable_id();
+        let riders = plane
+            .passenger_role()
+            .cargo()
+            .unwrap()
+            .passengers()
+            .to_vec();
+        assert_eq!(riders.len(), 5);
+        assert_ne!((plane.position.rx(), plane.position.ry()), cell);
+        assert!(
+            riders
+                .iter()
+                .all(|&id| sim.entities().get(id).unwrap().in_limbo())
+        );
+        for _ in 0..8 {
+            crate::sim::superweapon::chronosphere_tests::step(&mut sim, &rules);
+        }
+        assert!(
+            sim.entities()
+                .get(plane_id)
+                .unwrap()
+                .navigation
+                .nav_com()
+                .is_some()
+        );
+        assert!(
+            riders
+                .iter()
+                .all(|&id| sim.entities().get(id).unwrap().in_limbo())
+        );
+        let mut sim = restore_battlefield_air_support_scene(&sim, &rules);
+        assert!(sim.is_battlefield_drop_plane(plane_id));
+        for _ in 0..800 {
+            crate::sim::superweapon::chronosphere_tests::step(&mut sim, &rules);
+            if riders.iter().any(|&id| {
+                sim.entities()
+                    .get(id)
+                    .is_some_and(|entity| !entity.in_limbo())
+            }) {
+                break;
+            }
+        }
+        let cells: BTreeSet<_> = riders
+            .iter()
+            .map(|&id| {
+                let passenger = sim.entities().get(id).unwrap();
+                assert_eq!(passenger.owner(), local);
+                assert!(!passenger.in_limbo() && passenger.is_falling_down());
+                (passenger.position.rx(), passenger.position.ry())
+            })
+            .collect();
+        assert_eq!(cells.len(), 5);
+        assert!(cells.contains(&cell));
+    }
+
+    #[test]
+    fn battlefield_mig_mark_sends_a_sortie_and_withdraws_it_when_cleared() {
+        let (mut sim, rules, local) = battlefield_air_support_scene();
+        let target = sim
+            .spawn_object("TANK", "Enemy", 16, 16, 0, &rules)
+            .unwrap();
+        let mark = BattlefieldAssistAction::SetMigTarget {
+            id: target,
+            marked: true,
+        };
+        assert!(!apply(&mut sim, &rules, mark));
+        assert!(apply(
+            &mut sim,
+            &rules,
+            BattlefieldAssistAction::SetMigStrikes(true)
+        ));
+        assert!(sim.control_projection().assist_selects_foreign());
+        assert!(!sim.control_projection().force_orders());
+        assert!(apply(&mut sim, &rules, mark));
+        let mut sim = restore_battlefield_air_support_scene(&sim, &rules);
+        assert!(sim.battlefield_mig_is_target(target));
+        sim.tick_battlefield_mig_strikes(&rules, &mut FrameEffects::default());
+        let planes: Vec<_> = sim
+            .entities()
+            .values()
+            .filter(|entity| entity.category() == EntityCategory::Aircraft)
+            .map(|entity| {
+                assert_eq!(entity.owner(), local);
+                assert_eq!(
+                    entity.attack_target.target(),
+                    Some(TargetKind::Entity(target))
+                );
+                assert_eq!(entity.mission.current().known(), Some(MissionType::Attack));
+                entity.stable_id()
+            })
+            .collect();
+        assert_eq!(planes.len(), 2);
+        assert!(apply(
+            &mut sim,
+            &rules,
+            BattlefieldAssistAction::SetMigTarget {
+                id: target,
+                marked: false
+            }
+        ));
+        assert!(!sim.battlefield_mig_is_target(target));
+        for id in planes {
+            let plane = sim.entities().get(id).unwrap();
+            assert_eq!(plane.attack_target.target(), None);
+            assert_eq!(plane.mission.current().known(), Some(MissionType::Retreat));
+        }
+    }
+
+    #[test]
+    fn battlefield_migs_keep_attacking_a_marked_target_until_it_dies() {
+        let (mut sim, rules, _) = battlefield_air_support_scene();
+        let target = sim
+            .spawn_object("TANK", "Enemy", 16, 16, 0, &rules)
+            .unwrap();
+        assert!(apply(
+            &mut sim,
+            &rules,
+            BattlefieldAssistAction::SetMigStrikes(true)
+        ));
+        assert!(apply(
+            &mut sim,
+            &rules,
+            BattlefieldAssistAction::SetMigTarget {
+                id: target,
+                marked: true
+            }
+        ));
+
+        let mut sorties = BTreeSet::new();
+        for _ in 0..1800 {
+            crate::sim::superweapon::chronosphere_tests::step(&mut sim, &rules);
+            sorties.extend(
+                sim.entities()
+                    .values()
+                    .filter(|entity| entity.category() == EntityCategory::Aircraft)
+                    .map(GameEntity::stable_id),
+            );
+            if !sim.battlefield_mig_is_target(target) {
+                break;
+            }
+        }
+        assert!(sorties.len() > 2, "the mark must send a second sortie");
+        assert!(!sim.battlefield_mig_is_target(target));
+        assert!(
+            sim.entities()
+                .get(target)
+                .is_none_or(|entity| !live_assist_subject(entity))
+        );
     }
 
     #[test]
