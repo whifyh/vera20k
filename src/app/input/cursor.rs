@@ -297,6 +297,21 @@ fn find_cursor_feedback_kind(
         return Some(CursorFeedbackKind::Deploy);
     }
     let runtime = match_state.sim_runtime.runtime();
+    if crate::app::presentation::yuri_assistant::drop_is_armed(match_state) {
+        let cell = crate::app::match_runtime::sim_tick::screen_point_to_world_cell(
+            match_state,
+            match_state.input.cursor_x,
+            match_state.input.cursor_y,
+        );
+        return Some(
+            if runtime.is_some_and(|runtime| runtime.simulation.battlefield_airdrop_contains(cell))
+            {
+                CursorFeedbackKind::SuperWeaponTarget(CursorId::Paradrop)
+            } else {
+                CursorFeedbackKind::Invalid
+            },
+        );
+    }
     let selected = runtime.map_or(
         std::borrow::Cow::Borrowed(targets.selected.as_slice()),
         |rt| {

@@ -58,6 +58,18 @@ type and show as many entries as fit. Scroll over a card to see more players.
   transport, the transport takes the response once for that frame, and the
   passengers' attacks on your house are intercepted.
 
+- **Air-Drop Units** opens a roster of infantry, vehicles, ships and aircraft
+  from the current rules. Choose a unit, then left-click the battlefield or
+  radar to parachute it in for your house. You can target cells under shroud
+  and repeat the drop by clicking again. If the unit cannot land on the chosen
+  cell, the game looks for suitable terrain nearby. Right-click or **Esc**
+  cancels the drop.
+- **Unlimited Superweapons** starts off. Turn it on to get the superweapons
+  of every faction on your sidebar, ready to fire without the usual charge,
+  power or building requirements. A weapon still uses its normal targeting
+  and two-stage sequence, where applicable. Turning the switch off restores
+  the usual availability and recharge rules.
+
 These controls are available in single-player campaigns and skirmishes. Orders,
 loans and returns take effect when the game's command queue executes them.
 The display choices reset when a scenario is started or restored.

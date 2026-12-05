@@ -399,11 +399,12 @@ pub(super) fn launch(
     if !super::is_charged(super_weapons, owner, sw_type_id) {
         return false;
     }
-    let one_time = super_weapons
-        .get(&owner)
-        .and_then(|weapons| weapons.get(&sw_type_id))
-        .is_some_and(|instance| instance.is_active && instance.one_time);
-    let strike = if one_time {
+    let direct_drop = super_weapons.unlimited(owner)
+        || super_weapons
+            .get(&owner)
+            .and_then(|weapons| weapons.get(&sw_type_id))
+            .is_some_and(|instance| instance.is_active && instance.one_time);
+    let strike = if direct_drop {
         // 6CDA72..6CDC85 drops NukePayload at the target, bypassing the silo.
         let strike = launch_nuke_payload_at_cell(
             object_placement_scope.depth(),
@@ -461,7 +462,7 @@ pub(super) fn launch(
                 flags: 0,
             });
         // 6CDC98/6CDCAE: one-time EVA then DigSound. 6CDDE9/6CDE01: silo DigSound then EVA.
-        let cues = if one_time {
+        let cues = if direct_drop {
             [activation, siren]
         } else {
             [siren, activation]
@@ -470,7 +471,7 @@ pub(super) fn launch(
     }
     // 6CDD44 jumps here even when the last silo is already in limbo. The
     // PlayerPtr tails (6CDCB3, 6CDE06) clear targeting and remove Ready.
-    if strike.is_some() || !one_time {
+    if strike.is_some() || !direct_drop {
         sounds.emit(SimSoundEvent::NuclearLaunchFinished {
             owner,
             sw_type: sw_type_id,

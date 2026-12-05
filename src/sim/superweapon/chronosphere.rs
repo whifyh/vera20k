@@ -241,10 +241,11 @@ pub(super) fn launch_source(
     sw_type: InternedId,
     cell: (u16, u16),
 ) {
+    let unlimited = super_weapons.unlimited(owner);
     let Some(instance) = super_weapons.instance_mut(&owner, &sw_type) else {
         return;
     };
-    if !instance.is_ready {
+    if !unlimited && !instance.is_ready {
         return;
     }
     instance.chrono_cell = cell;

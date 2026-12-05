@@ -170,7 +170,9 @@ impl Simulation {
         // Optional extension preflight precedes paired-Super writes, effects,
         // defense alerts and charge consumption. Stock-only commands retain
         // their native behavior, including native refused-click side effects.
-        if (ares || cfg!(feature = "phobos"))
+        let unlimited = self.battlefield_unlimited_supers(owner);
+        if !unlimited
+            && (ares || cfg!(feature = "phobos"))
             && !super::super_weapon_available(
                 &self.substrate.entities,
                 &self.interner,
@@ -246,6 +248,7 @@ impl Simulation {
         // power or no online provider. Under NPatch a held Sphere refuses the
         // warp click before any write: no launch, pairing, timer or alert.
         if rules.npatch_fixes()
+            && !unlimited
             && let Some((pre_type, _)) = paired
             && super_instance(&mut self.super_weapons, owner, pre_type)
                 .is_some_and(|pre| pre.is_suspended())
@@ -516,6 +519,7 @@ fn click_fire(
         // Ares ClickFire10035130 drops the computer's FirestormActive branch:
         // every House toggles with the type's GetChargeToDrainRatio.
         let toggles = ares || human;
+        let unlimited = sim.battlefield_unlimited_supers(owner);
         let was_draining = ares
             && super_instance(&mut sim.super_weapons, owner, sw_type_id)
                 .is_some_and(|instance| instance.charge_drain_state() == 2);
@@ -525,6 +529,11 @@ fn click_fire(
             let Some(instance) = super_instance(&mut sim.super_weapons, owner, sw_type_id) else {
                 return false;
             };
+            if unlimited && instance.charge_drain_state != 2 {
+                instance.charge_drain_state = 1;
+                instance
+                    .store_charge_timer(crate::sim::superweapon::CdTimer::started(frame as i32, 0));
+            }
             instance.click_charge_drain(sw, frame, ratio, rules.ares_form())
         } else {
             // HouseCtor4F573A clears +1FA; no enabled fresh writer has been
@@ -769,10 +778,11 @@ fn click_fire_admission(
     if sw.use_charge_drain {
         return false;
     }
+    let unlimited = super_weapons.unlimited(owner);
     let Some(instance) = super_instance(&mut *super_weapons, owner, sw_type_id) else {
         return false;
     };
-    if !instance.click_fire_admits() && !sw.post_click {
+    if !unlimited && !instance.click_fire_admits() && !sw.post_click {
         return false;
     }
     // Installed Ares asks the handler's AbortFire (10072AB0) instead.

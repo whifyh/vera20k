@@ -426,9 +426,24 @@ pub(crate) type HouseSuperWeapons = std::collections::BTreeMap<InternedId, Super
 #[serde(transparent)]
 pub(crate) struct SuperWeapons {
     by_house: std::collections::BTreeMap<InternedId, HouseSuperWeapons>,
+    // The offline override has its own optional save trailer.
+    #[serde(skip)]
+    unlimited_house: Option<InternedId>,
 }
 
 impl SuperWeapons {
+    pub(crate) fn unlimited_house(&self) -> Option<InternedId> {
+        self.unlimited_house
+    }
+
+    pub(crate) fn set_unlimited_house(&mut self, house: Option<InternedId>) {
+        self.unlimited_house = house;
+    }
+
+    fn unlimited(&self, owner: InternedId) -> bool {
+        self.unlimited_house == Some(owner)
+    }
+
     pub(crate) fn get(&self, house: &InternedId) -> Option<&HouseSuperWeapons> {
         self.by_house.get(house)
     }
@@ -1537,8 +1552,8 @@ pub(crate) fn reset_super(
     }
 }
 
-/// Whether `owner`'s Super of `sw_type` is charged (`SuperClass+0x6F`), the
-/// flag each Launch case and the computer's launchers read first.
+/// The charge check each Launch case uses. Offline assistance can satisfy
+/// this check without changing the retained Super's native charge.
 fn is_charged(
     super_weapons: &crate::sim::superweapon::SuperWeapons,
     owner: InternedId,
@@ -1547,7 +1562,7 @@ fn is_charged(
     super_weapons
         .get(&owner)
         .and_then(|weapons| weapons.get(&sw_type))
-        .is_some_and(|instance| instance.is_ready)
+        .is_some_and(|instance| instance.is_ready || super_weapons.unlimited(owner))
 }
 
 /// The `[SuperWeaponTypes]` entries whose `Type=` value (`+0xB4`) is
@@ -1898,9 +1913,10 @@ pub fn superweapon_views_for_owner(
     };
     let current_frame = sim.session.binary_frame() as i32;
     let ares = rules.ares_form();
+    let unlimited = sim.battlefield_unlimited_supers(*owner);
     let mut views = Vec::new();
     for inst in weapons.values() {
-        if !inst.is_active {
+        if !inst.is_active && !unlimited {
             continue;
         }
         let type_id_str = sim.interner.resolve(inst.type_id);
@@ -1908,15 +1924,30 @@ pub fn superweapon_views_for_owner(
             continue;
         };
         let paid_source = paid_pair_source(rules, sw_type);
-        let display = inst.sidebar_display(
-            sw_type,
-            current_frame,
-            charge_to_drain_ratio(rules, sw_type),
-            ares,
-        );
+        let display = if unlimited {
+            let draining = sw_type.use_charge_drain && inst.charge_drain_state == 2;
+            SuperWeaponDisplay {
+                stage: 54,
+                draw_progress: false,
+                status: Some(if draining {
+                    SuperWeaponStatus::Active
+                } else {
+                    SuperWeaponStatus::Ready
+                }),
+            }
+        } else {
+            inst.sidebar_display(
+                sw_type,
+                current_frame,
+                charge_to_drain_ratio(rules, sw_type),
+                ares,
+            )
+        };
         let native_can_fire = if paid_source.is_some() {
             sim.paid_super_weapon_selection(*owner)
                 .is_some_and(|selection| selection.destination == inst.type_id)
+        } else if unlimited && !sw_type.post_click {
+            true
         } else {
             inst.can_fire(sw_type)
         };
@@ -1944,8 +1975,8 @@ pub fn superweapon_views_for_owner(
             display_name: type_id_str.to_string(),
             progress: display.stage as f32 / 54.0,
             display,
-            is_ready: inst.is_ready,
-            is_online: !inst.is_suspended,
+            is_ready: unlimited || inst.is_ready,
+            is_online: unlimited || !inst.is_suspended,
             should_flash_tab: inst.should_flash_tab(sw_type, current_frame),
             can_fire: native_can_fire,
             can_afford,
@@ -1965,11 +1996,13 @@ pub fn superweapon_views_for_owner(
                             .super_weapon_metadata(type_id_str)
                             .is_some_and(|metadata| metadata.charge().unstoppable()),
                 )
+                .filter(|refusal| !unlimited || *refusal != AresCameoRefusal::ManualFireDisabled)
             } else {
                 None
             },
             ready_shots: inst.ready_shots(),
-            ares_show_cameo: !ares
+            ares_show_cameo: unlimited
+                || !ares
                 || sw_type.sw_show_cameo
                 || !rules
                     .super_weapon_target_policy(type_id_str)
@@ -1995,6 +2028,7 @@ pub(crate) fn tick_house_superweapon_instances(
             .houses
             .get(&owner)
             .is_some_and(|house| house.is_controlled_by_human(sim.session.rule_policy()));
+    let unlimited = sim.battlefield_unlimited_supers(owner);
     for name in &rules.super_weapon_order {
         let Some(type_id) = house_super(&sim.interner, &sim.super_weapons, owner, name) else {
             continue;
@@ -2010,9 +2044,11 @@ pub(crate) fn tick_house_superweapon_instances(
             let fade = instance.step_fade();
             instance.step_building_charges();
             let charge_drain = sw.is_some_and(|sw| sw.use_charge_drain);
-            let running = instance.is_active
-                && (!instance.is_ready || charge_drain)
-                && !instance.is_suspended
+            let assisted_drain = unlimited && charge_drain && instance.charge_drain_state == 2;
+            let running = (assisted_drain
+                || (instance.is_active
+                    && (!instance.is_ready || charge_drain)
+                    && !instance.is_suspended))
                 && instance.charge_start_tick != -1;
             let expired = running && instance.charge_timer().expired(current_frame as i32);
             // Ares SuperClass_Update_DrainMoney100358A0 (hook 6CBD6B), on a
@@ -2088,6 +2124,58 @@ pub(crate) fn tick_house_superweapon_instances(
                 sw_type: type_id,
             });
         }
+    }
+}
+
+impl Simulation {
+    /// Whether the offline Battlefield Assist override applies to this house.
+    pub fn battlefield_unlimited_supers(&self, owner: InternedId) -> bool {
+        self.super_weapons.unlimited(owner)
+    }
+
+    pub(crate) fn set_battlefield_unlimited_supers(
+        &mut self,
+        owner: InternedId,
+        enabled: bool,
+        rules: &RuleSet,
+        effects: &mut FrameEffects<'_>,
+    ) -> bool {
+        if self.battlefield_unlimited_supers(owner) == enabled {
+            return false;
+        }
+        let Some(weapons) = self.super_weapons.get(&owner) else {
+            return false;
+        };
+        let types: Vec<_> = weapons.keys().copied().collect();
+        self.super_weapons
+            .set_unlimited_house(enabled.then_some(owner));
+        if !enabled {
+            Self::retire_paid_selections(
+                &mut self.substrate,
+                &mut self.sound_events,
+                &mut self.super_weapons,
+                rules,
+                owner,
+            );
+        }
+        for sw_type in types {
+            if !enabled
+                && let Some(sw) = rules.super_weapon(self.interner.resolve(sw_type))
+                && sw.use_charge_drain
+                && let Some(instance) = self.super_weapons.instance_mut(&owner, &sw_type)
+                && instance.charge_drain_state == 2
+                && (!instance.is_active || instance.is_suspended)
+            {
+                instance.charge_drain_state = -1;
+                instance.store_charge_timer(CdTimer::from_raw(-1, instance.recharge_time(sw)));
+                if rules.ares_form() {
+                    deactivate_ares_handler(self, rules, owner, sw_type, sw, true, effects);
+                }
+            }
+            self.sound_events
+                .emit(SimSoundEvent::SuperWeaponStatusChanged { owner, sw_type });
+        }
+        true
     }
 }
 

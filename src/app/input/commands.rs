@@ -869,17 +869,29 @@ pub(crate) fn launch_super_weapon_at_cell(
     action: PlaceAction<'_>,
     (rx, ry): (u16, u16),
 ) {
+    let Some(owner) = preferred_command_owner(&match_state.sim_runtime) else {
+        return;
+    };
+    let unlimited = match_state.sim_runtime.runtime().is_some_and(|runtime| {
+        let sim = &runtime.simulation;
+        sim.interner()
+            .get(&owner)
+            .is_some_and(|owner| sim.battlefield_unlimited_supers(owner))
+    });
     let Some(section) =
         crate::app::shell_rules::active_rules(rules_source, shell_rules, &match_state.sim_runtime)
-            .and_then(|rules| special_place_type(rules, armed, action))
+            .and_then(|rules| {
+                if unlimited {
+                    rules.super_weapon(armed).map(|_| armed)
+                } else {
+                    special_place_type(rules, armed, action)
+                }
+            })
             .map(str::to_owned)
     else {
         return;
     };
     let section = section.as_str();
-    let Some(owner) = preferred_command_owner(&match_state.sim_runtime) else {
-        return;
-    };
     let sw_type_id = intern_in_sim(&mut match_state.sim_runtime, section);
     queue_super_weapon_click(match_state, &owner, sw_type_id, (rx, ry));
     log::info!(

@@ -247,7 +247,12 @@ pub(crate) fn try_fire(
         {
             continue;
         }
-        if !super::is_charged(&sim.super_weapons, owner, sw_type_id) {
+        if !sim
+            .super_weapons
+            .get(&owner)
+            .and_then(|supers| supers.get(&sw_type_id))
+            .is_some_and(|instance| instance.is_ready())
+        {
             continue;
         }
         // Reject extension-gated types before target search can consume RNG.
@@ -535,16 +540,18 @@ pub(super) fn fire_extension_automatic(
     if !super::money::can_afford(&sim.houses, owner, sw) {
         return false;
     }
-    if !super::super_weapon_available(
-        &sim.substrate.entities,
-        &sim.interner,
-        &sim.session,
-        &sim.houses,
-        &sim.super_weapons,
-        rules,
-        owner,
-        &sw.id,
-    ) {
+    if !(manual && sim.battlefield_unlimited_supers(owner))
+        && !super::super_weapon_available(
+            &sim.substrate.entities,
+            &sim.interner,
+            &sim.session,
+            &sim.houses,
+            &sim.super_weapons,
+            rules,
+            owner,
+            &sw.id,
+        )
+    {
         return false;
     }
     if !extension_constraints(

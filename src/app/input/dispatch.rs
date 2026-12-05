@@ -382,6 +382,10 @@ fn handle_mouse_input_inner(state: &mut AppState, button: MouseButton, btn_state
     }
     match crate::app::input::chrome_input::mouse_button(state, button, pressed) {
         ChromeRoute::Tactical => {
+            if crate::app::presentation::yuri_assistant::drop_pointer(state, button, pressed, false)
+            {
+                return;
+            }
             let mut sounds = UiSounds::default();
             let rules_source = crate::app::shell_rules::RulesSource::of(
                 state.frontend.shell_route,
@@ -418,6 +422,10 @@ fn handle_mouse_input_inner(state: &mut AppState, button: MouseButton, btn_state
             );
         }
         ChromeRoute::Minimap => {
+            if crate::app::presentation::yuri_assistant::drop_pointer(state, button, pressed, true)
+            {
+                return;
+            }
             let mut sounds = UiSounds::default();
             let rules_source = crate::app::shell_rules::RulesSource::of(
                 state.frontend.shell_route,

@@ -24,6 +24,8 @@ pub enum BattlefieldAssistAction {
     ReturnAll,
     SetProtectionEnabled(bool),
     SetProtectionResponse(ProtectionResponse),
+    SetUnlimitedSupers(bool),
+    AirDrop { unit: u32, cell: (u16, u16) },
 }
 
 #[derive(
@@ -683,6 +685,12 @@ impl Simulation {
                 }
                 old != settings
             }
+            BattlefieldAssistAction::SetUnlimitedSupers(on) => {
+                self.set_battlefield_unlimited_supers(house, on, rules, effects)
+            }
+            BattlefieldAssistAction::AirDrop { unit, cell } => {
+                self.battlefield_airdrop(house, unit, cell, rules, effects)
+            }
             BattlefieldAssistAction::ToggleUnit { id, returning }
             | BattlefieldAssistAction::ToggleBuilding { id, returning } => {
                 if !self.battlefield_assist_borrow(source) {
@@ -937,10 +945,25 @@ impl Simulation {
         }
     }
 
+    pub(crate) fn battlefield_unlimited_supers_for_save(&self) -> Option<InternedId> {
+        self.super_weapons.unlimited_house()
+    }
+
+    pub(crate) fn restore_battlefield_unlimited_supers(&mut self, house: InternedId) {
+        if self.battlefield_assist_mode()
+            && self.session.current_house() == Some(house)
+            && self.houses.contains_key(&house)
+            && self.super_weapons.get(&house).is_some()
+        {
+            self.super_weapons.set_unlimited_house(Some(house));
+        }
+    }
+
     pub(crate) fn battlefield_assist_digest(&self) -> Option<u64> {
         let controls = self.battlefield_assist_state_for_save();
         let protection = self.battlefield_protection_for_save();
-        if controls.is_none() && protection.is_none() {
+        let unlimited_supers = self.battlefield_unlimited_supers_for_save();
+        if controls.is_none() && protection.is_none() && unlimited_supers.is_none() {
             return None;
         }
         let mut hasher = StateHasher::new();
@@ -953,7 +976,149 @@ impl Simulation {
             b"battlefield-assist-protection-v1".hash(&mut hasher);
             protection.hash(&mut hasher);
         }
+        if let Some(house) = unlimited_supers {
+            b"battlefield-assist-unlimited-supers-v1".hash(&mut hasher);
+            house.hash(&mut hasher);
+        }
         Some(hasher.finish())
+    }
+
+    /// Whether the requested drop target is a real cell in the playable field.
+    pub fn battlefield_airdrop_contains(&self, cell: (u16, u16)) -> bool {
+        let terrain = self.map.resolved_terrain.as_ref();
+        terrain.is_some_and(|grid| grid.cell(cell.0, cell.1).is_some())
+            && crate::sim::cell_rect::cell_is_in_playfield_height_aware(
+                (i32::from(cell.0), i32::from(cell.1)),
+                self.playfield_bounds(),
+                terrain,
+            )
+    }
+
+    fn battlefield_airdrop(
+        &mut self,
+        house: InternedId,
+        unit: u32,
+        cell: (u16, u16),
+        rules: &RuleSet,
+        effects: &mut FrameEffects<'_>,
+    ) -> bool {
+        use crate::rules::object_type::ObjectCategory;
+        use crate::sim::find_nearby_cell::{
+            NearbyArgs, NearbyFootprint, PassabilityArgs, nearby_passable_cell,
+        };
+
+        let Some(ty) = rules
+            .all_objects()
+            .nth(unit as usize)
+            .filter(|ty| ty.category != ObjectCategory::Building)
+        else {
+            return false;
+        };
+        if !self.battlefield_airdrop_contains(cell) {
+            return false;
+        }
+        let Some(id) = self.construct_resolved_object_limbo_at_height(
+            ty, house, cell.0, cell.1, 0, 0, rules, effects,
+        ) else {
+            return false;
+        };
+        if self.drop_battlefield_unit(id, cell, ty.category, rules, effects) {
+            return true;
+        }
+        let seed = (i32::from(cell.0), i32::from(cell.1));
+        let nearby = nearby_passable_cell(
+            self.playfield_bounds(),
+            self.playfield_size_height(),
+            &self.substrate.occupancy,
+            &self.substrate.raw_cell_occupation,
+            &self.substrate.entities,
+            &self.terrain_objects,
+            self.map.zone_grid.as_ref(),
+            self.map.path_grid.as_deref(),
+            self.map.resolved_terrain.as_ref(),
+            self.map.overlay_grid.as_ref(),
+            self.session.binary_frame(),
+            seed,
+            NearbyArgs {
+                passability: PassabilityArgs {
+                    speed_type: ty.speed_type,
+                    movement_zone: ty.movement_zone,
+                    required_zone_id: None,
+                    bridge_aware_zone: false,
+                },
+                footprint: NearbyFootprint::new(1, 1),
+                allow_bridge_cells: false,
+                check_height: false,
+                require_burrowable: false,
+                check_occupancy: true,
+                target_cell: Some(seed),
+                options: Default::default(),
+            },
+        );
+        if nearby.is_some_and(|nearby| {
+            nearby != cell && self.drop_battlefield_unit(id, nearby, ty.category, rules, effects)
+        }) {
+            return true;
+        }
+        self.discard_constructed_limbo(id, rules, effects);
+        false
+    }
+
+    fn drop_battlefield_unit(
+        &mut self,
+        id: u64,
+        cell: (u16, u16),
+        category: crate::rules::object_type::ObjectCategory,
+        rules: &RuleSet,
+        effects: &mut FrameEffects<'_>,
+    ) -> bool {
+        use crate::sim::components::DriveCoord;
+        let Some(entity) = self
+            .substrate
+            .entities
+            .get_mut(id)
+            .filter(|entity| entity.in_limbo())
+        else {
+            return false;
+        };
+        // The retail parachute call can leave this bit set on a refused drop.
+        entity.on_bridge.store(false);
+        if let Some(locomotor) = entity.locomotor.as_mut() {
+            locomotor.store_ground_layer(false);
+        }
+
+        let point = crate::sim::projectile::cell_ground_coord(
+            self.map.resolved_terrain.as_ref(),
+            cell.0,
+            cell.1,
+        );
+        let mut landing = DriveCoord {
+            x: point.x,
+            y: point.y,
+            z: point.z.saturating_add(rules.general.flight_level.max(500)),
+        };
+        let mut spot = 0;
+        if category == crate::rules::object_type::ObjectCategory::Infantry {
+            let Some(slot) = Self::place_infantry_in_ground_cell(
+                &self.interner,
+                &mut self.scenario_rng,
+                &self.substrate,
+                &self.map.resolved_terrain,
+                rules,
+                landing,
+            ) else {
+                return false;
+            };
+            spot = slot;
+            let head =
+                crate::sim::movement::walk_head::selected_head(landing, spot, landing.z, false);
+            landing.x = head.x;
+            landing.y = head.y;
+        }
+        crate::sim::aircraft::drop_payload::spawn_parachuted(
+            self, rules, id, landing, spot, effects,
+        )
+        .is_ok()
     }
 }
 
@@ -1017,6 +1182,136 @@ mod tests {
             &mut FrameEffects::default(),
         )
         .is_ok()
+    }
+
+    #[test]
+    fn battlefield_airdrop_parachutes_player_units_and_refuses_invalid_orders() {
+        let (mut sim, _, [local, _, _]) = scenario();
+        let rules = RuleSet::from_ini(&crate::sim::arena_fixture::clear_ground_ini(
+            "[Water]\nFloat=100%\nTrack=0%\nFoot=0%\n\
+             [InfantryTypes]\n0=RIDER\n[RIDER]\nStrength=100\nSpeed=4\n\
+             [VehicleTypes]\n0=TANK\n1=SHIP\n[TANK]\nStrength=200\nSpeed=6\n\
+             Locomotor={4A582741-9839-11D1-B709-00A024DDAFD1}\n\
+             [SHIP]\nStrength=200\nSpeed=6\nNaval=yes\nSpeedType=Float\nMovementZone=Water\n\
+             Locomotor={2BEA74E1-7CCA-11D3-BE14-00104B62A16C}\n\
+             [AircraftTypes]\n0=PLANE\n[PLANE]\nStrength=200\nSpeed=12\n\
+             Locomotor={4A582746-9839-11D1-B709-00A024DDAFD1}\n\
+             [BuildingTypes]\n0=PLANT\n[PLANT]\nStrength=200\n",
+        ))
+        .unwrap();
+        crate::sim::arena_fixture::flat_ground(&mut sim, &rules);
+        crate::sim::arena_fixture::flood(&mut sim, &rules, 32, [(14, 14), (14, 15)]);
+        let index = |name| rules.all_objects().position(|ty| ty.id == name).unwrap() as u32;
+        for (name, cell) in [
+            ("RIDER", (10, 10)),
+            ("TANK", (11, 11)),
+            ("PLANE", (12, 12)),
+            ("SHIP", (14, 14)),
+        ] {
+            assert!(
+                apply(
+                    &mut sim,
+                    &rules,
+                    BattlefieldAssistAction::AirDrop {
+                        unit: index(name),
+                        cell,
+                    }
+                ),
+                "{name}"
+            );
+            let entity = sim
+                .entities()
+                .values()
+                .find(|entity| sim.interner().resolve(entity.type_ref()) == name)
+                .unwrap();
+            assert_eq!(entity.owner(), local);
+            assert_eq!((entity.position.rx(), entity.position.ry()), cell);
+            assert!(entity.is_falling_down());
+        }
+        let count = sim.entities().values().count();
+        for (unit, cell) in [
+            (index("PLANT"), (10, 10)),
+            (u32::MAX, (10, 10)),
+            (index("RIDER"), (u16::MAX, 10)),
+        ] {
+            assert!(!apply(
+                &mut sim,
+                &rules,
+                BattlefieldAssistAction::AirDrop { unit, cell }
+            ));
+        }
+        assert_eq!(sim.entities().values().count(), count);
+    }
+
+    #[test]
+    fn battlefield_unlimited_supers_are_ready_without_grants_and_restore_from_saves() {
+        use crate::sim::superweapon::{construct_house_supers, superweapon_views_for_owner};
+        use BattlefieldAssistAction::SetUnlimitedSupers;
+
+        let (mut sim, _, [local, opponent, _]) = scenario();
+        let rules = RuleSet::from_ini(&crate::sim::arena_fixture::clear_ground_ini(
+            "[SuperWeaponTypes]\n0=REVEAL\n1=STORM\n\
+             [REVEAL]\nType=PsychicReveal\nRechargeTime=100\n\
+             [STORM]\nType=LightningStorm\nRechargeTime=100\n",
+        ))
+        .unwrap();
+        crate::sim::arena_fixture::flat_ground(&mut sim, &rules);
+        for house in [local, opponent] {
+            construct_house_supers(
+                &mut sim.interner,
+                &mut sim.native_unique_ids,
+                &mut sim.super_weapons,
+                0,
+                &rules,
+                house,
+                false,
+            );
+        }
+        let fire = |sim: &mut Simulation| {
+            let reveal = sim.interner.get("REVEAL").unwrap();
+            sim.place_super_weapon(
+                &rules,
+                local,
+                reveal,
+                (10, 10),
+                None,
+                &mut FrameEffects::default(),
+            )
+        };
+        assert!(superweapon_views_for_owner(&sim, &rules, &local).is_empty());
+        assert!(!fire(&mut sim));
+        assert!(apply(&mut sim, &rules, SetUnlimitedSupers(true)));
+        let views = superweapon_views_for_owner(&sim, &rules, &local);
+        assert_eq!(views.len(), 2);
+        assert!(views.iter().all(|view| view.is_ready && view.can_fire));
+        assert!(superweapon_views_for_owner(&sim, &rules, &opponent).is_empty());
+        assert!(fire(&mut sim));
+        assert!(fire(&mut sim));
+        let reveal = sim.interner.get("REVEAL").unwrap();
+        assert_eq!(
+            sim.sound_events
+                .iter()
+                .filter(|event| matches!(
+                    event,
+                    crate::sim::world::SimSoundEvent::SuperWeaponLaunched { owner, sw_type, .. }
+                        if *owner == local && *sw_type == reveal
+                ))
+                .count(),
+            2,
+        );
+
+        let save = GameSnapshot::save(&sim, 0, 0, "Unlimited superweapons", 0);
+        let mut restored = GameSnapshot::load(&save)
+            .unwrap()
+            .into_simulation_for_test();
+        assert_eq!(
+            restored.battlefield_assist_digest(),
+            sim.battlefield_assist_digest()
+        );
+        assert!(fire(&mut restored));
+        assert!(apply(&mut restored, &rules, SetUnlimitedSupers(false)));
+        assert!(superweapon_views_for_owner(&restored, &rules, &local).is_empty());
+        assert!(!fire(&mut restored));
     }
 
     fn issue_attack(sim: &mut Simulation, rules: &RuleSet, attacker: u64, target: u64) -> bool {

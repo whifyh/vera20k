@@ -20,6 +20,7 @@ use crate::app::{AppState, PlatformState};
 use crate::render::batch::{InstanceBufferPool, SpriteInstance};
 use crate::render::bit_font::{BitFont, TextRaster};
 use crate::render::shell_text::{ScissorRect, TextRect};
+use crate::rules::object_type::ObjectCategory;
 use crate::sim::intern::InternedId;
 use crate::sim::world::{
     BattlefieldAssistAction, PlayerProtection, ProtectionResponse, Simulation,
@@ -33,7 +34,16 @@ const SAMPLE_FRAMES: u64 = 12;
 const WIDTH: i32 = 384;
 const TITLE: i32 = 32;
 const DISPLAY_MENU_HEIGHT: i32 = 96;
-const ACTION_MENU_HEIGHT: i32 = 177;
+const DROP_ROW: i32 = 173;
+const ACTION_MENU_HEIGHT: i32 = 204;
+const DROP_LIST_TOP: i32 = 64;
+const DROP_LIST_ROW: i32 = 23;
+const DROP_PAGE_SIZE: usize = 10;
+const DROP_CATEGORIES: [(ObjectCategory, &str); 3] = [
+    (ObjectCategory::Infantry, "VERA:YuriDropInfantry"),
+    (ObjectCategory::Vehicle, "VERA:YuriDropVehicles"),
+    (ObjectCategory::Aircraft, "VERA:YuriDropAircraft"),
+];
 const PROTECTION_ROW: i32 = 119;
 const CONTROL_HEIGHT: i32 = 25;
 const MODE_X: i32 = 202;
@@ -66,6 +76,9 @@ pub(crate) struct YuriAssistant {
     dropdown: Option<Dropdown>,
     dropdown_offset: usize,
     pointer: [Option<Control>; 3],
+    drop_picker: Option<DropPicker>,
+    armed_drop: Option<DropUnit>,
+    drop_pressed: bool,
     /// Eligible House -> marker enabled. Both this map and the player's
     /// exceptions are local display state scoped to the installed scenario.
     enemies: HashMap<InternedId, bool>,
@@ -106,6 +119,9 @@ impl YuriAssistant {
         self.open = open;
         if !open {
             self.dropdown = None;
+            self.drop_picker = None;
+            self.armed_drop = None;
+            self.drop_pressed = false;
         }
         self.next_sample = None;
         self.changed();
@@ -387,6 +403,33 @@ fn player_rows(
     rows
 }
 
+#[derive(Clone)]
+struct DropUnit {
+    index: u32,
+    id: String,
+    name: String,
+}
+
+struct DropPicker {
+    category: ObjectCategory,
+    units: Vec<DropUnit>,
+    page: usize,
+}
+
+impl DropPicker {
+    fn page_count(&self) -> usize {
+        self.units.len().div_ceil(DROP_PAGE_SIZE).max(1)
+    }
+
+    fn turn_page(&mut self, forward: bool) {
+        self.page = if forward {
+            (self.page + 1).min(self.page_count() - 1)
+        } else {
+            self.page.saturating_sub(1)
+        };
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Dropdown {
     Markers,
@@ -405,6 +448,13 @@ enum Control {
     Protection,
     ProtectionMode(ProtectionResponse),
     ReturnAll,
+    UnlimitedSupers,
+    OpenDropPicker,
+    CloseDropPicker,
+    CancelDrop,
+    DropCategory(ObjectCategory),
+    DropPage(bool),
+    DropUnit(usize),
     Dropdown(Dropdown),
     Switch(Dropdown),
     House(Dropdown, InternedId),
@@ -415,6 +465,7 @@ struct ActionState {
     force_orders: bool,
     borrow_units: bool,
     protection: PlayerProtection,
+    unlimited_supers: bool,
     borrowed: usize,
 }
 
@@ -429,6 +480,7 @@ struct Layout {
     strip_height: i32,
     card_heights: [i32; STRIP_PLAYERS],
     actions: Option<ActionState>,
+    drop_picker: bool,
     dropdown: Option<Dropdown>,
     dropdown_offset: usize,
     dropdown_count: usize,
@@ -468,6 +520,7 @@ impl Layout {
             strip_height: STRIP_HEIGHT,
             card_heights: [0; STRIP_PLAYERS],
             actions,
+            drop_picker: false,
             dropdown: None,
             dropdown_offset: 0,
             dropdown_count: 0,
@@ -508,6 +561,24 @@ impl Layout {
             return (x < 126 && y < TITLE).then_some(Control::Open);
         }
         let menu_height = self.menu_height();
+        if self.drop_picker {
+            if x >= WIDTH || y >= menu_height {
+                return None;
+            }
+            return Some(match (x, y) {
+                (346..=383, 0..=31) => Control::CloseDropPicker,
+                (10..=373, 34..=58) => {
+                    Control::DropCategory(DROP_CATEGORIES[(x as usize - 10) / 122].0)
+                }
+                (10..=373, DROP_LIST_TOP..=178) => {
+                    let row = ((y - DROP_LIST_TOP) / DROP_LIST_ROW) as usize;
+                    Control::DropUnit(row * 2 + usize::from(x >= 192))
+                }
+                (10..=147, 179..=203) => Control::DropPage(false),
+                (236..=373, 179..=203) => Control::DropPage(true),
+                _ => Control::Background,
+            });
+        }
         if let Some(dropdown) = self.dropdown
             && (202..374).contains(&x)
             && y >= menu_height
@@ -539,6 +610,8 @@ impl Layout {
             (202..=225, 65..=89) => Control::Switch(Dropdown::Psychic),
             (226..=373, 65..=89) => Control::Dropdown(Dropdown::Psychic),
             (10..=193, 92..=116) if self.actions.is_some() => Control::ForceOrders,
+            (10..=193, DROP_ROW..=197) if self.actions.is_some() => Control::OpenDropPicker,
+            (202..=373, DROP_ROW..=197) if self.actions.is_some() => Control::UnlimitedSupers,
             (202..=373, 92..=116) if self.actions.is_some() => Control::BorrowUnits,
             (202..=373, 146..=170) if self.actions.is_some_and(|actions| actions.borrowed > 0) => {
                 Control::ReturnAll
@@ -564,6 +637,7 @@ fn action_state(matched: &MatchState) -> Option<ActionState> {
         borrow_units: sim.battlefield_assist_borrow(source),
         borrowed: sim.battlefield_assist_loan_count(house),
         protection: sim.battlefield_assist_protection(house),
+        unlimited_supers: sim.battlefield_unlimited_supers(house),
     })
 }
 
@@ -642,7 +716,11 @@ fn layout_for(
             layout.strip_height = height.max(1);
             layout.origin[1] += (layout.strip_height - STRIP_HEIGHT) as f32 * layout.scale;
         }
-        layout.dropdown = assistant.dropdown.filter(|_| layout.open);
+        layout.drop_picker =
+            layout.open && layout.actions.is_some() && assistant.drop_picker.is_some();
+        layout.dropdown = assistant
+            .dropdown
+            .filter(|_| layout.open && !layout.drop_picker);
         layout.dropdown_count = (((clip.y + clip.h) as f32 - layout.origin[1]) / layout.scale
             - layout.menu_height() as f32)
             .max(0.0) as usize
@@ -690,6 +768,13 @@ pub(crate) fn pointer(state: &mut AppState, button: MouseButton, pressed: bool) 
     });
     let assistant = &mut state.match_state.match_presentation.yuri_assistant;
     if pressed {
+        if button == MouseButton::Right
+            && (assistant.armed_drop.is_some() || assistant.drop_picker.is_some())
+        {
+            assistant.pointer[index] = Some(Control::CancelDrop);
+            cancel_drop(state);
+            return true;
+        }
         assistant.pointer[index] = hit;
         return hit.is_some();
     }
@@ -709,6 +794,16 @@ pub(crate) fn wheel(state: &mut AppState, lines: f32) -> bool {
     let position = cursor(state);
     let assistant = &mut state.match_state.match_presentation.yuri_assistant;
     let hit = layout.hit(position, &assistant.rows);
+    if layout.drop_picker && hit.is_some_and(|hit| hit != Control::IntelCard) {
+        if lines != 0.0 {
+            if let Some(picker) = assistant.drop_picker.as_mut() {
+                picker.turn_page(lines < 0.0);
+            }
+            assistant.changed();
+            state.platform.window.request_redraw();
+        }
+        return true;
+    }
     if matches!(hit, Some(Control::House(..))) {
         let max = assistant.rows.len().saturating_sub(layout.dropdown_count);
         assistant.dropdown_offset = if lines > 0.0 {
@@ -750,7 +845,9 @@ pub(crate) fn toggle_panel(state: &mut AppState) -> bool {
 }
 
 pub(crate) fn cancel_pointer(matched: &mut MatchState) {
-    matched.match_presentation.yuri_assistant.pointer = [None; 3];
+    let assistant = &mut matched.match_presentation.yuri_assistant;
+    assistant.pointer = [None; 3];
+    assistant.drop_pressed = false;
 }
 
 pub(crate) fn loan_key(state: &mut AppState, key: KeyCode, repeat: bool) -> bool {
@@ -790,6 +887,128 @@ pub(crate) fn loan_key(state: &mut AppState, key: KeyCode, repeat: bool) -> bool
     true
 }
 
+pub(crate) fn drop_is_armed(matched: &MatchState) -> bool {
+    matched
+        .match_presentation
+        .yuri_assistant
+        .armed_drop
+        .is_some()
+        && assist_player(matched).is_some()
+}
+
+pub(crate) fn cancel_drop(state: &mut AppState) -> bool {
+    let assistant = &mut state.match_state.match_presentation.yuri_assistant;
+    let picker = assistant.drop_picker.take().is_some();
+    let armed = assistant.armed_drop.take().is_some();
+    if picker || armed {
+        assistant.changed();
+        state.platform.window.request_redraw();
+    }
+    picker || armed
+}
+
+pub(crate) fn drop_pointer(
+    state: &mut AppState,
+    button: MouseButton,
+    pressed: bool,
+    minimap: bool,
+) -> bool {
+    if button != MouseButton::Left {
+        return false;
+    }
+    let armed = drop_is_armed(&state.match_state);
+    let assistant = &mut state.match_state.match_presentation.yuri_assistant;
+    if pressed {
+        assistant.drop_pressed = armed;
+        return armed;
+    }
+    if !std::mem::take(&mut assistant.drop_pressed) {
+        return false;
+    }
+    let Some(unit) = assistant
+        .armed_drop
+        .as_ref()
+        .filter(|_| armed)
+        .map(|unit| unit.index)
+    else {
+        return true;
+    };
+    if layout(state).is_some_and(|(layout, _)| {
+        layout
+            .hit(
+                cursor(state),
+                &state.match_state.match_presentation.yuri_assistant.rows,
+            )
+            .is_some()
+    }) {
+        return true;
+    }
+    let matched = &state.match_state;
+    let Some((sim, _, _)) = assist_player(matched) else {
+        return true;
+    };
+    let cell = if minimap {
+        crate::app::presentation::sidebar_render::minimap_input_target(
+            &state.platform,
+            &state.renderer,
+            &state.frontend,
+            matched,
+            matched
+                .sim_runtime
+                .runtime()
+                .map(|runtime| &runtime.resources.rules),
+            &state.settings,
+        )
+        .map(|target| target.cell)
+    } else {
+        Some(
+            crate::app::match_runtime::sim_tick::screen_point_to_world_cell(
+                matched,
+                matched.input.cursor_x,
+                matched.input.cursor_y,
+            ),
+        )
+    };
+    if let Some(cell) = cell.filter(|&cell| sim.battlefield_airdrop_contains(cell)) {
+        queue_battlefield_assist(state, [BattlefieldAssistAction::AirDrop { unit, cell }]);
+    }
+    true
+}
+
+fn open_drop_picker(state: &mut AppState, category: ObjectCategory) {
+    if assist_player(&state.match_state).is_none() {
+        return;
+    }
+    let Some(runtime) = state.match_state.sim_runtime.runtime() else {
+        return;
+    };
+    let mut units: Vec<_> = runtime
+        .resources
+        .rules
+        .all_objects()
+        .enumerate()
+        .filter(|(_, ty)| ty.category == category)
+        .map(|(index, ty)| DropUnit {
+            index: index as u32,
+            id: ty.id.clone(),
+            name: ty
+                .ui_name
+                .as_ref()
+                .map_or_else(|| ty.id.clone(), |key| state.strings.label(key, &ty.id)),
+        })
+        .collect();
+    units.sort_by(|a, b| (&a.name, &a.id).cmp(&(&b.name, &b.id)));
+    let assistant = &mut state.match_state.match_presentation.yuri_assistant;
+    assistant.dropdown = None;
+    assistant.armed_drop = None;
+    assistant.drop_picker = Some(DropPicker {
+        category,
+        units,
+        page: 0,
+    });
+    assistant.changed();
+}
+
 fn activate(state: &mut AppState, control: Control) {
     let assistant = &mut state.match_state.match_presentation.yuri_assistant;
     match control {
@@ -807,7 +1026,32 @@ fn activate(state: &mut AppState, control: Control) {
             assistant.changed();
             capture(state);
         }
+        Control::OpenDropPicker => open_drop_picker(state, ObjectCategory::Infantry),
+        Control::DropCategory(category) => open_drop_picker(state, category),
+        Control::CloseDropPicker => {
+            assistant.drop_picker = None;
+        }
+        Control::CancelDrop => {
+            cancel_drop(state);
+        }
+        Control::DropPage(forward) => {
+            if let Some(picker) = assistant.drop_picker.as_mut() {
+                picker.turn_page(forward);
+                assistant.changed();
+            }
+        }
+        Control::DropUnit(index) => {
+            if let Some(unit) = assistant
+                .drop_picker
+                .as_ref()
+                .and_then(|picker| picker.units.get(picker.page * DROP_PAGE_SIZE + index))
+            {
+                assistant.armed_drop = Some(unit.clone());
+                assistant.drop_picker = None;
+            }
+        }
         Control::ForceOrders
+        | Control::UnlimitedSupers
         | Control::BorrowUnits
         | Control::ReturnAll
         | Control::Protection
@@ -819,6 +1063,9 @@ fn activate(state: &mut AppState, control: Control) {
                     }
                     Control::BorrowUnits => {
                         BattlefieldAssistAction::SetBorrow(!actions.borrow_units)
+                    }
+                    Control::UnlimitedSupers => {
+                        BattlefieldAssistAction::SetUnlimitedSupers(!actions.unlimited_supers)
                     }
                     Control::Protection => {
                         BattlefieldAssistAction::SetProtectionEnabled(!actions.protection.enabled)
@@ -1105,6 +1352,63 @@ fn panel_instances(
         panel_card(&mut rect, 0, 0, 126, TITLE, ACCENT);
         label(&tr("VERA:YuriPanel"), 10, 7, 98, ACCENT);
         label("+", 112, 7, 10, SUBTLE);
+    } else if let Some(picker) = assistant
+        .drop_picker
+        .as_ref()
+        .filter(|_| layout.drop_picker)
+    {
+        panel_card(&mut rect, 0, 0, WIDTH, ACTION_MENU_HEIGHT, ACCENT);
+        label(&tr("VERA:YuriAirDrop"), 10, 7, 290, ACCENT);
+        label("×", 357, 7, 20, TEXT);
+        for (index, (category, key)) in DROP_CATEGORIES.into_iter().enumerate() {
+            let x = 10 + index as i32 * 122;
+            rect([x, 34, 120, 25], CONTROL_FILL, 0.72);
+            if picker.category == category {
+                rect([x, 57, 120, 2], ACCENT, 0.9);
+            }
+            label(&tr(key), x + 6, 38, 108, TEXT);
+        }
+        for (index, unit) in picker
+            .units
+            .iter()
+            .skip(picker.page * DROP_PAGE_SIZE)
+            .take(DROP_PAGE_SIZE)
+            .enumerate()
+        {
+            let x = 10 + (index % 2) as i32 * 182;
+            let y = DROP_LIST_TOP + (index / 2) as i32 * DROP_LIST_ROW;
+            rect([x, y, 180, DROP_LIST_ROW - 1], CONTROL_FILL, 0.72);
+            let name = if unit.name == unit.id {
+                unit.id.clone()
+            } else {
+                format!("{} ({})", unit.name, unit.id)
+            };
+            label(&name, x + 6, y + 3, 168, TEXT);
+        }
+        for (x, key, enabled) in [
+            (10, "VERA:YuriDropPrevious", picker.page > 0),
+            (
+                236,
+                "VERA:YuriDropNext",
+                picker.page + 1 < picker.page_count(),
+            ),
+        ] {
+            rect([x, 179, 138, 19], CONTROL_FILL, 0.72);
+            label(
+                &tr(key),
+                x + 6,
+                179,
+                124,
+                if enabled { TEXT } else { SUBTLE },
+            );
+        }
+        label(
+            &format!("{}/{}", picker.page + 1, picker.page_count()),
+            160,
+            179,
+            68,
+            SUBTLE,
+        );
     } else {
         let menu_height = layout.menu_height();
         panel_card(&mut rect, 0, 0, WIDTH, menu_height, ACCENT);
@@ -1177,6 +1481,21 @@ fn panel_instances(
                     if selected { ACCENT } else { SUBTLE },
                 );
             }
+            rect([10, DROP_ROW, 184, 25], CONTROL_FILL, 0.72);
+            let drop_label = assistant.armed_drop.as_ref().map_or_else(
+                || tr("VERA:YuriAirDrop"),
+                |unit| tr("VERA:YuriDropArmed").replace("{unit}", &unit.name),
+            );
+            label(&drop_label, 18, DROP_ROW + 4, 168, ACCENT);
+            rect([202, DROP_ROW, 172, 25], CONTROL_FILL, 0.72);
+            checkbox(&mut rect, 210, DROP_ROW + 6, actions.unlimited_supers);
+            label(
+                &tr("VERA:YuriUnlimitedSupers"),
+                229,
+                DROP_ROW + 4,
+                137,
+                TEXT,
+            );
             let count =
                 tr("VERA:YuriBorrowedCount").replace("{count}", &actions.borrowed.to_string());
             label(&count, 18, 150, 170, SUBTLE);
@@ -1341,6 +1660,30 @@ mod tests {
     }
 
     #[test]
+    fn drop_picker_keeps_unit_cells_and_paging_inside_the_panel() {
+        let actions = ActionState {
+            force_orders: false,
+            borrow_units: false,
+            protection: PlayerProtection::default(),
+            unlimited_supers: false,
+            borrowed: 0,
+        };
+        let mut layout =
+            Layout::new([0, 0, 640, 360], 1.5, true, 0, false, 0, Some(actions)).unwrap();
+        let hit = |layout: Layout, x, y| layout.hit(layout.raster().point([x, y]), &[]);
+        assert_eq!(hit(layout, 18.0, 185.0), Some(Control::OpenDropPicker));
+        assert_eq!(hit(layout, 212.0, 185.0), Some(Control::UnlimitedSupers));
+
+        layout.drop_picker = true;
+        assert_eq!(
+            hit(layout, 280.0, 40.0),
+            Some(Control::DropCategory(ObjectCategory::Aircraft))
+        );
+        assert_eq!(hit(layout, 260.0, 166.0), Some(Control::DropUnit(9)));
+        assert_eq!(hit(layout, 260.0, 190.0), Some(Control::DropPage(true)));
+    }
+
+    #[test]
     fn dropdown_targets_the_scrolled_player() {
         let players: Vec<_> = (1..=12)
             .map(|id| PlayerRow {
@@ -1360,6 +1703,7 @@ mod tests {
             borrow_units: false,
             borrowed: 1,
             protection: PlayerProtection::default(),
+            unlimited_supers: false,
         });
         let mut layout = Layout::new(
             [100, 60, 880, 540],

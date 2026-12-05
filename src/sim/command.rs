@@ -573,6 +573,11 @@ impl BattlefieldAssistRecord {
             } => (3, id),
             ReturnAll => (4, 0),
             SetProtectionEnabled(enabled) => (7, u64::from(enabled)),
+            SetUnlimitedSupers(enabled) => (9, u64::from(enabled)),
+            AirDrop { unit, cell: (x, y) } => (
+                10,
+                u64::from(unit) | (u64::from(x) << 32) | (u64::from(y) << 48),
+            ),
             SetProtectionResponse(response) => {
                 use crate::sim::world::ProtectionResponse::*;
                 (
@@ -623,6 +628,11 @@ impl BattlefieldAssistRecord {
             }),
             4 if value == 0 => Some(ReturnAll),
             7 if value <= 1 => Some(SetProtectionEnabled(value != 0)),
+            9 if value <= 1 => Some(SetUnlimitedSupers(value != 0)),
+            10 => Some(AirDrop {
+                unit: value as u32,
+                cell: ((value >> 32) as u16, (value >> 48) as u16),
+            }),
             8 => {
                 use crate::sim::world::ProtectionResponse::*;
                 Some(SetProtectionResponse(match value {

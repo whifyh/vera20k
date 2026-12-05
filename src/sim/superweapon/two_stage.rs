@@ -234,6 +234,9 @@ pub(super) fn source_available(
     ) else {
         return false;
     };
+    if super_weapons.unlimited(owner) {
+        return !house.is_defeated();
+    }
     if !instance.is_active || instance.is_suspended {
         return false;
     }
