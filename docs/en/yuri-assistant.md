@@ -64,14 +64,13 @@ type and show as many entries as fit. Scroll over a card to see more players.
   eligible side appear under Neutral. Use the arrows in the title bar if
   the rules define more factions than fit in one row. Use the wheel or drag
   the scrollbar to browse the ten-row list, sorted by tech level from lowest
-  to highest. The picker remembers the last faction and category. The owner
-  starts as **You**. Use the owner selector
-  to choose another active player or the map's **Neutral** house when present.
-  Pick a unit and left-click the battlefield or radar to drop it for the
-  selected owner at that spot. The game looks for a nearby landing cell if
-  needed. You can target shrouded cells. Click again to
-  drop another unit. Click **×** beside the unit name, right-click, or press
-  **Esc** to exit targeting mode.
+  to highest. The owner starts as **You**. Use the owner selector to choose
+  another active player or the map's **Neutral** house when present.
+  Select a unit and left-click the battlefield or radar to drop it for the
+  selected owner. The game looks for a nearby landing cell if needed. You
+  can target shrouded cells. The picker stays open for switching units and
+  restores your last unit when reopened. Right-drag the battlefield to pan
+  while aiming. Click **Cancel drop** to stop targeting and keep browsing.
 - **MiG Strikes (J)** enables a hotkey for the selected units or buildings.
   Press **J** to mark the selection for repeated Boris-style strikes. If the
   whole selection is already marked, **J** clears it. The target carries an

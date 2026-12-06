@@ -133,15 +133,6 @@ pub(crate) fn in_game_key_edge(
     {
         return;
     }
-    if is_escape
-        && edge.state.is_pressed()
-        && !edge.repeat
-        && !locked
-        && !paused_at_event
-        && crate::app::presentation::yuri_assistant::cancel_drop(state)
-    {
-        return;
-    }
     let binding_key = hotkeys::binding_logical_key(edge.logical, edge.unmodified, edge.location);
     let mut resolution = state.match_state.input.hotkey_bindings.resolve_event(
         binding_key,
