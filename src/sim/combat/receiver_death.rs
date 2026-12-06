@@ -740,13 +740,9 @@ fn finish_concrete_death(
         );
     }
 
-    // InfantryClass::ReceiveDamage reads the killing call's InfDeath off its
-    // warhead argument with no null test (`0x00518362..0x00518369`).
-    // commit_entities hands every production kill that call's record, whose
-    // warhead its receiver resolved (a record it cannot resolve does no
-    // damage). Only a receiver fixture without one falls back, to the
-    // constructor's InfDeath.
-    // The plan holds it (`DeathPlan::inf_death`), a module's choice or this.
+    // InfantryClass::ReceiveDamage reads InfDeath from the killing warhead
+    // (`0x00518362..0x00518369`). The death plan also accounts for explicit
+    // receiver overrides, such as Player Protection poison, and module answers.
     let inf_death = plan.inf_death;
     if category == EntityCategory::Infantry {
         // `InfantryClass::ReceiveDamage` on result 4 (`0x00518077..0x0051808E`):

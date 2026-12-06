@@ -3042,6 +3042,78 @@ mod tests {
     }
 
     #[test]
+    fn protection_poison_kills_infantry_with_the_radiation_death_animation() {
+        let (mut sim, _, _) = scenario();
+        let ini = crate::sim::arena_fixture::clear_ground_ini(
+            "[General]\nInfantryNuked=NUKEDIE\n[Animations]\n0=NUKEDIE\n\
+             [InfantryTypes]\n0=DESO\n[DESO]\nStrength=100\nSpeed=4\nImmuneToRadiation=yes\n\
+             [VehicleTypes]\n0=TANK\n[TANK]\nStrength=100\nSpeed=6\n",
+        );
+        let art = IniFile::from_str("[NUKEDIE]\nEnd=20\n");
+        let mut rules = RuleSet::from_ini_with_fixed_art_for_test(&ini, &art).unwrap();
+        let mut registry = crate::rules::art_data::ArtRegistry::from_ini(&art);
+        registry.bind_anim_frame_count_for_test("NUKEDIE", 20);
+        rules.install_art_data(registry);
+        crate::sim::arena_fixture::flat_ground(&mut sim, &rules);
+        let target = sim
+            .spawn_object("TANK", "Local", 12, 10, 0, &rules)
+            .unwrap();
+        let infantry = sim
+            .spawn_object("DESO", "Enemy", 10, 10, 0, &rules)
+            .unwrap();
+        let vehicle = sim
+            .spawn_object("TANK", "Enemy", 11, 10, 0, &rules)
+            .unwrap();
+
+        assert!(apply(
+            &mut sim,
+            &rules,
+            BattlefieldAssistAction::SetProtectionEnabled(true)
+        ));
+        for (effect, enabled) in [
+            (ProtectionEffect::Poison, true),
+            (ProtectionEffect::Retreat, false),
+        ] {
+            assert!(apply(
+                &mut sim,
+                &rules,
+                BattlefieldAssistAction::SetProtectionEffect { effect, enabled }
+            ));
+        }
+        for attacker in [infantry, vehicle] {
+            sim.substrate
+                .entities
+                .get_mut(attacker)
+                .unwrap()
+                .health
+                .set_for_test(2);
+            assert!(issue_attack(&mut sim, &rules, attacker, target));
+        }
+
+        sim.session.set_binary_frame_for_test(52);
+        sim.tick_protection_debuffs(&rules, None, &mut FrameEffects::default());
+        for attacker in [infantry, vehicle] {
+            assert_eq!(sim.entities().get(attacker).unwrap().health.current(), 1);
+        }
+        assert_eq!(sim.anims().count(), 0);
+
+        sim.session.set_binary_frame_for_test(103);
+        sim.tick_protection_debuffs(&rules, None, &mut FrameEffects::default());
+        for attacker in [infantry, vehicle] {
+            assert!(
+                sim.entities()
+                    .get(attacker)
+                    .is_none_or(|actor| !actor.is_alive())
+            );
+        }
+        let animations: Vec<_> = sim
+            .anims()
+            .map(|(_, anim)| sim.interner.resolve(anim.type_id()))
+            .collect();
+        assert_eq!(animations, ["NUKEDIE"]);
+    }
+
+    #[test]
     fn protection_legacy_poison_gets_a_finite_timer_on_load() {
         let (mut sim, rules, _) = scenario();
         let actor = sim

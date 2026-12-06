@@ -3,12 +3,14 @@
 use std::collections::BTreeMap;
 
 use super::{FrameEffects, ProtectionEffect, ProtectionEffects, Simulation, live_assist_subject};
+use crate::map::entities::EntityCategory;
 use crate::rules::overlay_types::OverlayTypeRegistry;
 use crate::rules::ruleset::RuleSet;
 use crate::sim::combat::{EntityDamageEvent, RAD_NO_ATTACKER, ReceiverCallFlags};
 use crate::util::{fixed_math::RA2_LOGIC_FRAMES_PER_SECOND, save_codec};
 
 const POISON_DURATION_FRAMES: u32 = 240 * RA2_LOGIC_FRAMES_PER_SECOND;
+const RADIATION_INF_DEATH: i32 = 7; // [General] InfantryNuked
 
 #[derive(Debug, Clone, Copy, Hash, serde::Serialize, serde::Deserialize)]
 struct Poison {
@@ -255,26 +257,30 @@ impl Simulation {
             // the usual health and death receivers without a weapon hit.
             let warhead = self.interner.intern("");
             for (id, damage) in hits {
-                if !self
+                let Some(actor) = self
                     .substrate
                     .entities
                     .get(id)
-                    .is_some_and(live_assist_subject)
-                {
+                    .filter(|actor| live_assist_subject(actor))
+                else {
                     continue;
-                }
-                let event = EntityDamageEvent::direct_receiver(
-                    id,
-                    damage,
-                    0,
-                    RAD_NO_ATTACKER,
-                    None,
-                    warhead,
-                    ReceiverCallFlags {
-                        ignore_defenses: true,
-                        arg6: false,
-                    },
-                );
+                };
+                let event = EntityDamageEvent {
+                    infantry_death_override: (actor.category() == EntityCategory::Infantry)
+                        .then_some(RADIATION_INF_DEATH),
+                    ..EntityDamageEvent::direct_receiver(
+                        id,
+                        damage,
+                        0,
+                        RAD_NO_ATTACKER,
+                        None,
+                        warhead,
+                        ReceiverCallFlags {
+                            ignore_defenses: true,
+                            arg6: false,
+                        },
+                    )
+                };
                 self.commit_direct_damage_receiver(rules, registry, event, effects);
             }
         }
