@@ -71,6 +71,9 @@ type and show as many entries as fit. Scroll over a card to see more players.
     current allegiance.
   - **Poison** lasts 240 game seconds and drains 70% of the attacker's
     maximum health at application over that time, rounded down to whole HP.
+    Poisoned units pause passive healing, including elite self-healing and
+    Tech Hospital or Machine Shop bonuses. Repair units and depots can still
+    repair them.
     Poisoned units show a green drop. Infantry killed by poison use the
     radiation death animation.
   - **Weaken** reduces firepower, armor, movement speed, firing rate, weapon

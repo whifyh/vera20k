@@ -88,6 +88,11 @@ impl Simulation {
         self.session.battlefield_assist.debuffs.get(&id)
     }
 
+    pub(in crate::sim::world) fn battlefield_assist_is_poisoned(&self, id: u64) -> bool {
+        self.battlefield_assist_debuffs(id)
+            .is_some_and(ProtectionDebuffs::is_poisoned)
+    }
+
     pub(crate) fn battlefield_debuffs_for_save(&self) -> Option<&BTreeMap<u64, ProtectionDebuffs>> {
         self.battlefield_assist_has_debuffs()
             .then_some(&self.session.battlefield_assist.debuffs)

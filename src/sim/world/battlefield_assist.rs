@@ -3042,6 +3042,115 @@ mod tests {
     }
 
     #[test]
+    fn protection_poison_pauses_passive_healing_but_allows_repairs() {
+        use crate::sim::combat::{EntityDamageEvent, ReceiverCallFlags};
+        use crate::sim::radio::{self, RadioMessage, RadioPayload, RadioResponse};
+
+        let (mut sim, _, [_, enemy, _]) = scenario();
+        let rules = RuleSet::from_ini(&crate::sim::arena_fixture::clear_ground_ini(
+            "[General]\nRepairRate=.125\nRepairStep=5\n\
+             SelfHealInfantryFrames=112\nSelfHealInfantryAmount=5\n\
+             SelfHealUnitFrames=112\nSelfHealUnitAmount=3\n\
+             [InfantryTypes]\n0=GI\n[GI]\nStrength=100\nSpeed=4\n\
+             [VehicleTypes]\n0=TANK\n[TANK]\nStrength=100\nCost=100\nSpeed=6\n\
+             EliteAbilities=SELF_HEAL\n\
+             [BuildingTypes]\n0=HOSPITAL\n1=SHOP\n2=DEPOT\n\
+             [HOSPITAL]\nStrength=200\nInfantryGainSelfHeal=1\n\
+             [SHOP]\nStrength=200\nUnitsGainSelfHeal=1\n\
+             [DEPOT]\nStrength=200\nUnitRepair=yes\n\
+             [Warheads]\n0=Mechanical\n[Mechanical]\n\
+             Verses=100%,100%,100%,100%,100%,100%,100%,100%,100%,100%,100%\n",
+        ))
+        .unwrap();
+        crate::sim::arena_fixture::flat_ground(&mut sim, &rules);
+        crate::sim::credit_income::add_credits(&mut sim.houses, enemy, 100);
+        let depot = sim
+            .spawn_object("DEPOT", "Enemy", 16, 10, 0, &rules)
+            .unwrap();
+        for (kind, x) in [("HOSPITAL", 13), ("SHOP", 14)] {
+            sim.spawn_object(kind, "Enemy", x, 10, 0, &rules).unwrap();
+        }
+        assert_eq!(sim.houses[&enemy].self_heal_infantry(), 1);
+        assert_eq!(sim.houses[&enemy].self_heal_units(), 1);
+
+        let mut spawn_wounded = |kind, x, y| {
+            let id = sim.spawn_object(kind, "Enemy", x, y, 0, &rules).unwrap();
+            let unit = sim.substrate.entities.get_mut(id).unwrap();
+            unit.health.set_for_test(80);
+            if kind == "TANK" {
+                unit.veterancy.set_elite();
+            }
+            id
+        };
+        let tank = spawn_wounded("TANK", 9, 10);
+        let infantry = spawn_wounded("GI", 9, 11);
+        let friendly_tank = spawn_wounded("TANK", 11, 10);
+        let friendly_infantry = spawn_wounded("GI", 11, 11);
+        let mut responses = ProtectionEffects::default();
+        responses.set(ProtectionEffect::Poison, true);
+        responses.set(ProtectionEffect::Retreat, false);
+        for id in [tank, infantry] {
+            sim.apply_protection_debuffs(id, responses, &rules, &mut FrameEffects::default());
+        }
+
+        let tick = |sim: &mut Simulation, frame| {
+            sim.session.set_binary_frame_for_test(frame);
+            sim.advance_tick(&[], Some(&rules), None, Some(rules.overlay_registry()), 33);
+        };
+        let health = |sim: &Simulation, id| sim.entities().get(id).unwrap().health.current();
+        tick(&mut sim, 112);
+        assert_eq!(health(&sim, friendly_tank), 84);
+        assert_eq!(health(&sim, friendly_infantry), 85);
+        assert_eq!(health(&sim, tank), 78);
+        assert_eq!(health(&sim, infantry), 78);
+
+        // The depot sends RepairTick once the unit has arrived and cleared NavCom.
+        sim.substrate
+            .entities
+            .get_mut(tank)
+            .unwrap()
+            .navigation
+            .set_nav_com_for_test(None);
+        assert_eq!(
+            radio::transmit(
+                &mut sim,
+                depot,
+                tank,
+                RadioMessage::RepairTick,
+                RadioPayload::default(),
+                &rules,
+                &mut FrameEffects::default(),
+            ),
+            RadioResponse::Roger,
+        );
+        assert_eq!(health(&sim, tank), 83);
+        let warhead = sim.intern("Mechanical");
+        let repair_hit = EntityDamageEvent::direct_receiver(
+            tank,
+            -7,
+            0,
+            friendly_tank,
+            Some(enemy),
+            warhead,
+            ReceiverCallFlags {
+                ignore_defenses: false,
+                arg6: false,
+            },
+        );
+        sim.commit_direct_damage_receiver(&rules, None, repair_hit, &mut FrameEffects::default());
+        assert_eq!(health(&sim, tank), 90);
+        assert!(sim.battlefield_assist_is_poisoned(tank));
+
+        tick(&mut sim, 240 * RA2_LOGIC_FRAMES_PER_SECOND);
+        assert_eq!(health(&sim, tank), 22);
+        assert_eq!(health(&sim, infantry), 10);
+        assert!(!sim.battlefield_assist_is_poisoned(tank));
+        tick(&mut sim, 3696); // First 112-frame healing pulse after expiry.
+        assert_eq!(health(&sim, tank), 26);
+        assert_eq!(health(&sim, infantry), 15);
+    }
+
+    #[test]
     fn protection_poison_kills_infantry_with_the_radiation_death_animation() {
         let (mut sim, _, _) = scenario();
         let ini = crate::sim::arena_fixture::clear_ground_ini(
