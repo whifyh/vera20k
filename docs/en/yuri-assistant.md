@@ -63,8 +63,9 @@ type and show as many entries as fit. Scroll over a card to see more players.
   sides defined in the active rules. Civilians, animals, and units without an
   eligible side appear under Neutral. Use the arrows in the title bar if
   the rules define more factions than fit in one row. Use the wheel or drag
-  the scrollbar to browse the ten-row list. The picker remembers the last
-  faction and category. The owner starts as **You**. Use the owner selector
+  the scrollbar to browse the ten-row list, sorted by tech level from lowest
+  to highest. The picker remembers the last faction and category. The owner
+  starts as **You**. Use the owner selector
   to choose another active player or the map's **Neutral** house when present.
   Pick a unit and left-click the battlefield or radar to drop it for the
   selected owner at that spot. The game looks for a nearby landing cell if

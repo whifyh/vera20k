@@ -482,6 +482,35 @@ impl DropFaction {
         }
     }
 
+    fn units(
+        self,
+        rules: &RuleSet,
+        countries: &[(SideIdx, CountryBuildMasks)],
+        category: ObjectCategory,
+        strings: &Strings,
+    ) -> Vec<DropUnit> {
+        let mut entries: Vec<_> = rules
+            .all_objects()
+            .enumerate()
+            .filter(|(_, ty)| ty.category == category && self.includes(rules, countries, ty))
+            .map(|(index, ty)| {
+                let unit = DropUnit {
+                    index: index as u32,
+                    id: ty.id.clone(),
+                    name: ty
+                        .ui_name
+                        .as_ref()
+                        .map_or_else(|| ty.id.clone(), |key| strings.label(key, &ty.id)),
+                };
+                (ty.tech_level, unit)
+            })
+            .collect();
+        entries.sort_by(|(level_a, a), (level_b, b)| {
+            (level_a, &a.name, &a.id).cmp(&(level_b, &b.name, &b.id))
+        });
+        entries.into_iter().map(|(_, unit)| unit).collect()
+    }
+
     fn label(self, rules: &RuleSet) -> String {
         let Self::Side(side) = self else {
             return crate::i18n::tr("VERA:YuriDropNeutral");
@@ -1506,21 +1535,7 @@ fn open_drop_picker(state: &mut AppState, faction_index: usize, category: Object
     let countries = DropFaction::countries(rules);
     let factions = DropFaction::tabs(rules, &countries);
     let faction_index = faction_index.min(factions.len() - 1);
-    let faction = factions[faction_index];
-    let mut units: Vec<_> = rules
-        .all_objects()
-        .enumerate()
-        .filter(|(_, ty)| ty.category == category && faction.includes(rules, &countries, ty))
-        .map(|(index, ty)| DropUnit {
-            index: index as u32,
-            id: ty.id.clone(),
-            name: ty
-                .ui_name
-                .as_ref()
-                .map_or_else(|| ty.id.clone(), |key| state.strings.label(key, &ty.id)),
-        })
-        .collect();
-    units.sort_by(|a, b| (&a.name, &a.id).cmp(&(&b.name, &b.id)));
+    let units = factions[faction_index].units(rules, &countries, category, &state.strings);
     let assistant = &mut state.match_state.match_presentation.yuri_assistant;
     assistant.dropdown = None;
     assistant.armed_drop = None;
@@ -2460,6 +2475,33 @@ mod tests {
         assert_eq!(groups("MOONUNIT"), [lunar]);
         for id in ["CIV1", "POLARB", "CAR", "NEUTRALUNIT", "UNOWNED"] {
             assert_eq!(groups(id), [neutral], "{id}");
+        }
+    }
+
+    #[test]
+    fn drop_units_sort_by_tech_level_then_name_and_keep_rules_indices() {
+        let rules = RuleSet::from_ini(&crate::rules::ini_parser::IniFile::from_str(
+            "[InfantryTypes]\n0=ADVANCED\n1=ZULU\n2=CIVILIAN\n3=ALPHA\n4=UNSPECIFIED\n\
+             [ADVANCED]\nTechLevel=8\n[ZULU]\nTechLevel=2\n[CIVILIAN]\nTechLevel=-1\n\
+             [ALPHA]\nTechLevel=2\n[UNSPECIFIED]\nStrength=10\n",
+        ))
+        .unwrap();
+        let units = DropFaction::Neutral.units(
+            &rules,
+            &DropFaction::countries(&rules),
+            ObjectCategory::Infantry,
+            &Strings::new(None),
+        );
+        let ids: Vec<_> = units.iter().map(|unit| unit.id.as_str()).collect();
+        assert_eq!(
+            ids,
+            ["CIVILIAN", "ALPHA", "ZULU", "ADVANCED", "UNSPECIFIED"]
+        );
+        for unit in units {
+            assert_eq!(
+                rules.all_objects().nth(unit.index as usize).unwrap().id,
+                unit.id
+            );
         }
     }
 
