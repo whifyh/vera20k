@@ -51,17 +51,19 @@ type and show as many entries as fit. Scroll over a card to see more players.
 
 - **Player Protection** starts off. Turn it on to intercept attacks targeting
   your units or buildings, including hostile capture, infiltration and
-  sabotage orders. Check any combination of **Berserk**, **Retreat**, **Neutral**,
-  **Poison**, and **Weaken**. Retreat is checked by default. Clearing every
-  checkbox suspends interception.
+  sabotage orders. **Retreat**, **Poison**, and **Weaken** can combine with
+  either **Berserk** or **Neutral**. Checking one of those two clears the
+  other. Older saves with both selected keep Neutral. Retreat is checked
+  by default. Clearing every checkbox suspends interception.
   - **Berserk** applies the Chaos Drone's berserk state for 60 game seconds.
   - **Retreat** sends the attacker near one of its house's surviving buildings.
     If it has no usable destination, it stops. With Berserk checked, the
     attacker goes berserk and keeps its retreat order.
-  - **Neutral** stops the current attack and temporarily moves the attacker
-    to the neutral house. The purple hourglass disappears when it returns
-    to its original house after 60 game seconds. Saving preserves the timer.
-    With Retreat checked, it heads toward its original house's base.
+  - **Neutral** stops the current attack and moves the attacker to the
+    neutral house for 60 game seconds. The unit counts as neutral for defeat
+    checks. When the purple hourglass disappears, the unit returns to its
+    original house if that house is still in play. Saving preserves the
+    timer. With Retreat checked, it heads toward its original house's base.
     An attacker with an active mind-control link keeps that link and its
     current allegiance. Its attack is still intercepted.
   - **Poison** drains health until the attacker dies. The rate is fixed by

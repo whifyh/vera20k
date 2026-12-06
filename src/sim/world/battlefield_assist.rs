@@ -109,7 +109,12 @@ impl ProtectionEffects {
         let bit = 1 << effect as u8;
         self.0 &= !(Self::LEGACY_STOP | bit);
         if enabled {
-            self.0 |= bit;
+            let conflicting_bit = match effect {
+                ProtectionEffect::Berserk => 1 << ProtectionEffect::Neutralize as u8,
+                ProtectionEffect::Neutralize => 1 << ProtectionEffect::Berserk as u8,
+                _ => 0,
+            };
+            self.0 = (self.0 & !conflicting_bit) | bit;
         }
     }
 
@@ -271,6 +276,10 @@ impl Simulation {
         }
         protection.settings.retain(|house, settings| {
             settings.effects.0 &= 0x3f;
+            if settings.effects.contains(ProtectionEffect::Neutralize) {
+                // Older saves could select both effects and have no ordering to restore.
+                settings.effects.set(ProtectionEffect::Neutralize, true);
+            }
             *settings != PlayerProtection::default()
                 && self.houses.contains_key(house)
                 && self.interner.try_resolve(*house).is_some()
@@ -652,22 +661,6 @@ impl Simulation {
             .protection
             .neutralized
             .contains_key(&id)
-    }
-
-    pub(super) fn has_neutralized_attacker_from(&self, owner: InternedId) -> bool {
-        self.session
-            .battlefield_assist
-            .protection
-            .neutralized
-            .iter()
-            .any(|(&id, status)| {
-                status.original == owner
-                    && self
-                        .substrate
-                        .entities
-                        .get(id)
-                        .is_some_and(live_assist_subject)
-            })
     }
 
     pub(super) fn expire_protection_berserk_retreat(&mut self, id: u64) -> bool {
@@ -2476,9 +2469,11 @@ mod tests {
     }
 
     #[test]
-    fn protection_combines_berserk_and_retreat() {
-        for neutralize in [false, true] {
-            let (mut sim, rules, _) = protection_scene();
+    fn protection_retreat_combines_with_the_last_selected_exclusive_effect() {
+        use ProtectionEffect::{Berserk, Neutralize};
+
+        for (first, selected) in [(Berserk, Neutralize), (Neutralize, Berserk)] {
+            let (mut sim, rules, local) = protection_scene();
             let attacker = sim
                 .spawn_object("FORTRESS", "Enemy", 10, 10, 0, &rules)
                 .unwrap();
@@ -2492,44 +2487,146 @@ mod tests {
                 &rules,
                 BattlefieldAssistAction::SetProtectionEnabled(true)
             ));
-            assert!(apply(
-                &mut sim,
-                &rules,
-                BattlefieldAssistAction::SetProtectionEffect {
-                    effect: ProtectionEffect::Berserk,
-                    enabled: true,
-                }
-            ));
-
-            if neutralize {
+            for effect in [first, selected] {
                 assert!(apply(
                     &mut sim,
                     &rules,
                     BattlefieldAssistAction::SetProtectionEffect {
-                        effect: ProtectionEffect::Neutralize,
+                        effect,
                         enabled: true,
                     }
                 ));
             }
+            let choices = sim.battlefield_assist_protection(local).effects;
+            assert!(choices.contains(selected));
+            assert!(!choices.contains(first));
+            assert!(choices.contains(ProtectionEffect::Retreat));
             assert!(!issue_attack(&mut sim, &rules, attacker, target));
-            assert_eq!(sim.battlefield_assist_is_neutralized(attacker), neutralize);
+            assert_eq!(
+                sim.battlefield_assist_is_neutralized(attacker),
+                selected == Neutralize
+            );
             let actor = sim.entities().get(attacker).unwrap();
             assert_eq!(actor.attack_target.target(), None);
-            assert_eq!(actor.berserk.timer(), PROTECTION_EFFECT_FRAMES as i32);
+            assert_eq!(actor.berserk.is_active(), selected == Berserk);
             assert_eq!(actor.mission.queued().known(), Some(MissionType::Move));
             assert!(matches!(
                 actor.navigation.nav_com(),
                 Some(NavTargetRef::Cell { .. })
             ));
 
-            sim.substrate
-                .entities
-                .get_mut(attacker)
-                .unwrap()
-                .berserk
-                .set_timer_for_test(1);
-            assert!(sim.expire_protection_berserk_retreat(attacker));
-            assert!(!sim.expire_protection_berserk_retreat(attacker));
+            if selected == Berserk {
+                assert_eq!(actor.berserk.timer(), PROTECTION_EFFECT_FRAMES as i32);
+                sim.substrate
+                    .entities
+                    .get_mut(attacker)
+                    .unwrap()
+                    .berserk
+                    .set_timer_for_test(1);
+                assert!(sim.expire_protection_berserk_retreat(attacker));
+                assert!(!sim.expire_protection_berserk_retreat(attacker));
+            }
+        }
+    }
+
+    #[test]
+    fn protection_saves_with_both_exclusive_effects_restore_neutral() {
+        use ProtectionEffect::{Berserk, Neutralize, Poison};
+
+        let (mut sim, _, [local, _, _]) = scenario();
+        let mut effects = ProtectionEffects::default();
+        effects.set(Neutralize, true);
+        effects.set(Poison, true);
+        effects.0 |= 1 << Berserk as u8;
+        sim.session.battlefield_assist.protection.settings.insert(
+            local,
+            PlayerProtection {
+                enabled: true,
+                effects,
+            },
+        );
+
+        let save = GameSnapshot::save(&sim, 0, 0, "Old Player Protection choices", 0);
+        let restored = GameSnapshot::load(&save)
+            .unwrap()
+            .into_simulation_for_test();
+        let settings = restored.battlefield_assist_protection(local);
+        assert!(settings.enabled);
+        assert!(settings.effects.contains(Neutralize));
+        assert!(settings.effects.contains(Poison));
+        assert!(settings.effects.contains(ProtectionEffect::Retreat));
+        assert!(!settings.effects.contains(Berserk));
+    }
+
+    #[test]
+    fn protection_neutralized_units_do_not_delay_defeat() {
+        use crate::sim::combat::{EntityDamageEvent, RAD_NO_ATTACKER, ReceiverCallFlags};
+        use crate::sim::scenario_session::ScenarioGameMode;
+
+        for short_game in [true, false] {
+            let (mut sim, rules, [local, enemy, _]) = scenario();
+            sim.session.set_game_mode(ScenarioGameMode::Skirmish);
+            sim.session.game_options_mut_for_test().short_game = short_game;
+            sim.session.set_binary_frame_for_test(1);
+            let target = sim
+                .spawn_object("PLANT", "Local", 13, 10, 0, &rules)
+                .unwrap();
+            let last_building = sim
+                .spawn_object("PLANT", "Enemy", 19, 19, 0, &rules)
+                .unwrap();
+            let attacker = sim
+                .spawn_object("TANK", "Enemy", 10, 10, 0, &rules)
+                .unwrap();
+            if short_game {
+                // An ordinary tank still owned by Enemy does not preserve a short-game house.
+                sim.spawn_object("TANK", "Enemy", 10, 11, 0, &rules)
+                    .unwrap();
+            }
+            assert!(apply(
+                &mut sim,
+                &rules,
+                BattlefieldAssistAction::SetProtectionEnabled(true)
+            ));
+            assert!(apply(
+                &mut sim,
+                &rules,
+                BattlefieldAssistAction::SetProtectionEffect {
+                    effect: ProtectionEffect::Neutralize,
+                    enabled: true,
+                }
+            ));
+            assert!(!issue_attack(&mut sim, &rules, attacker, target));
+            let neutral = sim.interner.get("Neutral").unwrap();
+            assert_eq!(sim.entities().owner_of(attacker), Some(neutral));
+            sim.check_defeat(Some(&rules), None);
+            assert!(!sim.houses[&enemy].is_defeated());
+
+            let warhead = sim.intern("");
+            let damage = EntityDamageEvent::direct_receiver(
+                last_building,
+                200,
+                0,
+                RAD_NO_ATTACKER,
+                None,
+                warhead,
+                ReceiverCallFlags {
+                    ignore_defenses: true,
+                    arg6: false,
+                },
+            );
+            sim.commit_direct_damage_receiver(&rules, None, damage, &mut FrameEffects::default());
+            sim.flush_pending_delete();
+            sim.check_defeat(Some(&rules), None);
+            assert!(sim.houses[&enemy].is_defeated(), "short_game={short_game}");
+            assert!(sim.houses[&local].has_won());
+            assert_eq!(sim.entities().owner_of(attacker), Some(neutral));
+            assert!(sim.battlefield_assist_is_neutralized(attacker));
+
+            sim.session
+                .set_binary_frame_for_test(1 + PROTECTION_EFFECT_FRAMES);
+            sim.tick_neutralized_attackers(&rules, None, &mut FrameEffects::default());
+            assert_eq!(sim.entities().owner_of(attacker), Some(neutral));
+            assert!(!sim.battlefield_assist_is_neutralized(attacker));
         }
     }
 
