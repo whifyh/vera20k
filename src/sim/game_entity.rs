@@ -778,6 +778,9 @@ pub struct Seldom {
     /// without modifiers. Not saved or hashed.
     #[serde(skip)]
     pub(crate) module_modifiers: Option<Box<crate::sim::ext_modules::modifiers::ModifierTerms>>,
+    /// Derived from the Player Protection debuff store.
+    #[serde(skip)]
+    battlefield_weakened: bool,
     /// Phobos ShieldClass state: shield points and their recovery timers.
     #[cfg(feature = "phobos")]
     #[serde(default)]
@@ -1324,6 +1327,26 @@ pub(crate) fn clear_legacy_bomb_decode() {
 }
 
 impl GameEntity {
+    pub(crate) fn set_battlefield_weakened(&mut self, weakened: bool) {
+        self.seldom.battlefield_weakened = weakened;
+    }
+
+    pub(crate) fn battlefield_weakness_factor(&self) -> f64 {
+        if self.seldom.battlefield_weakened {
+            0.75
+        } else {
+            1.0
+        }
+    }
+
+    pub(crate) fn scale_battlefield_weakness(&self, value: i32) -> i32 {
+        if self.seldom.battlefield_weakened {
+            (f64::from(value) * self.battlefield_weakness_factor()) as i32
+        } else {
+            value
+        }
+    }
+
     /// Read-only Phobos shield state for presentation. Construction and the
     /// shield owner retain simulation-side mutation authority.
     #[cfg(feature = "phobos")]
@@ -2858,6 +2881,7 @@ impl GameEntity {
                 #[cfg(feature = "phobos")]
                 phobos_stat_multipliers: Default::default(),
                 module_modifiers: None,
+                battlefield_weakened: false,
                 techno_ctor_random_word,
                 object_group: -1,
                 local_control_group: None,

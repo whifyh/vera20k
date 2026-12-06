@@ -441,9 +441,7 @@ pub(crate) fn receiver_divisors(
             house_type_armor.to_bits(),
         ),
         unit_armor: target.armor_multiplier(),
-        // Phobos' AttachEffect divisor with the Wasm module modifiers.
-        ae_armor: target
-            .with_module_modifiers(crate::sim::ext_modules::modifiers::Stat::Armor, ae_armor),
+        ae_armor: target.effect_armor_multiplier(ae_armor),
         rank_armor,
     }
 }

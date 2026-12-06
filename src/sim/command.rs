@@ -685,13 +685,16 @@ impl BattlefieldAssistRecord {
                 unit: value as u32,
                 cell: ((value >> 32) as u16, (value >> 48) as u16),
             }),
-            15 if value < 6 => {
+            15 => {
                 use crate::sim::world::ProtectionEffect::*;
                 Some(SetProtectionEffect {
                     effect: match value / 2 {
                         0 => Berserk,
                         1 => Retreat,
-                        _ => Neutralize,
+                        2 => Neutralize,
+                        4 => Poison,
+                        5 => Weaken,
+                        _ => return None,
                     },
                     enabled: value % 2 != 0,
                 })

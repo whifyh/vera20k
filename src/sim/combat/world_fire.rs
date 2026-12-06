@@ -4828,10 +4828,7 @@ pub(crate) fn estimated_damage_on(
             // false: no timer or HitAnim). A target carrying one is estimated
             // without it, and every target-scan estimate on it skips those
             // Scenario draws, shifting the stream.
-            ae_armor: target.with_module_modifiers(
-                crate::sim::ext_modules::modifiers::Stat::Armor,
-                target.phobos_armor_multiplier(),
-            ),
+            ae_armor: target.effect_armor_multiplier(target.phobos_armor_multiplier()),
             rank_armor,
         },
         warhead: warhead.map(|warhead| damage::kernel::DamageWarhead {

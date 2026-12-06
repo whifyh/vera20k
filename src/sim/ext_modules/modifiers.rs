@@ -536,19 +536,25 @@ impl GameEntity {
     /// product and the module modifiers.
     pub(crate) fn effect_firepower_multiplier(&self) -> f64 {
         self.with_module_modifiers(Stat::Firepower, Stat::Firepower.phobos(self))
+            * self.battlefield_weakness_factor()
+    }
+
+    pub(crate) fn effect_armor_multiplier(&self, attach_effect_armor: f64) -> f64 {
+        self.with_module_modifiers(Stat::Armor, attach_effect_armor)
+            * self.battlefield_weakness_factor()
     }
 
     /// The speed stage of GetCurrentSpeed: Phobos' AttachEffect product and
     /// the module modifiers.
     pub(crate) fn effect_speed_multiplier(&self) -> f64 {
         self.with_module_modifiers(Stat::Speed, self.phobos_speed_multiplier())
+            * self.battlefield_weakness_factor()
     }
 
-    /// The module `SpeedMultiplier` alone, 1.0 without one: the factor Fly,
-    /// Jumpjet and Rocket movement apply to their type speed, which no
-    /// Phobos stage reaches (see the module documentation).
+    /// The module and Player Protection speed factors applied by Fly,
+    /// Jumpjet and Rocket movement, whose type speed has no Phobos stage.
     pub(crate) fn module_speed_factor(&self) -> f64 {
-        self.with_module_modifiers(Stat::Speed, 1.0)
+        self.with_module_modifiers(Stat::Speed, 1.0) * self.battlefield_weakness_factor()
     }
 
     /// A type speed in leptons per frame scaled by
@@ -566,7 +572,9 @@ impl GameEntity {
     /// GetROF's `ROF=` factor (`0x006FD0B5`): Phobos' AttachEffect product
     /// and the module modifiers.
     pub(crate) fn effect_rof_multiplier(&self) -> f64 {
+        // The rearm multiplier scales the delay, the inverse of firing rate.
         self.with_module_modifiers(Stat::Rof, self.phobos_rof_multiplier())
+            / self.battlefield_weakness_factor()
     }
 
     /// `Cloakable` from the active AttachEffects and the module modifiers.

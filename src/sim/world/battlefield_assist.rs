@@ -19,6 +19,9 @@ use super::{FrameEffects, Simulation};
 #[path = "battlefield_air_support.rs"]
 mod air_support;
 pub(crate) use air_support::BattlefieldAirSupport;
+#[path = "battlefield_protection_debuffs.rs"]
+mod debuffs;
+pub use debuffs::ProtectionDebuffs;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum BattlefieldAssistAction {
@@ -87,6 +90,9 @@ pub enum ProtectionEffect {
     Berserk,
     Retreat,
     Neutralize,
+    // Bit 3 remains reserved for the legacy Stop command.
+    Poison = 4,
+    Weaken = 5,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
@@ -170,6 +176,8 @@ pub(crate) struct BattlefieldAssist {
     /// Stored in its own snapshot trailer so the original assist layout stays readable.
     #[serde(skip)]
     protection: BattlefieldProtection,
+    #[serde(skip)]
+    debuffs: BTreeMap<u64, ProtectionDebuffs>,
     /// Open-topped riders take separate Logic turns during one volley. Only
     /// the first interception in the frame retasks their shared carrier.
     #[serde(skip)]
@@ -262,7 +270,7 @@ impl Simulation {
             return;
         }
         protection.settings.retain(|house, settings| {
-            settings.effects.0 &= 0x0f;
+            settings.effects.0 &= 0x3f;
             *settings != PlayerProtection::default()
                 && self.houses.contains_key(house)
                 && self.interner.try_resolve(*house).is_some()
@@ -544,6 +552,7 @@ impl Simulation {
                 self.protection_berserk(attacker, retreat.is_some(), rules, effects);
             }
         }
+        self.apply_protection_debuffs(attacker, responses, rules, effects);
         // A native Stop may leave an order alone during a tethered action.
         // Retire the intercepted target even then so the retained order
         // cannot keep triggering protection on later object turns.
@@ -1255,6 +1264,7 @@ impl Simulation {
     }
 
     pub(super) fn forget_battlefield_assist_unit(&mut self, id: u64) {
+        self.session.battlefield_assist.debuffs.remove(&id);
         let protection = &mut self.session.battlefield_assist.protection;
         protection.neutralized.remove(&id);
         protection.berserk_retreats.remove(&id);
@@ -1268,8 +1278,18 @@ impl Simulation {
     }
 
     /// Native deploy/repack replaces a Techno with a new incarnation.
-    /// Carry an outstanding loan through the same successful hand-off.
+    /// Carry Battlefield Assist ownership and debuffs through the hand-off.
     pub(super) fn move_battlefield_assist_unit(&mut self, source: u64, destination: u64) {
+        let debuffs = &mut self.session.battlefield_assist.debuffs;
+        if let Some(status) = debuffs.remove(&source) {
+            if let Some(actor) = self.substrate.entities.get_mut(source) {
+                actor.set_battlefield_weakened(false);
+            }
+            if let Some(actor) = self.substrate.entities.get_mut(destination) {
+                actor.set_battlefield_weakened(status.is_weakened());
+                debuffs.insert(destination, status);
+            }
+        }
         let protection = &mut self.session.battlefield_assist.protection;
         if let Some(status) = protection.neutralized.remove(&source) {
             protection.neutralized.insert(destination, status);
@@ -1366,10 +1386,12 @@ impl Simulation {
     pub(crate) fn battlefield_assist_digest(&self) -> Option<u64> {
         let controls = self.battlefield_assist_state_for_save();
         let protection = self.battlefield_protection_for_save();
+        let debuffs = self.battlefield_debuffs_for_save();
         let unlimited_supers = self.battlefield_unlimited_supers_for_save();
         let air_support = self.battlefield_air_support_for_save();
         if controls.is_none()
             && protection.is_none()
+            && debuffs.is_none()
             && unlimited_supers.is_none()
             && air_support.is_none()
         {
@@ -1384,6 +1406,10 @@ impl Simulation {
         if let Some(protection) = protection {
             b"battlefield-assist-protection-v2".hash(&mut hasher);
             protection.hash(&mut hasher);
+        }
+        if let Some(debuffs) = debuffs {
+            b"battlefield-assist-debuffs-v1".hash(&mut hasher);
+            debuffs.hash(&mut hasher);
         }
         if let Some(house) = unlimited_supers {
             b"battlefield-assist-unlimited-supers-v1".hash(&mut hasher);
@@ -2568,6 +2594,112 @@ mod tests {
         sim.advance_tick(&[], Some(&rules), None, Some(rules.overlay_registry()), 33);
         assert_eq!(sim.entities().owner_of(attacker), Some(enemy));
         assert!(!sim.battlefield_assist_is_neutralized(attacker));
+    }
+
+    #[test]
+    fn protection_poison_and_weakness_keep_their_timers_through_a_save() {
+        let (mut sim, rules, [_, enemy, _]) = scenario();
+        let attacker = sim
+            .spawn_object("TANK", "Enemy", 10, 10, 0, &rules)
+            .unwrap();
+        let target = sim
+            .spawn_object("TANK", "Local", 11, 10, 0, &rules)
+            .unwrap();
+        assert!(apply(
+            &mut sim,
+            &rules,
+            BattlefieldAssistAction::SetProtectionEnabled(true)
+        ));
+        for (effect, enabled) in [
+            (ProtectionEffect::Retreat, false),
+            (ProtectionEffect::Poison, true),
+            (ProtectionEffect::Weaken, true),
+        ] {
+            assert!(apply(
+                &mut sim,
+                &rules,
+                BattlefieldAssistAction::SetProtectionEffect { effect, enabled }
+            ));
+        }
+        assert!(!issue_attack(&mut sim, &rules, attacker, target));
+
+        let tick = |sim: &mut Simulation, frame| {
+            sim.session.set_binary_frame_for_test(frame);
+            sim.tick_protection_debuffs(&rules, None, &mut FrameEffects::default());
+        };
+        let health = |sim: &Simulation| sim.entities().get(attacker).unwrap().health.current();
+        assert_eq!(health(&sim), 100);
+        tick(&mut sim, 17);
+        assert_eq!(health(&sim), 100);
+
+        let save = GameSnapshot::save(&sim, 0, 0, "Player Protection debuffs", 0);
+        let mut sim = GameSnapshot::load(&save)
+            .unwrap()
+            .into_simulation_for_test();
+        let status = sim.battlefield_assist_debuffs(attacker).unwrap();
+        assert!(status.is_poisoned() && status.is_weakened());
+        let actor = sim.entities().get(attacker).unwrap();
+        let sight_config = crate::sim::vision::VisionConfig::new(&rules, None, false, []);
+        assert_eq!(actor.effect_firepower_multiplier(), 0.75);
+        assert_eq!(actor.effect_armor_multiplier(1.0), 0.75);
+        assert_eq!(actor.effect_speed_multiplier(), 0.75);
+        assert_eq!(actor.module_scaled_speed(100), 75);
+        assert_eq!(actor.effect_rof_multiplier(), 1.0 / 0.75);
+        assert_eq!(
+            crate::sim::attach_effect::range_with_attach_effects(actor, "Rifle", 1024, &rules),
+            768
+        );
+        assert_eq!(
+            crate::sim::vision::entity_sight_geometry(
+                actor,
+                enemy,
+                &sight_config,
+                None,
+                false,
+                Some(8)
+            )
+            .radius,
+            6
+        );
+
+        tick(&mut sim, 18);
+        assert_eq!(
+            health(&sim),
+            99,
+            "the fractional damage survives save and load"
+        );
+
+        let minute = 60 * RA2_LOGIC_FRAMES_PER_SECOND;
+        tick(&mut sim, minute - 1);
+        assert_eq!(health(&sim), 51);
+        assert!(
+            sim.battlefield_assist_debuffs(attacker)
+                .unwrap()
+                .is_weakened()
+        );
+        assert!(!issue_attack(&mut sim, &rules, attacker, target));
+        tick(&mut sim, minute);
+        assert_eq!(health(&sim), 50);
+        let status = sim.battlefield_assist_debuffs(attacker).unwrap();
+        assert!(status.is_poisoned());
+        assert!(!status.is_weakened());
+        assert_eq!(
+            sim.entities()
+                .get(attacker)
+                .unwrap()
+                .effect_firepower_multiplier(),
+            1.0
+        );
+
+        tick(&mut sim, 2 * minute - 1);
+        assert_eq!(health(&sim), 1);
+        sim.session.set_binary_frame_for_test(2 * minute);
+        sim.advance_tick(&[], Some(&rules), None, Some(rules.overlay_registry()), 33);
+        assert!(
+            sim.entities()
+                .get(attacker)
+                .is_none_or(|actor| !actor.is_alive())
+        );
     }
 
     #[test]

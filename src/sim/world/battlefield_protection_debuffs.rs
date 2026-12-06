@@ -1,0 +1,230 @@
+//! Persistent poison and timed weakness applied by offline Player Protection.
+
+use std::collections::BTreeMap;
+
+use super::{FrameEffects, ProtectionEffect, ProtectionEffects, Simulation, live_assist_subject};
+use crate::rules::overlay_types::OverlayTypeRegistry;
+use crate::rules::ruleset::RuleSet;
+use crate::sim::combat::{EntityDamageEvent, RAD_NO_ATTACKER, ReceiverCallFlags};
+use crate::util::fixed_math::RA2_LOGIC_FRAMES_PER_SECOND;
+
+const POISON_FULL_HEALTH_FRAMES: u32 = 120 * RA2_LOGIC_FRAMES_PER_SECOND;
+
+#[derive(Debug, Clone, Copy, Hash, serde::Serialize, serde::Deserialize)]
+struct Poison {
+    full_health: i32,
+    last_frame: u32,
+    remainder: u32,
+}
+
+impl Poison {
+    fn damage(&mut self, frame: u32, current_health: i32) -> i32 {
+        let elapsed = frame.wrapping_sub(self.last_frame);
+        if elapsed as i32 <= 0 {
+            return 0;
+        }
+        self.last_frame = frame;
+        // Keep the fraction across frames so small health pools still take
+        // exactly 120 game seconds of poison to drain from full.
+        let total = u64::from(elapsed) * self.full_health as u64 + u64::from(self.remainder);
+        let duration = u64::from(POISON_FULL_HEALTH_FRAMES);
+        self.remainder = (total % duration) as u32;
+        (total / duration).min(current_health as u64) as i32
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, Hash, serde::Serialize, serde::Deserialize)]
+pub struct ProtectionDebuffs {
+    poison: Option<Poison>,
+    weakened_until: Option<u32>,
+}
+
+impl ProtectionDebuffs {
+    pub fn is_poisoned(&self) -> bool {
+        self.poison.is_some()
+    }
+
+    pub fn is_weakened(&self) -> bool {
+        self.weakened_until.is_some()
+    }
+
+    fn is_active(&self) -> bool {
+        self.is_poisoned() || self.is_weakened()
+    }
+}
+
+impl Simulation {
+    pub fn battlefield_assist_has_debuffs(&self) -> bool {
+        !self.session.battlefield_assist.debuffs.is_empty()
+    }
+
+    pub fn battlefield_assist_debuffs(&self, id: u64) -> Option<&ProtectionDebuffs> {
+        self.session.battlefield_assist.debuffs.get(&id)
+    }
+
+    pub(crate) fn battlefield_debuffs_for_save(&self) -> Option<&BTreeMap<u64, ProtectionDebuffs>> {
+        self.battlefield_assist_has_debuffs()
+            .then_some(&self.session.battlefield_assist.debuffs)
+    }
+
+    pub(crate) fn restore_battlefield_debuffs(
+        &mut self,
+        mut debuffs: BTreeMap<u64, ProtectionDebuffs>,
+    ) {
+        if !self.battlefield_assist_mode() {
+            return;
+        }
+        let frame = self.session.binary_frame();
+        debuffs.retain(|&id, status| {
+            status.poison = status.poison.filter(|poison| {
+                poison.full_health > 0
+                    && poison.remainder < POISON_FULL_HEALTH_FRAMES
+                    && frame.wrapping_sub(poison.last_frame) as i32 >= 0
+            });
+            status.weakened_until = status
+                .weakened_until
+                .filter(|until| until.wrapping_sub(frame) <= super::PROTECTION_EFFECT_FRAMES);
+            let Some(actor) = self.substrate.entities.get_mut_if(id, live_assist_subject) else {
+                return false;
+            };
+            actor.set_battlefield_weakened(status.is_weakened());
+            status.is_active()
+        });
+        self.session.battlefield_assist.debuffs = debuffs;
+    }
+
+    pub(super) fn apply_protection_debuffs(
+        &mut self,
+        attacker: u64,
+        responses: ProtectionEffects,
+        rules: &RuleSet,
+        effects: &mut FrameEffects<'_>,
+    ) {
+        let poison = responses.contains(ProtectionEffect::Poison);
+        let weaken = responses.contains(ProtectionEffect::Weaken);
+        if !poison && !weaken {
+            return;
+        }
+        let Some(actor) = self
+            .substrate
+            .entities
+            .get(attacker)
+            .filter(|actor| live_assist_subject(actor))
+        else {
+            return;
+        };
+        let full_health = poison
+            .then(|| {
+                self.object_type(actor.type_ref(), rules)
+                    .map(|kind| kind.strength)
+            })
+            .flatten()
+            .filter(|&strength| strength > 0);
+        if !weaken && full_health.is_none() {
+            return;
+        }
+
+        let frame = self.session.binary_frame();
+        let status = self
+            .session
+            .battlefield_assist
+            .debuffs
+            .entry(attacker)
+            .or_default();
+        if let Some(full_health) = full_health {
+            status.poison.get_or_insert(Poison {
+                full_health,
+                last_frame: frame,
+                remainder: 0,
+            });
+        }
+        if weaken && status.weakened_until.is_none() {
+            status.weakened_until = Some(frame.wrapping_add(super::PROTECTION_EFFECT_FRAMES));
+            self.substrate
+                .entities
+                .get_mut(attacker)
+                .unwrap()
+                .set_battlefield_weakened(true);
+            self.refresh_object_sight(attacker, rules, 0, effects);
+        }
+    }
+
+    pub(in crate::sim::world) fn tick_protection_debuffs(
+        &mut self,
+        rules: &RuleSet,
+        registry: Option<&OverlayTypeRegistry>,
+        effects: &mut FrameEffects<'_>,
+    ) {
+        if !self.battlefield_assist_has_debuffs() {
+            return;
+        }
+        let frame = self.session.binary_frame();
+        let mut hits = Vec::new();
+        let mut restored_sight = Vec::new();
+        self.session
+            .battlefield_assist
+            .debuffs
+            .retain(|&id, status| {
+                let Some(actor) = self
+                    .substrate
+                    .entities
+                    .get(id)
+                    .filter(|actor| live_assist_subject(actor))
+                else {
+                    return false;
+                };
+                if let Some(poison) = &mut status.poison {
+                    let damage = poison.damage(frame, actor.health.current());
+                    if damage > 0 {
+                        hits.push((id, damage));
+                    }
+                }
+                if status
+                    .weakened_until
+                    .is_some_and(|until| frame.wrapping_sub(until) as i32 >= 0)
+                {
+                    status.weakened_until = None;
+                    self.substrate
+                        .entities
+                        .get_mut(id)
+                        .unwrap()
+                        .set_battlefield_weakened(false);
+                    restored_sight.push(id);
+                }
+                status.is_active()
+            });
+
+        for id in restored_sight {
+            self.refresh_object_sight(id, rules, 0, effects);
+        }
+
+        if !hits.is_empty() {
+            // A null warhead and ignoreDefenses deliver exact HP loss through
+            // the usual health and death receivers without a weapon hit.
+            let warhead = self.interner.intern("");
+            for (id, damage) in hits {
+                if !self
+                    .substrate
+                    .entities
+                    .get(id)
+                    .is_some_and(live_assist_subject)
+                {
+                    continue;
+                }
+                let event = EntityDamageEvent::direct_receiver(
+                    id,
+                    damage,
+                    0,
+                    RAD_NO_ATTACKER,
+                    None,
+                    warhead,
+                    ReceiverCallFlags {
+                        ignore_defenses: true,
+                        arg6: false,
+                    },
+                );
+                self.commit_direct_damage_receiver(rules, registry, event, effects);
+            }
+        }
+    }
+}

@@ -2753,7 +2753,7 @@ pub(crate) fn entity_sight_geometry(
     );
     //70B0D8 stores the raw effective260. Map5678E0 clamps only its walk,
     //and border567DA0 independently clamps cached260+3 to3..11.
-    let effective = radius_override.unwrap_or(with_veterancy);
+    let effective = entity.scale_battlefield_weakness(radius_override.unwrap_or(with_veterancy));
     SightGeometry {
         owner: revealer,
         origin: (entity.position.rx(), entity.position.ry(), height_leptons),
@@ -3585,7 +3585,8 @@ fn gap_footprint(generator: GapGeneratorSource, width: usize, height: usize) -> 
     }
     let mut cells = Vec::new();
     for y in cy.saturating_sub(radius).max(0)..=cy.saturating_add(radius).min(height as i32 - 1) {
-        for x in cx.saturating_sub(radius).max(0)..=cx.saturating_add(radius).min(width as i32 - 1) {
+        for x in cx.saturating_sub(radius).max(0)..=cx.saturating_add(radius).min(width as i32 - 1)
+        {
             if generator.covers(x, y) {
                 cells.push(y as usize * width + x as usize);
             }

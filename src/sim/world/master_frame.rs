@@ -955,6 +955,7 @@ impl Simulation {
             FrameStep::Factories => {
                 // Return units after their last neutral Logic turn, before defeat checks.
                 self.tick_neutralized_attackers(rules, overlay_registry, effects);
+                self.tick_protection_debuffs(rules, overlay_registry, effects);
                 // The authoritative factory sweep, before the House tail.
                 // `step_all` charges each armed factory's per-step cost
                 // against the REAL wallet (house.economy.credits) in

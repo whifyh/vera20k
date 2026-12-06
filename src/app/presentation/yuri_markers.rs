@@ -31,6 +31,8 @@ const NAME_WIDTH: u32 = 96;
 enum StatusBadge {
     Borrowed,
     Neutralized,
+    Poisoned,
+    Weakened,
     MigTarget,
 }
 
@@ -42,6 +44,26 @@ struct BadgeStyle {
 impl StatusBadge {
     fn style(self) -> BadgeStyle {
         match self {
+            Self::Poisoned => BadgeStyle {
+                color: [0.64, 1.0, 0.35],
+                // A drop of poison.
+                strokes: &[
+                    [4.0, 1.0, 1.0, 1.0],
+                    [3.0, 2.0, 3.0, 1.0],
+                    [2.0, 3.0, 5.0, 3.0],
+                    [3.0, 6.0, 3.0, 1.0],
+                ],
+            },
+            Self::Weakened => BadgeStyle {
+                color: [0.55, 0.76, 1.0],
+                // Down arrow.
+                strokes: &[
+                    [4.0, 1.0, 1.0, 6.0],
+                    [2.0, 4.0, 1.0, 1.0],
+                    [6.0, 4.0, 1.0, 1.0],
+                    [3.0, 5.0, 3.0, 1.0],
+                ],
+            },
             Self::MigTarget => BadgeStyle {
                 color: [1.0, 0.69, 0.28],
                 strokes: &[
@@ -202,8 +224,10 @@ pub(crate) fn build(
     let player_markers = assistant.markers_active();
     let borrowed_markers = sim.battlefield_assist_has_loans();
     let neutralized_markers = sim.battlefield_assist_has_neutralized();
+    let debuff_markers = sim.battlefield_assist_has_debuffs();
     let mig_markers = sim.battlefield_mig_has_targets();
-    if !player_markers && !borrowed_markers && !neutralized_markers && !mig_markers {
+    let status_markers = borrowed_markers || neutralized_markers || debuff_markers || mig_markers;
+    if !player_markers && !status_markers {
         return;
     }
     let Some(frame) = host.frame() else {
@@ -249,8 +273,15 @@ pub(crate) fn build(
         let marks_house = player_markers && drawn < MAX_MARKERS && assistant.marks(owner);
         let borrowed = borrowed_markers && sim.battlefield_assist_is_borrowed(member.id, owner);
         let neutralized = neutralized_markers && sim.battlefield_assist_is_neutralized(member.id);
+        let debuffs = if debuff_markers {
+            sim.battlefield_assist_debuffs(member.id)
+        } else {
+            None
+        };
         let mig_target = mig_markers && sim.battlefield_mig_is_target(member.id);
-        if (!marks_house && !borrowed && !neutralized && !mig_target) || !marker_admits(entity) {
+        if (!marks_house && !borrowed && !neutralized && debuffs.is_none() && !mig_target)
+            || !marker_admits(entity)
+        {
             continue;
         }
         // The stock draw plan also contains sprites that the A plane blacks out.
@@ -272,6 +303,12 @@ pub(crate) fn build(
             [
                 borrowed.then_some(StatusBadge::Borrowed),
                 neutralized.then_some(StatusBadge::Neutralized),
+                debuffs
+                    .is_some_and(|status| status.is_poisoned())
+                    .then_some(StatusBadge::Poisoned),
+                debuffs
+                    .is_some_and(|status| status.is_weakened())
+                    .then_some(StatusBadge::Weakened),
                 mig_target.then_some(StatusBadge::MigTarget),
             ]
             .into_iter()
@@ -309,7 +346,7 @@ pub(crate) fn build(
             named += 1;
         }
         drawn += 1;
-        if drawn == MAX_MARKERS && !borrowed_markers && !neutralized_markers && !mig_markers {
+        if drawn == MAX_MARKERS && !status_markers {
             break;
         }
     }

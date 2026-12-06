@@ -910,17 +910,19 @@ pub(crate) fn range_with_attach_effects(
             None => (range, 0),
         };
         // `Math::max(range, 0)` (`WeaponType/Body.cpp:467`).
-        return range
+        let range = range
             .wrapping_add(cpp_i32(extra_range * 256.0))
             .wrapping_add(module_extra)
             .max(0);
+        return entity.scale_battlefield_weakness(range);
     }
     #[cfg(not(feature = "phobos"))]
     let _ = (weapon, rules);
-    match module {
+    let range = match module {
         None => range,
         Some((multiplier, extra)) => safe_multiply(range, multiplier).wrapping_add(extra).max(0),
-    }
+    };
+    entity.scale_battlefield_weakness(range)
 }
 
 /// Phobos `EnumFunctions::CanTargetHouse` with a nullable source: the

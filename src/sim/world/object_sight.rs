@@ -1260,7 +1260,6 @@ impl Simulation {
     /// Carryall_Pickup's pair (`0x00416C6D`/`0x00416C81`) is dormant, as the
     /// pickup is: it needs an AircraftType with `Carryall=`, which no retail
     /// type sets (`retail_aircraft_types_are_not_carryalls`).
-    #[cfg(test)]
     pub(crate) fn refresh_object_sight(
         &mut self,
         stable_id: u64,

@@ -45,7 +45,7 @@ const DISPLAY_ROW: i32 = 46;
 const FILTER_TOP: i32 = 95;
 const DISPLAY_HEIGHT: i32 = 102;
 const ACTION_ROW: i32 = 113;
-const ACTION_HEIGHT: i32 = 222;
+const ACTION_HEIGHT: i32 = 222 + ROW;
 const HOUSE_ROW: i32 = 32;
 const DROP_OWNER_Y: i32 = 38;
 const DROP_FACTION_Y: i32 = 66;
@@ -65,13 +65,15 @@ const DROP_CATEGORIES: [(ObjectCategory, &str); 3] = [
     (ObjectCategory::Vehicle, "VERA:YuriDropVehicles"),
     (ObjectCategory::Aircraft, "VERA:YuriDropAircraft"),
 ];
-const PROTECTION_OPTIONS: [(ProtectionEffect, &str); 3] = [
+const PROTECTION_OPTIONS: [(ProtectionEffect, &str); 5] = [
     (ProtectionEffect::Berserk, "VERA:YuriProtectionBerserk"),
     (ProtectionEffect::Retreat, "VERA:YuriProtectionRetreat"),
     (
         ProtectionEffect::Neutralize,
         "VERA:YuriProtectionNeutralize",
     ),
+    (ProtectionEffect::Poison, "VERA:YuriProtectionPoison"),
+    (ProtectionEffect::Weaken, "VERA:YuriProtectionWeaken"),
 ];
 const STRIP_HEIGHT: i32 = 100;
 const STRIP_TEXT_SCALE: f32 = 0.75;
@@ -996,11 +998,11 @@ impl Layout {
                     Control::Protection,
                 ),
                 (
-                    column(LEFT, y + 2 * ROW + loan_height(actions)),
+                    column(LEFT, y + 3 * ROW + loan_height(actions)),
                     Control::MigStrikes,
                 ),
                 (
-                    column(RIGHT, y + 2 * ROW + loan_height(actions)),
+                    column(RIGHT, y + 3 * ROW + loan_height(actions)),
                     Control::UnlimitedSupers,
                 ),
             ] {
@@ -1054,8 +1056,15 @@ fn filter_button(y: i32) -> [i32; 4] {
 }
 
 fn protection_option(y: i32, index: usize) -> [i32; 4] {
-    let width = COLUMN / 3;
-    [RIGHT + index as i32 * (width + 1), y, width, CONTROL_HEIGHT]
+    let count = PROTECTION_OPTIONS.len() as i32;
+    let gap = 2;
+    let width = (WIDTH - 2 * PAD - (count - 1) * gap) / count;
+    [
+        PAD + index as i32 * (width + gap),
+        y + ROW,
+        width,
+        CONTROL_HEIGHT,
+    ]
 }
 
 fn drop_tab(y: i32, width: i32, index: usize) -> [i32; 4] {
@@ -2239,7 +2248,7 @@ fn panel_instances(
                 false,
             );
             let protection_y = y + ROW + loan_height(actions);
-            let strikes_y = protection_y + ROW;
+            let strikes_y = protection_y + 2 * ROW;
             for (bounds, active, key) in [
                 (
                     column(LEFT, y),
@@ -2774,8 +2783,8 @@ mod tests {
         layout.actions = Some(player_actions(0));
         assert_eq!(hit_at(layout, 243.0, 123.0), Some(Control::BorrowUnits));
         assert_eq!(hit_at(layout, 56.0, 149.0), Some(Control::Protection));
-        assert_eq!(hit_at(layout, 56.0, 173.0), Some(Control::MigStrikes));
-        assert_eq!(hit_at(layout, 244.0, 173.0), Some(Control::UnlimitedSupers));
+        assert_eq!(hit_at(layout, 56.0, 197.0), Some(Control::MigStrikes));
+        assert_eq!(hit_at(layout, 244.0, 197.0), Some(Control::UnlimitedSupers));
 
         layout.actions = Some(player_actions(1));
         assert_eq!(hit_at(layout, 243.0, 149.0), Some(Control::ReturnAll));
@@ -2788,7 +2797,7 @@ mod tests {
                 Some(Control::ProtectionOption(mode))
             );
         }
-        assert_eq!(hit_at(layout, 56.0, 224.0), Some(Control::OpenDropPicker));
+        assert_eq!(hit_at(layout, 56.0, 248.0), Some(Control::OpenDropPicker));
     }
 
     #[test]

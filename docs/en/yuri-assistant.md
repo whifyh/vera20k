@@ -51,9 +51,9 @@ type and show as many entries as fit. Scroll over a card to see more players.
 
 - **Player Protection** starts off. Turn it on to intercept attacks targeting
   your units or buildings, including hostile capture, infiltration and
-  sabotage orders. Check any combination of **Berserk**, **Retreat**, and
-  **Neutral**. Retreat is checked by default. Clearing all three checkboxes
-  suspends interception.
+  sabotage orders. Check any combination of **Berserk**, **Retreat**, **Neutral**,
+  **Poison**, and **Weaken**. Retreat is checked by default. Clearing every
+  checkbox suspends interception.
   - **Berserk** applies the Chaos Drone's berserk state for 60 game seconds.
   - **Retreat** sends the attacker near one of its house's surviving buildings.
     If it has no usable destination, it stops. With Berserk checked, the
@@ -64,6 +64,15 @@ type and show as many entries as fit. Scroll over a card to see more players.
     With Retreat checked, it heads toward its original house's base.
     An attacker with an active mind-control link keeps that link and its
     current allegiance. Its attack is still intercepted.
+  - **Poison** drains health until the attacker dies. The rate is fixed by
+    its maximum health at application, so poison alone drains a full health
+    pool in 120 game seconds. Poisoned units show a green drop.
+  - **Weaken** reduces firepower, armor, movement speed, firing rate, weapon
+    range, and sight by 25% for 60 game seconds. Weakened units show a blue
+    down arrow.
+
+  Poison and weakness can run together. Repeated interceptions neither
+  stack them nor restart their timers. Saving preserves both states.
 
   When a passenger fires from an open-topped transport, the transport takes
   the selected effects once for that frame. The passengers' attacks on your
