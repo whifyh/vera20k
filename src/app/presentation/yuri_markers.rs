@@ -225,7 +225,7 @@ pub(crate) fn build(
     let borrowed_markers = sim.battlefield_assist_has_loans();
     let neutralized_markers = sim.battlefield_assist_has_neutralized();
     let debuff_markers = sim.battlefield_assist_has_debuffs();
-    let mig_markers = sim.battlefield_mig_has_targets();
+    let mig_markers = sim.battlefield_strikes_have_targets();
     let status_markers = borrowed_markers || neutralized_markers || debuff_markers || mig_markers;
     if !player_markers && !status_markers {
         return;
@@ -278,7 +278,7 @@ pub(crate) fn build(
         } else {
             None
         };
-        let mig_target = mig_markers && sim.battlefield_mig_is_target(member.id);
+        let mig_target = mig_markers && sim.battlefield_strike_is_target(member.id);
         if (!marks_house && !borrowed && !neutralized && debuffs.is_none() && !mig_target)
             || !marker_admits(entity)
         {

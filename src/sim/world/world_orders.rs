@@ -1978,7 +1978,7 @@ pub fn control_projection<'w>(
         .then(|| local_grant_source(session, houses))
         .flatten();
     let assist = &session.battlefield_assist;
-    let assist_source = (assist.has_control_settings() || assist.mig_enabled())
+    let assist_source = (assist.has_control_settings() || assist.strikes_enabled())
         .then(|| super::world_commands::local_battlefield_assist_source(session, houses))
         .flatten()
         .map(|(source, _)| source);
@@ -1987,7 +1987,7 @@ pub fn control_projection<'w>(
         houses,
         source,
         force_orders: assist_source.is_some_and(|source| assist.force(source)),
-        assist_band_selection: assist_source.is_some_and(|source| assist.borrow(source) || assist.mig_enabled()),
+        assist_band_selection: assist_source.is_some_and(|source| assist.borrow(source) || assist.strikes_enabled()),
     }
 }
 

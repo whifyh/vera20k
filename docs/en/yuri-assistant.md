@@ -101,11 +101,15 @@ type and show as many entries as fit. Scroll over a card to see more players.
   can target shrouded cells. The picker stays open for switching units and
   restores your last unit when reopened. Right-drag the battlefield to pan
   while aiming. Click **Cancel drop** to stop targeting and keep browsing.
-- **MiG Strikes (J)** enables a hotkey for the selected units or buildings.
-  Press **J** to mark the selection for repeated Boris-style strikes. If the
-  whole selection is already marked, **J** clears it. The target carries an
-  amber marker while the MiGs keep returning after their recharge. Clearing
-  the mark or switching off MiG Strikes sends the active aircraft away.
+- **Air Strikes (J)** marks selected units or buildings for repeated air
+  strikes. Use the **Strike type** dropdown to choose the aircraft or missile.
+  MiGs are selected by default. Other choices come from the active rules and
+  can include Harriers, Black Eagles and V3 rockets. Aircraft track the marked
+  object and missiles fly toward its position at launch.
+  The target carries an amber marker. Press **J** again to clear a fully marked
+  selection. Switching strike types preserves the marks. Clearing a mark,
+  switching types or turning the feature off recalls active planes. Missiles
+  already launched finish their flight.
 - **Unlimited Superweapons** starts off. Turn it on to get the superweapons
   of every faction on your sidebar, ready to fire without the usual charge,
   power or building requirements. A weapon still uses its normal targeting

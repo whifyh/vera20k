@@ -45,7 +45,9 @@ const DISPLAY_ROW: i32 = 46;
 const FILTER_TOP: i32 = 95;
 const DISPLAY_HEIGHT: i32 = 102;
 const ACTION_ROW: i32 = 113;
-const ACTION_HEIGHT: i32 = 222 + ROW;
+const ACTION_HEIGHT: i32 = 222 + 2 * ROW;
+const STRIKE_ROW: i32 = 24;
+const STRIKE_VISIBLE_ROWS: usize = 6;
 const HOUSE_ROW: i32 = 32;
 const DROP_OWNER_Y: i32 = 38;
 const DROP_FACTION_Y: i32 = 66;
@@ -100,6 +102,8 @@ pub(crate) struct YuriAssistant {
     markers_disabled: bool,
     dropdown: Option<Dropdown>,
     dropdown_offset: usize,
+    strike_choices: Vec<Option<u32>>,
+    strike_offset: usize,
     pointer: [Option<Control>; 3],
     drop_picker: Option<DropPicker>,
     drop_faction: usize,
@@ -147,6 +151,7 @@ impl YuriAssistant {
         self.open = open;
         if !open {
             self.dropdown = None;
+            self.strike_choices.clear();
             self.close_drop_picker();
             self.drop_pressed = false;
         }
@@ -739,7 +744,9 @@ enum Control {
     ProtectionOption(ProtectionEffect),
     ReturnAll,
     UnlimitedSupers,
-    MigStrikes,
+    AirStrikes,
+    StrikeMenu,
+    StrikeChoice(usize),
     OpenDropPicker,
     CloseDropPicker,
     CancelDrop,
@@ -761,7 +768,8 @@ struct ActionState {
     borrow_units: bool,
     protection: PlayerProtection,
     unlimited_supers: bool,
-    mig_strikes: bool,
+    air_strikes: bool,
+    strike_aircraft: Option<u32>,
     borrowed: usize,
 }
 
@@ -819,6 +827,7 @@ struct DropList {
 enum Submenu {
     PlayerFilter(Dropdown),
     Drop(DropList),
+    Strike { total: usize, offset: usize },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -836,6 +845,14 @@ struct Layout {
     dropdown: Option<Dropdown>,
     dropdown_offset: usize,
     dropdown_count: usize,
+    strike_menu: Option<StrikeRows>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct StrikeRows {
+    total: usize,
+    first: usize,
+    count: usize,
 }
 
 impl Layout {
@@ -854,6 +871,16 @@ impl Layout {
         };
         let drop_list = match submenu {
             Some(Submenu::Drop(list)) if open && actions.is_some() => Some(list),
+            _ => None,
+        };
+        let strike_menu = match submenu {
+            Some(Submenu::Strike { total, offset }) if open && actions.is_some() => {
+                Some(StrikeRows {
+                    total,
+                    first: offset,
+                    count: 1,
+                })
+            }
             _ => None,
         };
         let [x, y, w, h] = tactical;
@@ -896,6 +923,7 @@ impl Layout {
             dropdown,
             dropdown_offset: 0,
             dropdown_count: 0,
+            strike_menu,
         })
     }
 
@@ -919,8 +947,41 @@ impl Layout {
         self.dropdown_offset = offset.min(rows.saturating_sub(self.dropdown_count));
     }
 
+    fn fit_strike_rows(&mut self, viewport_bottom: u32) {
+        let available = ((viewport_bottom as f32 - 8.0 - self.origin[1]) / self.scale) as i32
+            - self.base_menu_height();
+        if let Some(menu) = &mut self.strike_menu {
+            // The first option takes the place of the drop button while open.
+            menu.count = (1 + (available.max(0) / STRIKE_ROW) as usize)
+                .min(STRIKE_VISIBLE_ROWS)
+                .min(menu.total);
+            menu.first = menu.first.min(menu.total.saturating_sub(menu.count));
+        }
+    }
+
+    fn menu_height(self) -> i32 {
+        let strike_height = self
+            .strike_menu
+            .map_or(0, |menu| menu.count.saturating_sub(1) as i32 * STRIKE_ROW);
+        self.base_menu_height() + self.filters_height() + strike_height
+    }
+
     fn actions_y(self) -> i32 {
         ACTION_ROW + self.filters_height()
+    }
+
+    fn strike_selector(self, actions: ActionState) -> [i32; 4] {
+        [
+            PAD,
+            self.actions_y() + 4 * ROW + loan_height(actions),
+            WIDTH - 2 * PAD,
+            CONTROL_HEIGHT,
+        ]
+    }
+
+    fn strike_option(self, row: usize) -> [i32; 4] {
+        let [x, y, w, _] = self.air_drop();
+        [x, y + row as i32 * STRIKE_ROW, w, STRIKE_ROW]
     }
 
     fn air_drop(self) -> [i32; 4] {
@@ -961,10 +1022,7 @@ impl Layout {
         if let Some(drop) = self.drop_list {
             return drop_hit(drop, point, rows);
         }
-        if !inside(
-            [0, 0, WIDTH, self.base_menu_height() + self.filters_height()],
-            point,
-        ) {
+        if !inside([0, 0, WIDTH, self.menu_height()], point) {
             return None;
         }
         if y < TITLE {
@@ -999,7 +1057,7 @@ impl Layout {
                 ),
                 (
                     column(LEFT, y + 3 * ROW + loan_height(actions)),
-                    Control::MigStrikes,
+                    Control::AirStrikes,
                 ),
                 (
                     column(RIGHT, y + 3 * ROW + loan_height(actions)),
@@ -1021,7 +1079,16 @@ impl Layout {
                     return Some(Control::ProtectionOption(mode));
                 }
             }
-            if inside(self.air_drop(), point) {
+            if inside(self.strike_selector(actions), point) {
+                return Some(Control::StrikeMenu);
+            }
+            if let Some(menu) = self.strike_menu {
+                for row in 0..menu.count {
+                    if inside(self.strike_option(row), point) {
+                        return Some(Control::StrikeChoice(menu.first + row));
+                    }
+                }
+            } else if inside(self.air_drop(), point) {
                 return Some(Control::OpenDropPicker);
             }
         }
@@ -1162,7 +1229,8 @@ fn action_state(matched: &MatchState) -> Option<ActionState> {
         borrowed: sim.battlefield_assist_loan_count(house),
         protection: sim.battlefield_assist_protection(house),
         unlimited_supers: sim.battlefield_unlimited_supers(house),
-        mig_strikes: sim.battlefield_mig_enabled(),
+        air_strikes: sim.battlefield_strikes_enabled(),
+        strike_aircraft: sim.battlefield_strike_aircraft(),
     })
 }
 
@@ -1222,7 +1290,13 @@ fn layout_for(
             .drop_picker
             .as_ref()
             .map(|picker| Submenu::Drop(picker.layout(assistant.drop_faction, &assistant.rows)))
-            .or_else(|| assistant.dropdown.map(Submenu::PlayerFilter)),
+            .or_else(|| assistant.dropdown.map(Submenu::PlayerFilter))
+            .or_else(|| {
+                (!assistant.strike_choices.is_empty()).then_some(Submenu::Strike {
+                    total: assistant.strike_choices.len(),
+                    offset: assistant.strike_offset,
+                })
+            }),
     )
     .map(|mut layout| {
         if layout.intel {
@@ -1262,6 +1336,7 @@ fn layout_for(
             assistant.rows.len(),
             assistant.dropdown_offset,
         );
+        layout.fit_strike_rows(clip.y + clip.h);
         (layout, clip)
     })
 }
@@ -1388,6 +1463,19 @@ pub(crate) fn wheel(state: &mut AppState, lines: f32) -> bool {
         }
         return true;
     }
+    if let Some(menu) = layout.strike_menu
+        && matches!(hit, Some(Control::StrikeChoice(_) | Control::StrikeMenu))
+    {
+        assistant.strike_offset = if lines > 0.0 {
+            menu.first.saturating_sub(1)
+        } else if lines < 0.0 {
+            (menu.first + 1).min(menu.total - menu.count)
+        } else {
+            menu.first
+        };
+        state.platform.window.request_redraw();
+        return true;
+    }
     if matches!(hit, Some(Control::House(..))) {
         let max = assistant.rows.len().saturating_sub(layout.dropdown_count);
         assistant.dropdown_offset = if lines > 0.0 {
@@ -1436,13 +1524,13 @@ pub(crate) fn cancel_pointer(matched: &mut MatchState) {
 }
 
 pub(crate) fn assist_key(state: &mut AppState, key: KeyCode, repeat: bool) -> bool {
-    let mig = key == KeyCode::KeyJ;
+    let strike = key == KeyCode::KeyJ;
     if !matches!(key, KeyCode::KeyL | KeyCode::KeyK | KeyCode::KeyJ) {
         return false;
     }
     if !assist_player(&state.match_state).is_some_and(|(sim, source, _)| {
-        if mig {
-            sim.battlefield_mig_enabled()
+        if strike {
+            sim.battlefield_strikes_enabled()
         } else {
             sim.battlefield_assist_borrow(source)
         }
@@ -1466,8 +1554,8 @@ pub(crate) fn assist_key(state: &mut AppState, key: KeyCode, repeat: bool) -> bo
         );
         let selected = selected_in_order(&state.match_state, rules);
         if let Some((sim, _, house)) = assist_player(&state.match_state) {
-            let actions = if mig {
-                sim.battlefield_mig_actions(selected)
+            let actions = if strike {
+                sim.battlefield_strike_actions(selected)
             } else {
                 sim.battlefield_assist_loan_actions(house, key == KeyCode::KeyK, selected)
             };
@@ -1668,9 +1756,41 @@ fn activate(state: &mut AppState, control: Control) {
             }
         }
         Control::DropUnit(index) => assistant.select_drop_unit(index),
+        Control::StrikeMenu => {
+            if assistant.strike_choices.is_empty() {
+                let Some(runtime) = state.match_state.sim_runtime.runtime() else {
+                    return;
+                };
+                assistant.dropdown = None;
+                assistant.strike_choices = std::iter::once(None)
+                    .chain(
+                        Simulation::battlefield_strike_choices(&runtime.resources.rules)
+                            .map(|(index, _)| Some(index)),
+                    )
+                    .collect();
+                let selected = runtime.simulation.battlefield_strike_aircraft();
+                assistant.strike_offset = assistant
+                    .strike_choices
+                    .iter()
+                    .position(|&choice| choice == selected)
+                    .unwrap_or(0);
+            } else {
+                assistant.strike_choices.clear();
+            }
+        }
+        Control::StrikeChoice(row) => {
+            let Some(&aircraft) = assistant.strike_choices.get(row) else {
+                return;
+            };
+            assistant.strike_choices.clear();
+            queue_battlefield_assist(
+                state,
+                [BattlefieldAssistAction::SetStrikeAircraft(aircraft)],
+            );
+        }
         Control::ForceOrders
         | Control::UnlimitedSupers
-        | Control::MigStrikes
+        | Control::AirStrikes
         | Control::BorrowUnits
         | Control::ReturnAll
         | Control::Protection
@@ -1683,8 +1803,8 @@ fn activate(state: &mut AppState, control: Control) {
                     Control::BorrowUnits => {
                         BattlefieldAssistAction::SetBorrow(!actions.borrow_units)
                     }
-                    Control::MigStrikes => {
-                        BattlefieldAssistAction::SetMigStrikes(!actions.mig_strikes)
+                    Control::AirStrikes => {
+                        BattlefieldAssistAction::SetMigStrikes(!actions.air_strikes)
                     }
                     Control::UnlimitedSupers => {
                         BattlefieldAssistAction::SetUnlimitedSupers(!actions.unlimited_supers)
@@ -1707,6 +1827,7 @@ fn activate(state: &mut AppState, control: Control) {
             }
         }
         Control::Dropdown(dropdown) => {
+            assistant.strike_choices.clear();
             assistant.dropdown = if assistant.dropdown == Some(dropdown) {
                 None
             } else {
@@ -2134,11 +2255,7 @@ fn panel_instances(
             );
         }
     } else {
-        panel_surface(
-            &mut rect,
-            WIDTH,
-            layout.base_menu_height() + layout.filters_height(),
-        );
+        panel_surface(&mut rect, WIDTH, layout.menu_height());
         label(
             &tr("VERA:YuriPanel"),
             [PAD, 0, WIDTH - 45, TITLE],
@@ -2267,8 +2384,8 @@ fn panel_instances(
                 ),
                 (
                     column(LEFT, strikes_y),
-                    actions.mig_strikes,
-                    "VERA:YuriMigStrikes",
+                    actions.air_strikes,
+                    "VERA:YuriAirStrikes",
                 ),
                 (
                     column(RIGHT, strikes_y),
@@ -2313,20 +2430,82 @@ fn panel_instances(
                 );
             }
 
-            let [x, y, w, h] = layout.air_drop();
-            rect([x, y, w, h], ACTIVE_FILL, 1.0);
-            label(
-                &tr("VERA:YuriAirDrop"),
-                [x + 8, y, w - 36, h],
-                ACCENT,
-                false,
-            );
-            chevron(&mut rect, [x + w - 14, y + h / 2], [1, 0], ACCENT);
+            if let Some(runtime) = host.runtime() {
+                let rules = &runtime.resources.rules;
+                let [x, y, w, h] = layout.strike_selector(actions);
+                rect([x, y, w, h], CONTROL_FILL, 1.0);
+                let choice = strike_name(rules, actions.strike_aircraft);
+                let caption = tr("VERA:YuriStrikeChoice").replace("{unit}", &choice);
+                label(&caption, [x + 8, y, w - 36, h], TEXT, false);
+                chevron(
+                    &mut rect,
+                    [x + w - 14, y + h / 2],
+                    [0, if layout.strike_menu.is_some() { -1 } else { 1 }],
+                    ACCENT,
+                );
+                if let Some(menu) = layout.strike_menu {
+                    for (row, &choice) in assistant
+                        .strike_choices
+                        .iter()
+                        .skip(menu.first)
+                        .take(menu.count)
+                        .enumerate()
+                    {
+                        let bounds = layout.strike_option(row);
+                        let selected = choice == actions.strike_aircraft;
+                        segment(&mut rect, bounds, selected);
+                        label(
+                            &strike_name(rules, choice),
+                            inset(bounds, 8),
+                            if selected { ACCENT } else { TEXT },
+                            false,
+                        );
+                    }
+                    if menu.count < menu.total {
+                        let [x, y, w, _] = layout.strike_option(0);
+                        let track = menu.count as i32 * STRIKE_ROW;
+                        let thumb = (track * menu.count as i32 / menu.total as i32).max(4);
+                        let offset =
+                            (track - thumb) * menu.first as i32 / (menu.total - menu.count) as i32;
+                        rect([x + w - 4, y, 2, track], SUBTLE, 0.3);
+                        rect([x + w - 4, y + offset, 2, thumb], ACCENT, 0.9);
+                    }
+                }
+            }
+            if layout.strike_menu.is_none() {
+                let [x, y, w, h] = layout.air_drop();
+                rect([x, y, w, h], ACTIVE_FILL, 1.0);
+                label(
+                    &tr("VERA:YuriAirDrop"),
+                    [x + 8, y, w - 36, h],
+                    ACCENT,
+                    false,
+                );
+                chevron(&mut rect, [x + w - 14, y + h / 2], [1, 0], ACCENT);
+            }
         }
     }
     text.extend(queue_text);
     font.set_raster(restore);
     (fill, text)
+}
+
+fn strike_name(rules: &RuleSet, index: Option<u32>) -> String {
+    let Some(unit) = index.and_then(|index| {
+        Simulation::battlefield_strike_choices(rules)
+            .find_map(|(choice, unit)| (choice == index).then_some(unit))
+    }) else {
+        return crate::i18n::tr("VERA:YuriStrikeMiGs");
+    };
+    let key = match unit.id.to_ascii_uppercase().as_str() {
+        "ORCA" => "VERA:YuriStrikeHarrier",
+        "BEAG" => "VERA:YuriStrikeBlackEagle",
+        "V3ROCKET" => "VERA:YuriStrikeV3",
+        "DMISL" => "VERA:YuriStrikeDreadnought",
+        "CMISL" => "VERA:YuriStrikeBoomer",
+        _ => return unit.name.as_ref().unwrap_or(&unit.id).clone(),
+    };
+    crate::i18n::tr(key)
 }
 
 fn panel_card(
@@ -2579,7 +2758,8 @@ mod tests {
             borrow_units: false,
             protection: PlayerProtection::default(),
             unlimited_supers: false,
-            mig_strikes: false,
+            air_strikes: false,
+            strike_aircraft: None,
             borrowed,
         }
     }
@@ -2783,7 +2963,7 @@ mod tests {
         layout.actions = Some(player_actions(0));
         assert_eq!(hit_at(layout, 243.0, 123.0), Some(Control::BorrowUnits));
         assert_eq!(hit_at(layout, 56.0, 149.0), Some(Control::Protection));
-        assert_eq!(hit_at(layout, 56.0, 197.0), Some(Control::MigStrikes));
+        assert_eq!(hit_at(layout, 56.0, 197.0), Some(Control::AirStrikes));
         assert_eq!(hit_at(layout, 244.0, 197.0), Some(Control::UnlimitedSupers));
 
         layout.actions = Some(player_actions(1));
@@ -2797,7 +2977,15 @@ mod tests {
                 Some(Control::ProtectionOption(mode))
             );
         }
-        assert_eq!(hit_at(layout, 56.0, 248.0), Some(Control::OpenDropPicker));
+        assert_eq!(hit_at(layout, 56.0, 245.0), Some(Control::StrikeMenu));
+        assert_eq!(hit_at(layout, 56.0, 272.0), Some(Control::OpenDropPicker));
+        layout.strike_menu = Some(StrikeRows {
+            total: 8,
+            first: 2,
+            count: 3,
+        });
+        assert_eq!(hit_at(layout, 56.0, 272.0), Some(Control::StrikeChoice(2)));
+        assert_eq!(hit_at(layout, 56.0, 296.0), Some(Control::StrikeChoice(3)));
     }
 
     #[test]

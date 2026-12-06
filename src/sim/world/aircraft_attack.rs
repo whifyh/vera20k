@@ -371,6 +371,10 @@ impl attack_mission::ExitHost for WorldExit<'_> {
     }
 
     fn enter_idle_mode(&mut self) {
+        if self.sim.battlefield_strike_owns_plane(self.id) {
+            self.retreat();
+            return;
+        }
         crate::sim::aircraft::enter_idle_mode_after_attack(
             self.sim,
             self.id,
