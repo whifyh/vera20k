@@ -49,23 +49,26 @@ type and show as many entries as fit. Scroll over a card to see more players.
   as usual. Your house takes permanent ownership of its loans, and the
   loan arrows and borrowed count clear for those objects.
 
-- **Player Protection** starts off. Turn it on to intercept attacks targeting
+- **Player Protection** starts off. Turn it on to react to attacks targeting
   your units or buildings, including hostile capture, infiltration and
   sabotage orders. **Retreat**, **Poison**, and **Weaken** can combine with
   either **Berserk** or **Neutral**. Checking one of those two clears the
-  other. Older saves with both selected keep Neutral. Retreat is checked
-  by default. Clearing every checkbox suspends interception.
+  other. Older saves with both selected keep Neutral. Only **Retreat**
+  intercepts the triggering attack, and it is checked by default. Clearing
+  the final checkbox turns the master switch off. Select an effect before
+  turning the master switch on again.
   - **Berserk** applies the Chaos Drone's berserk state for 60 game seconds.
   - **Retreat** sends the attacker near one of its house's surviving buildings.
     If it has no usable destination, it stops. With Berserk checked, the
     attacker goes berserk and keeps its retreat order.
-  - **Neutral** stops the current attack and moves the attacker to the
-    neutral house for 60 game seconds. The unit counts as neutral for defeat
-    checks. When the purple hourglass disappears, the unit returns to its
-    original house if that house is still in play. Saving preserves the
+  - **Neutral** moves the attacker to the neutral house for 60 game seconds.
+    When selected without Retreat, it takes effect as an admitted attack
+    begins. The unit counts as neutral for defeat checks. When the purple
+    hourglass disappears, the unit returns to its original house if that
+    house is still in play. Saving preserves the
     timer. With Retreat checked, it heads toward its original house's base.
     An attacker with an active mind-control link keeps that link and its
-    current allegiance. Its attack is still intercepted.
+    current allegiance.
   - **Poison** drains health until the attacker dies. The rate is fixed by
     its maximum health at application, so poison alone drains a full health
     pool in 120 game seconds. Poisoned units show a green drop.
@@ -73,12 +76,12 @@ type and show as many entries as fit. Scroll over a card to see more players.
     range, and sight by 25% for 60 game seconds. Weakened units show a blue
     down arrow.
 
-  Poison and weakness can run together. Repeated interceptions neither
+  Poison and weakness can run together. Repeated attacks neither
   stack them nor restart their timers. Saving preserves both states.
 
-  When a passenger fires from an open-topped transport, the transport takes
-  the selected effects once for that frame. The passengers' attacks on your
-  house are intercepted.
+  When a passenger fires from an open-topped transport with Retreat checked,
+  the transport takes the response once that frame. With Retreat unchecked,
+  Poison and Weaken affect both the transport and the firing passenger.
 
 - **Air-Drop Units** groups infantry, vehicles and ships, and aircraft by the
   sides defined in the active rules. Civilians, animals, and units without an

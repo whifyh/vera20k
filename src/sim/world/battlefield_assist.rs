@@ -105,6 +105,10 @@ impl ProtectionEffects {
         self.0 & (1 << effect as u8) != 0
     }
 
+    fn is_empty(self) -> bool {
+        self.0 == 0
+    }
+
     fn set(&mut self, effect: ProtectionEffect, enabled: bool) {
         let bit = 1 << effect as u8;
         self.0 &= !(Self::LEGACY_STOP | bit);
@@ -120,9 +124,8 @@ impl ProtectionEffects {
 
     fn from_legacy(response: ProtectionResponse) -> Self {
         match response {
-            ProtectionResponse::Stop => Self(Self::LEGACY_STOP),
+            ProtectionResponse::Stop | ProtectionResponse::Retreat => Self::default(),
             ProtectionResponse::Berserk => Self(1 << ProtectionEffect::Berserk as u8),
-            ProtectionResponse::Retreat => Self::default(),
         }
     }
 }
@@ -139,6 +142,12 @@ impl Default for ProtectionEffects {
 pub struct PlayerProtection {
     pub enabled: bool,
     pub effects: ProtectionEffects,
+}
+
+#[derive(Clone, Copy)]
+enum ProtectionContact {
+    Order,
+    Action,
 }
 
 #[derive(Debug, Clone, Copy, Hash, serde::Serialize, serde::Deserialize)]
@@ -253,10 +262,7 @@ impl Simulation {
             settings: protection
                 .into_iter()
                 .map(|(house, old)| {
-                    let effects = match old.response {
-                        ProtectionResponse::Stop => ProtectionEffects::default(),
-                        response => ProtectionEffects::from_legacy(response),
-                    };
+                    let effects = ProtectionEffects::from_legacy(old.response);
                     (
                         house,
                         PlayerProtection {
@@ -275,11 +281,16 @@ impl Simulation {
             return;
         }
         protection.settings.retain(|house, settings| {
-            settings.effects.0 &= 0x3f;
+            let legacy_stop = settings.effects.0 & ProtectionEffects::LEGACY_STOP != 0;
+            settings.effects.0 &= 0x37;
+            if legacy_stop && settings.effects.is_empty() {
+                settings.effects = ProtectionEffects::default();
+            }
             if settings.effects.contains(ProtectionEffect::Neutralize) {
                 // Older saves could select both effects and have no ordering to restore.
                 settings.effects.set(ProtectionEffect::Neutralize, true);
             }
+            settings.enabled &= !settings.effects.is_empty();
             *settings != PlayerProtection::default()
                 && self.houses.contains_key(house)
                 && self.interner.try_resolve(*house).is_some()
@@ -318,7 +329,7 @@ impl Simulation {
         let house = self.session.current_house()?;
         let settings = self.battlefield_assist_protection(house);
         (settings.enabled
-            && settings.effects.0 != 0
+            && !settings.effects.is_empty()
             && self
                 .houses
                 .get(&house)
@@ -378,15 +389,26 @@ impl Simulation {
         effects: &mut FrameEffects<'_>,
     ) -> bool {
         match mission {
-            MissionType::Attack | MissionType::AttackMove => {
-                self.protect_against_attack(attacker, target, rules, registry, effects)
-            }
+            MissionType::Attack | MissionType::AttackMove => self.apply_attack_protection(
+                attacker,
+                target,
+                ProtectionContact::Order,
+                rules,
+                registry,
+                effects,
+            ),
             MissionType::Capture | MissionType::Sabotage => destination
                 .and_then(TargetKind::object_id)
                 .or_else(|| target.and_then(TargetKind::object_id))
                 .is_some_and(|building| {
-                    self.protect_against_building_entry(
-                        attacker, building, mission, rules, registry, effects,
+                    self.apply_building_entry_protection(
+                        attacker,
+                        building,
+                        mission,
+                        ProtectionContact::Order,
+                        rules,
+                        registry,
+                        effects,
                     )
                 }),
             _ => false,
@@ -401,6 +423,27 @@ impl Simulation {
         attacker: u64,
         building: u64,
         mission: MissionType,
+        rules: &RuleSet,
+        registry: Option<&OverlayTypeRegistry>,
+        effects: &mut FrameEffects<'_>,
+    ) -> bool {
+        self.apply_building_entry_protection(
+            attacker,
+            building,
+            mission,
+            ProtectionContact::Action,
+            rules,
+            registry,
+            effects,
+        )
+    }
+
+    fn apply_building_entry_protection(
+        &mut self,
+        attacker: u64,
+        building: u64,
+        mission: MissionType,
+        contact: ProtectionContact,
         rules: &RuleSet,
         registry: Option<&OverlayTypeRegistry>,
         effects: &mut FrameEffects<'_>,
@@ -420,9 +463,10 @@ impl Simulation {
         }) {
             return false;
         }
-        if !self.protect_against_attack(
+        if !self.apply_attack_protection(
             attacker,
             Some(TargetKind::Entity(building)),
+            contact,
             rules,
             registry,
             effects,
@@ -442,12 +486,31 @@ impl Simulation {
         true
     }
 
-    /// Consume an attack on a live Techno belonging to the protected player.
-    /// Returns true when the caller should drop the original order or shot.
+    /// Apply protection to an attack on a live Techno of the protected player.
+    /// Returns true when the original order or shot is intercepted.
     pub(crate) fn protect_against_attack(
         &mut self,
         attacker: u64,
         target: Option<TargetKind>,
+        rules: &RuleSet,
+        registry: Option<&OverlayTypeRegistry>,
+        effects: &mut FrameEffects<'_>,
+    ) -> bool {
+        self.apply_attack_protection(
+            attacker,
+            target,
+            ProtectionContact::Action,
+            rules,
+            registry,
+            effects,
+        )
+    }
+
+    fn apply_attack_protection(
+        &mut self,
+        attacker: u64,
+        target: Option<TargetKind>,
+        contact: ProtectionContact,
         rules: &RuleSet,
         registry: Option<&OverlayTypeRegistry>,
         effects: &mut FrameEffects<'_>,
@@ -495,6 +558,29 @@ impl Simulation {
         if transport.is_some() && riders.is_none_or(|riders| !riders.contains(&attacker)) {
             return false;
         }
+        if !response.contains(ProtectionEffect::Retreat) {
+            if response.contains(ProtectionEffect::Neutralize)
+                && matches!(contact, ProtectionContact::Action)
+                && !self.battlefield_assist_is_neutralized(actor)
+            {
+                // Ownership changes clear the current target. Wait until the
+                // shot has been admitted so an order can first get into range.
+                self.neutralize_protection_attacker(actor, rules, registry, effects);
+            }
+            if response.contains(ProtectionEffect::Berserk)
+                && let Some(actor) = self
+                    .substrate
+                    .entities
+                    .get_mut_if(actor, |actor| !actor.berserk.is_active())
+            {
+                actor.berserk.start(PROTECTION_EFFECT_FRAMES as i32);
+            }
+            self.apply_protection_debuffs(actor, response, rules, effects);
+            if attacker != actor {
+                self.apply_protection_debuffs(attacker, response, rules, effects);
+            }
+            return false;
+        }
         let riders = riders.map(<[u64]>::to_vec);
         if riders.is_some() {
             let frame = self.session.binary_frame();
@@ -508,7 +594,7 @@ impl Simulation {
                 return true;
             }
         }
-        self.apply_protection_response(actor, target, response, rules, registry, effects);
+        self.apply_retreat_protection(actor, target, response, rules, registry, effects);
         for rider in riders.into_iter().flatten() {
             if let Some(victim) = self
                 .substrate
@@ -525,7 +611,7 @@ impl Simulation {
         true
     }
 
-    fn apply_protection_response(
+    fn apply_retreat_protection(
         &mut self,
         attacker: u64,
         target: u64,
@@ -534,19 +620,13 @@ impl Simulation {
         registry: Option<&OverlayTypeRegistry>,
         effects: &mut FrameEffects<'_>,
     ) {
-        use ProtectionEffect::{Berserk, Neutralize, Retreat};
+        use ProtectionEffect::{Berserk, Neutralize};
 
         if !self.battlefield_assist_is_neutralized(attacker) {
             // Look up the original House's base before any ownership transfer.
-            let retreat = responses
-                .contains(Retreat)
-                .then(|| self.protection_retreat_cell(attacker, rules))
-                .flatten();
+            let retreat = self.protection_retreat_cell(attacker, rules);
             let neutralize = responses.contains(Neutralize);
-            if neutralize
-                || responses.0 == ProtectionEffects::LEGACY_STOP
-                || (responses.contains(Retreat) && retreat.is_none())
-            {
+            if neutralize || retreat.is_none() {
                 let _ = self.apply_stop_order(attacker, rules, registry, effects);
             }
             if neutralize {
@@ -1023,6 +1103,7 @@ impl Simulation {
                     }
                     _ => unreachable!(),
                 }
+                settings.enabled &= !settings.effects.is_empty();
                 let protection = &mut self.session.battlefield_assist.protection.settings;
                 if settings == PlayerProtection::default() {
                     protection.remove(&house);
@@ -2133,11 +2214,7 @@ mod tests {
         use crate::sim::combat::world_fire::FireVisit;
         use crate::sim::passenger::{BoardingArm, board_passenger};
 
-        for response in [
-            ProtectionResponse::Stop,
-            ProtectionResponse::Berserk,
-            ProtectionResponse::Retreat,
-        ] {
+        for (has_base, berserk) in [(false, false), (true, true), (true, false)] {
             let (mut sim, rules, _) = protection_scene();
             let carrier = sim
                 .spawn_object("FORTRESS", "Enemy", 10, 10, 0, &rules)
@@ -2145,8 +2222,10 @@ mod tests {
             let victim = sim
                 .spawn_object("PLANT", "Local", 13, 10, 0, &rules)
                 .unwrap();
-            sim.spawn_object("PLANT", "Enemy", 19, 19, 0, &rules)
-                .unwrap();
+            if has_base {
+                sim.spawn_object("PLANT", "Enemy", 19, 19, 0, &rules)
+                    .unwrap();
+            }
             let riders = [10, 11].map(|y| {
                 let rider = sim
                     .spawn_object("RIDER", "Enemy", 11, y, 0, &rules)
@@ -2167,11 +2246,14 @@ mod tests {
                 &rules,
                 BattlefieldAssistAction::SetProtectionEnabled(true)
             ));
-            if response != ProtectionResponse::Retreat {
+            if berserk {
                 assert!(apply(
                     &mut sim,
                     &rules,
-                    BattlefieldAssistAction::SetProtectionResponse(response)
+                    BattlefieldAssistAction::SetProtectionEffect {
+                        effect: ProtectionEffect::Berserk,
+                        enabled: true,
+                    }
                 ));
             }
             let target = TargetKind::Entity(victim);
@@ -2202,16 +2284,15 @@ mod tests {
             }
             fire(&mut sim, riders[0]);
             let vehicle = sim.entities().get(carrier).unwrap();
-            match response {
-                ProtectionResponse::Stop => assert_eq!(vehicle.navigation.nav_com(), None),
-                ProtectionResponse::Berserk => assert!(vehicle.berserk.is_active()),
-                ProtectionResponse::Retreat => {
-                    assert_eq!(vehicle.mission.queued().known(), Some(MissionType::Move));
-                    let Some(NavTargetRef::Cell { rx, ry }) = vehicle.navigation.nav_com() else {
-                        panic!("carrier must move to a retreat cell");
-                    };
-                    assert!((1..=5).contains(&rx.abs_diff(19).max(ry.abs_diff(19))));
-                }
+            assert_eq!(vehicle.berserk.is_active(), berserk);
+            if has_base {
+                assert_eq!(vehicle.mission.queued().known(), Some(MissionType::Move));
+                let Some(NavTargetRef::Cell { rx, ry }) = vehicle.navigation.nav_com() else {
+                    panic!("carrier must move to a retreat cell");
+                };
+                assert!((1..=5).contains(&rx.abs_diff(19).max(ry.abs_diff(19))));
+            } else {
+                assert_eq!(vehicle.navigation.nav_com(), None);
             }
             assert!(riders.into_iter().all(|id| {
                 let rider = sim.entities().get(id).unwrap();
@@ -2233,6 +2314,105 @@ mod tests {
                 detour
             );
             assert_eq!(sim.projectiles.len(), 0);
+        }
+    }
+
+    #[test]
+    fn protection_without_retreat_allows_attacks_with_the_selected_effect() {
+        use crate::sim::combat::world_fire::FireVisit;
+        use crate::sim::passenger::{BoardingArm, board_passenger};
+        use ProtectionEffect::{Berserk, Neutralize, Poison, Retreat, Weaken};
+
+        for effect in [Berserk, Neutralize, Poison, Weaken] {
+            for (aboard, issue_explicit_order) in [(false, true), (false, false), (true, false)] {
+                let (mut sim, rules, _) = protection_scene();
+                let victim = sim
+                    .spawn_object("PLANT", "Local", 13, 10, 0, &rules)
+                    .unwrap();
+                let attacker = sim
+                    .spawn_object("RIDER", "Enemy", 11, 10, 0, &rules)
+                    .unwrap();
+                let carrier = aboard.then(|| {
+                    let carrier = sim
+                        .spawn_object("FORTRESS", "Enemy", 10, 10, 0, &rules)
+                        .unwrap();
+                    assert!(board_passenger(
+                        &mut sim,
+                        &rules,
+                        attacker,
+                        carrier,
+                        BoardingArm::InfantryTransport,
+                        None,
+                        &mut FrameEffects::default(),
+                    ));
+                    carrier
+                });
+                assert!(apply(
+                    &mut sim,
+                    &rules,
+                    BattlefieldAssistAction::SetProtectionEnabled(true)
+                ));
+                for (effect, enabled) in [(effect, true), (Retreat, false)] {
+                    assert!(apply(
+                        &mut sim,
+                        &rules,
+                        BattlefieldAssistAction::SetProtectionEffect { effect, enabled }
+                    ));
+                }
+
+                let target = TargetKind::Entity(victim);
+                if issue_explicit_order {
+                    assert!(issue_attack(&mut sim, &rules, attacker, victim));
+                    assert!(!sim.battlefield_assist_is_neutralized(attacker));
+                    assert_eq!(
+                        sim.entities().get(attacker).unwrap().attack_target.target(),
+                        Some(target)
+                    );
+                } else {
+                    sim.substrate
+                        .entities
+                        .get_mut(attacker)
+                        .unwrap()
+                        .attack_target
+                        .set_for_test(Some(target));
+                }
+                sim.commit_fire_visit(
+                    FireVisit::Direct {
+                        id: attacker,
+                        target,
+                        weapon_index: 0,
+                    },
+                    &rules,
+                    None,
+                    &mut FrameEffects::default(),
+                );
+
+                let actor = carrier.unwrap_or(attacker);
+                match effect {
+                    Berserk => assert!(sim.entities().get(actor).unwrap().berserk.is_active()),
+                    Neutralize => assert!(sim.battlefield_assist_is_neutralized(actor)),
+                    Poison => assert!(sim.battlefield_assist_debuffs(actor).unwrap().is_poisoned()),
+                    Weaken => {
+                        assert!(sim.battlefield_assist_debuffs(actor).unwrap().is_weakened());
+                        assert!(
+                            sim.battlefield_assist_debuffs(attacker)
+                                .unwrap()
+                                .is_weakened()
+                        );
+                    }
+                    Retreat => unreachable!(),
+                }
+                let damages: Vec<_> = sim
+                    .projectiles
+                    .iter()
+                    .map(|(_, shot)| shot.payload().base_damage)
+                    .collect();
+                assert_eq!(
+                    damages,
+                    [if effect == Weaken { 15 } else { 20 }],
+                    "effect={effect:?}, aboard={aboard}, explicit order={issue_explicit_order}"
+                );
+            }
         }
     }
 
@@ -2330,7 +2510,10 @@ mod tests {
             assert!(apply(
                 &mut sim,
                 &rules,
-                BattlefieldAssistAction::SetProtectionResponse(ProtectionResponse::Berserk)
+                BattlefieldAssistAction::SetProtectionEffect {
+                    effect: ProtectionEffect::Berserk,
+                    enabled: true,
+                }
             ));
             if mission == MissionType::Sabotage {
                 assert!(
@@ -2357,6 +2540,51 @@ mod tests {
             assert_eq!(building.owner(), local);
             assert!(building.building.pending_c4_detonation.pending().is_none());
         }
+    }
+
+    #[test]
+    fn protection_with_no_effects_keeps_the_master_switch_off() {
+        let (mut sim, rules, [local, _, _]) = scenario();
+        assert!(apply(
+            &mut sim,
+            &rules,
+            BattlefieldAssistAction::SetProtectionEnabled(true)
+        ));
+        assert!(sim.battlefield_assist_protection(local).enabled);
+        assert!(apply(
+            &mut sim,
+            &rules,
+            BattlefieldAssistAction::SetProtectionEffect {
+                effect: ProtectionEffect::Retreat,
+                enabled: false,
+            }
+        ));
+        let settings = sim.battlefield_assist_protection(local);
+        assert!(settings.effects.is_empty());
+        assert!(!settings.enabled);
+
+        let _ = apply(
+            &mut sim,
+            &rules,
+            BattlefieldAssistAction::SetProtectionEnabled(true),
+        );
+        assert!(!sim.battlefield_assist_protection(local).enabled);
+
+        // Older versions allowed a saved master switch with no selected effects.
+        sim.session
+            .battlefield_assist
+            .protection
+            .settings
+            .get_mut(&local)
+            .unwrap()
+            .enabled = true;
+        let save = GameSnapshot::save(&sim, 0, 0, "Player Protection without effects", 0);
+        let restored = GameSnapshot::load(&save)
+            .unwrap()
+            .into_simulation_for_test();
+        let restored = restored.battlefield_assist_protection(local);
+        assert!(restored.effects.is_empty());
+        assert!(!restored.enabled);
     }
 
     #[test]
@@ -2417,7 +2645,10 @@ mod tests {
         assert!(apply(
             &mut sim,
             &rules,
-            BattlefieldAssistAction::SetProtectionResponse(ProtectionResponse::Berserk),
+            BattlefieldAssistAction::SetProtectionEffect {
+                effect: ProtectionEffect::Berserk,
+                enabled: true,
+            },
         ));
 
         assert!(!issue_attack(&mut sim, &rules, attacker, target));
@@ -2651,16 +2882,14 @@ mod tests {
             &rules,
             BattlefieldAssistAction::SetProtectionEnabled(true)
         ));
-        for (effect, enabled) in [
-            (ProtectionEffect::Retreat, false),
-            (ProtectionEffect::Neutralize, true),
-        ] {
-            assert!(apply(
-                &mut sim,
-                &rules,
-                BattlefieldAssistAction::SetProtectionEffect { effect, enabled }
-            ));
-        }
+        assert!(apply(
+            &mut sim,
+            &rules,
+            BattlefieldAssistAction::SetProtectionEffect {
+                effect: ProtectionEffect::Neutralize,
+                enabled: true,
+            }
+        ));
         assert!(!issue_attack(&mut sim, &rules, attacker, target));
         assert_eq!(sim.entities().owner_of(attacker), Some(neutral));
         assert_eq!(
@@ -2708,9 +2937,9 @@ mod tests {
             BattlefieldAssistAction::SetProtectionEnabled(true)
         ));
         for (effect, enabled) in [
-            (ProtectionEffect::Retreat, false),
             (ProtectionEffect::Poison, true),
             (ProtectionEffect::Weaken, true),
+            (ProtectionEffect::Retreat, false),
         ] {
             assert!(apply(
                 &mut sim,
@@ -2718,7 +2947,7 @@ mod tests {
                 BattlefieldAssistAction::SetProtectionEffect { effect, enabled }
             ));
         }
-        assert!(!issue_attack(&mut sim, &rules, attacker, target));
+        assert!(issue_attack(&mut sim, &rules, attacker, target));
 
         let tick = |sim: &mut Simulation, frame| {
             sim.session.set_binary_frame_for_test(frame);
@@ -2774,7 +3003,7 @@ mod tests {
                 .unwrap()
                 .is_weakened()
         );
-        assert!(!issue_attack(&mut sim, &rules, attacker, target));
+        assert!(issue_attack(&mut sim, &rules, attacker, target));
         tick(&mut sim, minute);
         assert_eq!(health(&sim), 50);
         let status = sim.battlefield_assist_debuffs(attacker).unwrap();
