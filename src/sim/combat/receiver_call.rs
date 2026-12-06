@@ -172,6 +172,8 @@ pub(crate) struct EntityDamageEvent {
     /// uninitialized by an earlier ordered receiver record.
     pub(crate) source_house: Option<InternedId>,
     pub(crate) warhead_ref: InternedId,
+    /// Infantry death table entry supplied independently of the damage warhead.
+    pub(crate) infantry_death_override: Option<i32>,
     pub(crate) distance_leptons: i32,
     pub(crate) receiver_flags: ReceiverCallFlags,
     /// This record belongs to an Apply_area_damage transaction whose captured
@@ -216,6 +218,7 @@ impl EntityDamageEvent {
             attacker_id,
             source_house,
             warhead_ref,
+            infantry_death_override: None,
             distance_leptons,
             receiver_flags: ReceiverCallFlags {
                 ignore_defenses: false,
@@ -243,6 +246,7 @@ impl EntityDamageEvent {
             attacker_id,
             source_house,
             warhead_ref,
+            infantry_death_override: None,
             distance_leptons,
             receiver_flags,
             near_center_ic_isolation_eligible: false,

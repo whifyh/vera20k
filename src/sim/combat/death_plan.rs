@@ -23,7 +23,7 @@
 //! | 4 | Crew: a vehicle's crew escapes | 0 when the killing call's sixth argument forbids it |
 //! | 5 | The unit-lost announcement | 0 under Ares `UnitLost.Suppress` |
 //! | 6 | Tiberium remains (Ares `TiberiumRemains`, hook `0x702216`): Riparius around the cell | Ares' `TiberiumRemains` (`TiberiumHeal=` and `TiberiumHealEnabled` by default); 0 without Ares |
-//! | 8..15 | `InfDeath` an infantryman dies by (0..255) | the killing warhead's |
+//! | 8..15 | `InfDeath` an infantryman dies by (0..255) | the killing call's override or warhead value |
 //! | 32..62 | Death weapon ID + 1, fired in place of the type's (`DeathWeapon=`, the current weapon, `[CombatDamage] DeathWeapon=`) at `DeathWeaponDamageModifier`; 0 for the type's | 0 |
 //!
 //! Other bits must be 0; an answer with one, a negative answer or an
@@ -253,7 +253,10 @@ fn native_death_plan(
         // Ares 3.0 1004B050 (hook 0x702216).
         tiberium_remains: rules.ares()
             && ares_leaves_tiberium_remains(entities, interner, dead_id, rules),
-        inf_death: warhead.map_or(WarheadType::DEFAULT_INF_DEATH, |warhead| warhead.inf_death),
+        inf_death: killing
+            .and_then(|event| event.infantry_death_override)
+            .or_else(|| warhead.map(|warhead| warhead.inf_death))
+            .unwrap_or(WarheadType::DEFAULT_INF_DEATH),
         weapon: None,
     })
 }

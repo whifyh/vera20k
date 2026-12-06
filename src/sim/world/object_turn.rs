@@ -1966,15 +1966,17 @@ impl Simulation {
                 overlay_registry.is_some(),
             );
             sim.apply_call_follow_ups(rules, &mut object_ctx.effects);
-            ares_foot_tiberium_heal(
-                &mut sim.substrate.entities,
-                &sim.interner,
-                sim.map.resolved_terrain.as_ref(),
-                sim.map.overlay_grid.as_ref(),
-                sim.session.binary_frame(),
-                stable_id,
-                rules,
-            );
+            if !sim.battlefield_assist_is_poisoned(stable_id) {
+                ares_foot_tiberium_heal(
+                    &mut sim.substrate.entities,
+                    &sim.interner,
+                    sim.map.resolved_terrain.as_ref(),
+                    sim.map.overlay_grid.as_ref(),
+                    sim.session.binary_frame(),
+                    stable_id,
+                    rules,
+                );
+            }
             if sim
                 .substrate
                 .entities

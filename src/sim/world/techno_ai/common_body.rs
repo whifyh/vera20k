@@ -1694,7 +1694,7 @@ pub(super) fn techno_after_acquisition(
     } else {
         !quiet
     };
-    if heals {
+    if heals && !sim.battlefield_assist_is_poisoned(id) {
         self_heal_step(
             &sim.interner,
             &sim.session,
