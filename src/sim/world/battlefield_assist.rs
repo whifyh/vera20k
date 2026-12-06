@@ -11,6 +11,7 @@ use crate::sim::components::NavTargetRef;
 use crate::sim::game_entity::GameEntity;
 use crate::sim::intern::InternedId;
 use crate::sim::mission::{MissionId, MissionType, authority::LiveReadyInputProvider};
+use crate::util::fixed_math::RA2_LOGIC_FRAMES_PER_SECOND;
 use crate::util::state_hasher::StateHasher;
 
 use super::{FrameEffects, Simulation};
@@ -143,9 +144,7 @@ pub(crate) struct BattlefieldProtection {
     berserk_retreats: BTreeSet<u64>,
 }
 
-/// A single short Chaos Drone-style burst, in simulation frames.
-const PROTECTION_BERSERK_FRAMES: i32 = 90;
-const PROTECTION_NEUTRAL_FRAMES: u32 = 10 * crate::util::fixed_math::RA2_LOGIC_FRAMES_PER_SECOND;
+const PROTECTION_EFFECT_FRAMES: u32 = 60 * RA2_LOGIC_FRAMES_PER_SECOND;
 
 #[derive(Clone, Copy)]
 pub(super) enum AssistTransfer {
@@ -609,7 +608,7 @@ impl Simulation {
             let Some(actor) = self.substrate.entities.get_mut(attacker) else {
                 return;
             };
-            actor.berserk.start(PROTECTION_BERSERK_FRAMES);
+            actor.berserk.start(PROTECTION_EFFECT_FRAMES as i32);
         }
         let _ = self.assign_target_represented(attacker, None, rules, effects);
         if retreating {
@@ -723,7 +722,7 @@ impl Simulation {
         let expires = self
             .session
             .binary_frame()
-            .wrapping_add(PROTECTION_NEUTRAL_FRAMES);
+            .wrapping_add(PROTECTION_EFFECT_FRAMES);
         if original == neutral {
             self.session
                 .battlefield_assist
@@ -2383,6 +2382,7 @@ mod tests {
 
     #[test]
     fn protection_berserk_queues_hunt_and_does_not_restart_an_active_timer() {
+        let duration = (60 * RA2_LOGIC_FRAMES_PER_SECOND) as i32;
         let (mut sim, rules, _) = scenario();
         let attacker = sim
             .spawn_object("TANK", "Enemy", 10, 10, 0, &rules)
@@ -2404,12 +2404,12 @@ mod tests {
         assert!(!issue_attack(&mut sim, &rules, attacker, target));
         let actor = sim.substrate.entities.get_mut(attacker).unwrap();
         assert_eq!(actor.mission.queued().known(), Some(MissionType::Hunt));
-        assert_eq!(actor.berserk.timer(), PROTECTION_BERSERK_FRAMES);
+        assert_eq!(actor.berserk.timer(), duration);
         actor.berserk.count_down();
         assert!(!issue_attack(&mut sim, &rules, attacker, target));
         assert_eq!(
             sim.entities().get(attacker).unwrap().berserk.timer(),
-            PROTECTION_BERSERK_FRAMES - 1
+            duration - 1
         );
     }
 
@@ -2489,7 +2489,7 @@ mod tests {
             assert_eq!(sim.battlefield_assist_is_neutralized(attacker), neutralize);
             let actor = sim.entities().get(attacker).unwrap();
             assert_eq!(actor.attack_target.target(), None);
-            assert_eq!(actor.berserk.timer(), PROTECTION_BERSERK_FRAMES);
+            assert_eq!(actor.berserk.timer(), PROTECTION_EFFECT_FRAMES as i32);
             assert_eq!(actor.mission.queued().known(), Some(MissionType::Move));
             assert!(matches!(
                 actor.navigation.nav_com(),
@@ -2508,7 +2508,8 @@ mod tests {
     }
 
     #[test]
-    fn protection_neutralizes_and_restores_at_ten_game_seconds_after_loading() {
+    fn protection_neutralizes_and_restores_at_sixty_game_seconds_after_loading() {
+        let duration = 60 * RA2_LOGIC_FRAMES_PER_SECOND;
         let (mut sim, rules, [_, enemy, _]) = scenario();
         let attacker = sim
             .spawn_object("TANK", "Enemy", 10, 10, 0, &rules)
@@ -2552,8 +2553,7 @@ mod tests {
         assert!(sim.battlefield_assist_is_neutralized(attacker));
         assert_eq!(sim.entities().owner_of(attacker), Some(neutral));
 
-        sim.session
-            .set_binary_frame_for_test(PROTECTION_NEUTRAL_FRAMES - 1);
+        sim.session.set_binary_frame_for_test(duration - 1);
         assert!(sim.protect_against_attack(
             attacker,
             Some(TargetKind::Entity(target)),
@@ -2564,8 +2564,7 @@ mod tests {
         sim.tick_neutralized_attackers(&rules, None, &mut FrameEffects::default());
         assert_eq!(sim.entities().owner_of(attacker), Some(neutral));
 
-        sim.session
-            .set_binary_frame_for_test(PROTECTION_NEUTRAL_FRAMES);
+        sim.session.set_binary_frame_for_test(duration);
         sim.advance_tick(&[], Some(&rules), None, Some(rules.overlay_registry()), 33);
         assert_eq!(sim.entities().owner_of(attacker), Some(enemy));
         assert!(!sim.battlefield_assist_is_neutralized(attacker));

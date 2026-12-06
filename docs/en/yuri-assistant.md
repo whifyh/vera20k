@@ -54,13 +54,13 @@ type and show as many entries as fit. Scroll over a card to see more players.
   sabotage orders. Check any combination of **Berserk**, **Retreat**, and
   **Neutral**. Retreat is checked by default. Clearing all three checkboxes
   suspends interception.
-  - **Berserk** briefly applies the Chaos Drone's berserk state.
+  - **Berserk** applies the Chaos Drone's berserk state for 60 game seconds.
   - **Retreat** sends the attacker near one of its house's surviving buildings.
     If it has no usable destination, it stops. With Berserk checked, the
     attacker goes berserk and keeps its retreat order.
   - **Neutral** stops the current attack and temporarily moves the attacker
     to the neutral house. The purple hourglass disappears when it returns
-    to its original house after ten game seconds. Saving preserves the timer.
+    to its original house after 60 game seconds. Saving preserves the timer.
     With Retreat checked, it heads toward its original house's base.
     An attacker with an active mind-control link keeps that link and its
     current allegiance. Its attack is still intercepted.
