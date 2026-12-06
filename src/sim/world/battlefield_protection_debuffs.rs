@@ -1,4 +1,4 @@
-//! Persistent poison and timed weakness applied by offline Player Protection.
+//! Timed poison and weakness applied by offline Player Protection.
 
 use std::collections::BTreeMap;
 
@@ -6,31 +6,55 @@ use super::{FrameEffects, ProtectionEffect, ProtectionEffects, Simulation, live_
 use crate::rules::overlay_types::OverlayTypeRegistry;
 use crate::rules::ruleset::RuleSet;
 use crate::sim::combat::{EntityDamageEvent, RAD_NO_ATTACKER, ReceiverCallFlags};
-use crate::util::fixed_math::RA2_LOGIC_FRAMES_PER_SECOND;
+use crate::util::{fixed_math::RA2_LOGIC_FRAMES_PER_SECOND, save_codec};
 
-const POISON_FULL_HEALTH_FRAMES: u32 = 120 * RA2_LOGIC_FRAMES_PER_SECOND;
+const POISON_DURATION_FRAMES: u32 = 240 * RA2_LOGIC_FRAMES_PER_SECOND;
 
 #[derive(Debug, Clone, Copy, Hash, serde::Serialize, serde::Deserialize)]
 struct Poison {
     full_health: i32,
     last_frame: u32,
-    remainder: u32,
+    remaining_frames: u32,
 }
 
 impl Poison {
+    fn new(full_health: i32, frame: u32) -> Self {
+        Self {
+            full_health,
+            last_frame: frame,
+            remaining_frames: POISON_DURATION_FRAMES,
+        }
+    }
+
     fn damage(&mut self, frame: u32, current_health: i32) -> i32 {
         let elapsed = frame.wrapping_sub(self.last_frame);
         if elapsed as i32 <= 0 {
             return 0;
         }
         self.last_frame = frame;
-        // Keep the fraction across frames so small health pools still take
-        // exactly 120 game seconds of poison to drain from full.
-        let total = u64::from(elapsed) * self.full_health as u64 + u64::from(self.remainder);
-        let duration = u64::from(POISON_FULL_HEALTH_FRAMES);
-        self.remainder = (total % duration) as u32;
-        (total / duration).min(current_health as u64) as i32
+        // Subtract rounded cumulative totals so partial HP carries across ticks
+        // and the total never exceeds 70% of maximum health.
+        let cumulative = |remaining| {
+            u64::from(POISON_DURATION_FRAMES - remaining) * self.full_health as u64 * 7
+                / (10 * u64::from(POISON_DURATION_FRAMES))
+        };
+        let previous = cumulative(self.remaining_frames);
+        self.remaining_frames = self.remaining_frames.saturating_sub(elapsed);
+        (cumulative(self.remaining_frames) - previous).min(current_health as u64) as i32
     }
+}
+
+#[derive(serde::Deserialize)]
+struct LegacyPoison {
+    full_health: i32,
+    last_frame: u32,
+    remainder: u32,
+}
+
+#[derive(serde::Deserialize)]
+struct LegacyProtectionDebuffs {
+    poison: Option<LegacyPoison>,
+    weakened_until: Option<u32>,
 }
 
 #[derive(Debug, Clone, Copy, Default, Hash, serde::Serialize, serde::Deserialize)]
@@ -67,6 +91,35 @@ impl Simulation {
             .then_some(&self.session.battlefield_assist.debuffs)
     }
 
+    pub(crate) fn restore_legacy_battlefield_debuffs(
+        &mut self,
+        data: &[u8],
+    ) -> Result<(), save_codec::Error> {
+        let legacy: BTreeMap<u64, LegacyProtectionDebuffs> = save_codec::deserialize(data)?;
+        let frame = self.session.binary_frame();
+        self.restore_battlefield_debuffs(
+            legacy
+                .into_iter()
+                .map(|(id, status)| {
+                    // Old saves record the last tick and a fraction. Start the
+                    // timed effect at load since its original start is unknown.
+                    let poison = status.poison.filter(|poison| {
+                        poison.remainder < 120 * RA2_LOGIC_FRAMES_PER_SECOND
+                            && frame.wrapping_sub(poison.last_frame) as i32 >= 0
+                    });
+                    (
+                        id,
+                        ProtectionDebuffs {
+                            poison: poison.map(|poison| Poison::new(poison.full_health, frame)),
+                            weakened_until: status.weakened_until,
+                        },
+                    )
+                })
+                .collect(),
+        );
+        Ok(())
+    }
+
     pub(crate) fn restore_battlefield_debuffs(
         &mut self,
         mut debuffs: BTreeMap<u64, ProtectionDebuffs>,
@@ -78,7 +131,7 @@ impl Simulation {
         debuffs.retain(|&id, status| {
             status.poison = status.poison.filter(|poison| {
                 poison.full_health > 0
-                    && poison.remainder < POISON_FULL_HEALTH_FRAMES
+                    && (1..=POISON_DURATION_FRAMES).contains(&poison.remaining_frames)
                     && frame.wrapping_sub(poison.last_frame) as i32 >= 0
             });
             status.weakened_until = status
@@ -132,11 +185,7 @@ impl Simulation {
             .entry(attacker)
             .or_default();
         if let Some(full_health) = full_health {
-            status.poison.get_or_insert(Poison {
-                full_health,
-                last_frame: frame,
-                remainder: 0,
-            });
+            status.poison.get_or_insert(Poison::new(full_health, frame));
         }
         if weaken && status.weakened_until.is_none() {
             status.weakened_until = Some(frame.wrapping_add(super::PROTECTION_EFFECT_FRAMES));
@@ -177,6 +226,9 @@ impl Simulation {
                     let damage = poison.damage(frame, actor.health.current());
                     if damage > 0 {
                         hits.push((id, damage));
+                    }
+                    if poison.remaining_frames == 0 {
+                        status.poison = None;
                     }
                 }
                 if status

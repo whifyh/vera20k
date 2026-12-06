@@ -69,15 +69,17 @@ type and show as many entries as fit. Scroll over a card to see more players.
     timer. With Retreat checked, it heads toward its original house's base.
     An attacker with an active mind-control link keeps that link and its
     current allegiance.
-  - **Poison** drains health until the attacker dies. The rate is fixed by
-    its maximum health at application, so poison alone drains a full health
-    pool in 120 game seconds. Poisoned units show a green drop.
+  - **Poison** lasts 240 game seconds and drains 70% of the attacker's
+    maximum health at application over that time, rounded down to whole HP.
+    Poisoned units show a green drop.
   - **Weaken** reduces firepower, armor, movement speed, firing rate, weapon
-    range, and sight by 25% for 60 game seconds. Weakened units show a blue
+    range, and sight by 15% for 60 game seconds. Weakened units show a blue
     down arrow.
 
   Poison and weakness can run together. Repeated attacks neither
-  stack them nor restart their timers. Saving preserves both states.
+  stack them nor restart their timers. Saving preserves both states. When
+  loading an older save with indefinite poison, its 240-second timer starts
+  at load.
 
   When a passenger fires from an open-topped transport with Retreat checked,
   the transport takes the response once that frame. With Retreat unchecked,

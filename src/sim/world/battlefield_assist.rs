@@ -2409,7 +2409,7 @@ mod tests {
                     .collect();
                 assert_eq!(
                     damages,
-                    [if effect == Weaken { 15 } else { 20 }],
+                    [if effect == Weaken { 17 } else { 20 }],
                     "effect={effect:?}, aboard={aboard}, explicit order={issue_explicit_order}"
                 );
             }
@@ -2955,7 +2955,7 @@ mod tests {
         };
         let health = |sim: &Simulation| sim.entities().get(attacker).unwrap().health.current();
         assert_eq!(health(&sim), 100);
-        tick(&mut sim, 17);
+        tick(&mut sim, 51);
         assert_eq!(health(&sim), 100);
 
         let save = GameSnapshot::save(&sim, 0, 0, "Player Protection debuffs", 0);
@@ -2966,14 +2966,14 @@ mod tests {
         assert!(status.is_poisoned() && status.is_weakened());
         let actor = sim.entities().get(attacker).unwrap();
         let sight_config = crate::sim::vision::VisionConfig::new(&rules, None, false, []);
-        assert_eq!(actor.effect_firepower_multiplier(), 0.75);
-        assert_eq!(actor.effect_armor_multiplier(1.0), 0.75);
-        assert_eq!(actor.effect_speed_multiplier(), 0.75);
-        assert_eq!(actor.module_scaled_speed(100), 75);
-        assert_eq!(actor.effect_rof_multiplier(), 1.0 / 0.75);
+        assert_eq!(actor.effect_firepower_multiplier(), 0.85);
+        assert_eq!(actor.effect_armor_multiplier(1.0), 0.85);
+        assert_eq!(actor.effect_speed_multiplier(), 0.85);
+        assert_eq!(actor.module_scaled_speed(100), 85);
+        assert_eq!(actor.effect_rof_multiplier(), 1.0 / 0.85);
         assert_eq!(
             crate::sim::attach_effect::range_with_attach_effects(actor, "Rifle", 1024, &rules),
-            768
+            870
         );
         assert_eq!(
             crate::sim::vision::entity_sight_geometry(
@@ -2982,13 +2982,13 @@ mod tests {
                 &sight_config,
                 None,
                 false,
-                Some(8)
+                Some(10)
             )
             .radius,
-            6
+            8
         );
 
-        tick(&mut sim, 18);
+        tick(&mut sim, 52);
         assert_eq!(
             health(&sim),
             99,
@@ -2997,7 +2997,7 @@ mod tests {
 
         let minute = 60 * RA2_LOGIC_FRAMES_PER_SECOND;
         tick(&mut sim, minute - 1);
-        assert_eq!(health(&sim), 51);
+        assert_eq!(health(&sim), 83);
         assert!(
             sim.battlefield_assist_debuffs(attacker)
                 .unwrap()
@@ -3005,7 +3005,7 @@ mod tests {
         );
         assert!(issue_attack(&mut sim, &rules, attacker, target));
         tick(&mut sim, minute);
-        assert_eq!(health(&sim), 50);
+        assert_eq!(health(&sim), 83);
         let status = sim.battlefield_assist_debuffs(attacker).unwrap();
         assert!(status.is_poisoned());
         assert!(!status.is_weakened());
@@ -3017,15 +3017,64 @@ mod tests {
             1.0
         );
 
-        tick(&mut sim, 2 * minute - 1);
-        assert_eq!(health(&sim), 1);
-        sim.session.set_binary_frame_for_test(2 * minute);
-        sim.advance_tick(&[], Some(&rules), None, Some(rules.overlay_registry()), 33);
+        tick(&mut sim, 2 * minute);
+        assert_eq!(health(&sim), 65);
+        tick(&mut sim, 4 * minute - 1);
+        assert_eq!(health(&sim), 31);
         assert!(
-            sim.entities()
-                .get(attacker)
-                .is_none_or(|actor| !actor.is_alive())
+            sim.battlefield_assist_debuffs(attacker)
+                .unwrap()
+                .is_poisoned()
         );
+
+        // Prevent the pending attack from applying fresh weakness during the full tick.
+        assert!(apply(
+            &mut sim,
+            &rules,
+            BattlefieldAssistAction::SetProtectionEnabled(false)
+        ));
+        sim.session.set_binary_frame_for_test(4 * minute);
+        sim.advance_tick(&[], Some(&rules), None, Some(rules.overlay_registry()), 33);
+        assert_eq!(health(&sim), 30);
+        assert!(sim.battlefield_assist_debuffs(attacker).is_none());
+        tick(&mut sim, 5 * minute);
+        assert_eq!(health(&sim), 30);
+    }
+
+    #[test]
+    fn protection_legacy_poison_gets_a_finite_timer_on_load() {
+        let (mut sim, rules, _) = scenario();
+        let actor = sim
+            .spawn_object("TANK", "Enemy", 10, 10, 0, &rules)
+            .unwrap();
+        let frame = u32::MAX - 10;
+        sim.session.set_binary_frame_for_test(frame);
+        let mut save = GameSnapshot::save(&sim, 0, 0, "Legacy poison", 0);
+        save.extend_from_slice(b"VERA20K Battlefield Debuffs\x01");
+        // Legacy wire fields: maximum health, last poison tick, damage remainder.
+        let weakened_until = frame.wrapping_add(RA2_LOGIC_FRAMES_PER_SECOND);
+        let debuffs = BTreeMap::from([(
+            actor,
+            (Some((100_i32, frame, 800_u32)), Some(weakened_until)),
+        )]);
+        save.extend(crate::util::save_codec::serialize(&debuffs).unwrap());
+
+        let mut sim = GameSnapshot::load(&save)
+            .unwrap()
+            .into_simulation_for_test();
+        let status = sim.battlefield_assist_debuffs(actor).unwrap();
+        assert!(status.is_poisoned() && status.is_weakened());
+
+        sim.session.set_binary_frame_for_test(weakened_until);
+        sim.tick_protection_debuffs(&rules, None, &mut FrameEffects::default());
+        let status = sim.battlefield_assist_debuffs(actor).unwrap();
+        assert!(status.is_poisoned() && !status.is_weakened());
+
+        sim.session
+            .set_binary_frame_for_test(frame.wrapping_add(300 * RA2_LOGIC_FRAMES_PER_SECOND));
+        sim.tick_protection_debuffs(&rules, None, &mut FrameEffects::default());
+        assert_eq!(sim.entities().get(actor).unwrap().health.current(), 30);
+        assert!(sim.battlefield_assist_debuffs(actor).is_none());
     }
 
     #[test]
