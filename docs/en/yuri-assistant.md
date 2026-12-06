@@ -7,12 +7,13 @@ their colour, starting team when known, credits, spare power, resource
 gatherers and production. The cards group in-progress and queued builds by
 type and show as many entries as fit. Scroll over a card to see more players.
 
-- **Enemy markers** start enabled for every active opposing house. Use the
-  checkbox beside a player's name to hide or show that house's markers. The
-  master checkbox preserves those choices while disabling all markers. A
-  marker follows the house's units even while a disguise, cloak or submerge
-  hides the body; fog still hides a marker whose cell the player cannot see.
-- **Remove shroud** starts off. The panel checkbox or **Alt+Shift+B** in a live
+- **Enemy markers** start enabled for every active opposing house. Open the
+  player filters with the arrow and use the switch beside a player's name
+  to hide or show that house's markers. The main switch preserves those
+  choices when you turn markers off. A marker follows the house's units
+  even under disguise, cloak or submerge. Fog hides markers outside the
+  player’s visible cells.
+- **Remove shroud** starts off. The panel switch or **Alt+Shift+B** in a live
   match toggles it. It shows the map and live bodies through the
   local shroud and fog, using the existing rendering and visibility rules for
   cloak and disguise. Turning it off restores the current exploration and fog.
@@ -41,12 +42,12 @@ type and show as many entries as fit. Scroll over a card to see more players.
   shrouded objects can be clicked, and borrowed, like any other. Active
   mind-control links must end before either side of the link can be borrowed
   or returned.
-  The teal arrows on an object indicate a loan. The panel shows the total
-  your house has borrowed. **Return All** returns them even with the loan
-  hotkeys switched off. A loan never keeps its original house in the match:
-  once that house holds nothing else it is eliminated as usual, and what it
-  lent becomes your house's outright — the arrows and the borrowed count drop
-  with the loan.
+  The teal arrows on an object indicate a loan. If your house has borrowed
+  any objects, the panel shows the total and **Return All**. Returns also
+  work with the loan hotkeys switched off. A loan never keeps its original
+  house in the match: once that house holds nothing else it is eliminated
+  as usual. Your house takes permanent ownership of its loans, and the
+  loan arrows and borrowed count clear for those objects.
 
 - **Player Protection** starts off. Turn it on to intercept attacks targeting
   your units or buildings, including hostile capture, infiltration and
@@ -61,11 +62,13 @@ type and show as many entries as fit. Scroll over a card to see more players.
 - **Air-Drop Units** groups infantry, vehicles and ships, and aircraft by the
   sides defined in the active rules. Civilians, animals, and units without an
   eligible side appear under Neutral. Use the arrows in the title bar if
-  the rules define more factions than fit in one row. Pick a type and
-  left-click the battlefield or radar to parachute one unit for your house
-  directly above that spot. If the chosen cell is unsuitable, the game looks
-  for a landing cell nearby. Shrouded cells can be targeted. Click again to
-  drop another unit, or right-click or press **Esc** to exit targeting mode.
+  the rules define more factions than fit in one row. The picker remembers
+  the last faction and category. Use the arrows or scroll to change pages.
+  Pick a type and left-click the battlefield or radar to parachute one unit
+  for your house directly above that spot. If the chosen cell is unsuitable,
+  the game looks for a landing cell nearby. You can target shrouded cells. Click again to
+  drop another unit. Click **×** beside the unit name, right-click, or press
+  **Esc** to exit targeting mode.
 - **MiG Strikes (J)** enables a hotkey for the selected units or buildings.
   Press **J** to mark the selection for repeated Boris-style strikes. If the
   whole selection is already marked, **J** clears it. The target carries an

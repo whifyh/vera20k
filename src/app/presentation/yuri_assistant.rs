@@ -34,26 +34,37 @@ use crate::ui::game_screen::GameScreen;
 /// production or formats rows. Marker eligibility follows every committed tick.
 const SAMPLE_FRAMES: u64 = 12;
 const WIDTH: i32 = 384;
+const COLLAPSED_WIDTH: i32 = 166;
 const TITLE: i32 = 32;
-const DISPLAY_MENU_HEIGHT: i32 = 96;
-const DROP_ROW: i32 = 173;
-const MIG_ROW: i32 = 200;
-const ACTION_MENU_HEIGHT: i32 = 231;
-const DROP_LIST_TOP: i32 = 90;
-const DROP_FOOTER: i32 = 205;
-const DROP_LIST_ROW: i32 = 23;
+const PAD: i32 = 12;
+const LEFT: i32 = PAD;
+const RIGHT: i32 = 196;
+const COLUMN: i32 = 176;
+const ROW: i32 = 24;
+const CONTROL_HEIGHT: i32 = 22;
+const FILTER_WIDTH: i32 = 26;
+const DISPLAY_ROW: i32 = 46;
+const FILTER_TOP: i32 = 95;
+const DISPLAY_HEIGHT: i32 = 102;
+const ACTION_ROW: i32 = 113;
+const ACTION_HEIGHT: i32 = 222;
+const HOUSE_ROW: i32 = 32;
+const DROP_FACTION_Y: i32 = 38;
+const DROP_CATEGORY_Y: i32 = 64;
+const DROP_LIST_TOP: i32 = 92;
+const DROP_LIST_ROW: i32 = 21;
+const DROP_FOOTER: i32 = 202;
+const DROP_HEIGHT: i32 = 232;
 const DROP_PAGE_SIZE: usize = 10;
 const DROP_FACTION_COLUMNS: usize = 4;
-const DROP_FACTION_WIDTH: i32 = 91;
+const DROP_FACTION_WIDTH: i32 = (WIDTH - 2 * PAD) / DROP_FACTION_COLUMNS as i32;
+const DROP_CATEGORY_WIDTH: i32 = (WIDTH - 2 * PAD) / 3;
+const DROP_CANCEL_WIDTH: i32 = 32;
 const DROP_CATEGORIES: [(ObjectCategory, &str); 3] = [
     (ObjectCategory::Infantry, "VERA:YuriDropInfantry"),
     (ObjectCategory::Vehicle, "VERA:YuriDropVehicles"),
     (ObjectCategory::Aircraft, "VERA:YuriDropAircraft"),
 ];
-const PROTECTION_ROW: i32 = 119;
-const CONTROL_HEIGHT: i32 = 25;
-const MODE_X: i32 = 202;
-const MODE_WIDTH: i32 = 56;
 const PROTECTION_MODES: [(ProtectionResponse, &str); 3] = [
     (ProtectionResponse::Stop, "VERA:YuriProtectionStop"),
     (ProtectionResponse::Berserk, "VERA:YuriProtectionBerserk"),
@@ -70,7 +81,11 @@ const SUBTLE: [f32; 3] = [0.71, 0.79, 0.75];
 const ACCENT: [f32; 3] = [0.81, 0.93, 0.59];
 const LOW_POWER: [f32; 3] = [1.0, 0.25, 0.25];
 const CARD_FILL: [f32; 3] = [0.036, 0.071, 0.061];
-const CONTROL_FILL: [f32; 3] = [0.09, 0.16, 0.13];
+const PANEL_FILL: [f32; 3] = [0.045, 0.072, 0.075];
+const HEADER_FILL: [f32; 3] = [0.081, 0.116, 0.112];
+const CONTROL_FILL: [f32; 3] = [0.117, 0.165, 0.157];
+const ACTIVE_FILL: [f32; 3] = [0.24, 0.32, 0.22];
+const DISABLED: [f32; 3] = [0.46, 0.53, 0.50];
 
 #[derive(Default)]
 pub(crate) struct YuriAssistant {
@@ -84,6 +99,7 @@ pub(crate) struct YuriAssistant {
     pointer: [Option<Control>; 3],
     drop_picker: Option<DropPicker>,
     drop_faction: usize,
+    drop_category: Option<ObjectCategory>,
     armed_drop: Option<DropUnit>,
     drop_pressed: bool,
     /// Eligible House -> marker enabled. Both this map and the player's
@@ -526,6 +542,11 @@ impl DropPicker {
         self.units.len().div_ceil(DROP_PAGE_SIZE).max(1)
     }
 
+    fn page_units(&self) -> &[DropUnit] {
+        let start = self.page * DROP_PAGE_SIZE;
+        &self.units[start..(start + DROP_PAGE_SIZE).min(self.units.len())]
+    }
+
     fn turn_page(&mut self, forward: bool) {
         self.page = if forward {
             (self.page + 1).min(self.page_count() - 1)
@@ -579,6 +600,24 @@ struct ActionState {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
+struct DropPage {
+    tabs: DropTabs,
+    units: usize,
+    page: usize,
+    pages: usize,
+}
+
+impl DropPage {
+    fn can_turn(self, forward: bool) -> bool {
+        if forward {
+            self.page + 1 < self.pages
+        } else {
+            self.page > 0
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
 struct Layout {
     origin: [f32; 2],
     scale: f32,
@@ -589,7 +628,8 @@ struct Layout {
     strip_height: i32,
     card_heights: [i32; STRIP_PLAYERS],
     actions: Option<ActionState>,
-    drop_tabs: Option<DropTabs>,
+    drop_page: Option<DropPage>,
+    drop_armed: bool,
     dropdown: Option<Dropdown>,
     dropdown_offset: usize,
     dropdown_count: usize,
@@ -601,21 +641,30 @@ impl Layout {
         density: f32,
         open: bool,
         count: usize,
-        intel: bool,
-        intel_offset: usize,
+        intel_offset: Option<usize>,
         actions: Option<ActionState>,
+        dropdown: Option<Dropdown>,
     ) -> Option<Self> {
         let [x, y, w, h] = tactical;
         let available_height = h.saturating_sub(16) as f32;
-        let menu_height = match (open, actions.is_some()) {
+        let menu_height = match (open, actions) {
             (false, _) => TITLE,
-            (true, true) => ACTION_MENU_HEIGHT,
-            (true, false) => DISPLAY_MENU_HEIGHT,
+            (true, Some(actions)) => (ACTION_HEIGHT + loan_height(actions)).max(DROP_HEIGHT),
+            (true, None) => DISPLAY_HEIGHT,
         };
-        let strip_height = if intel { STRIP_HEIGHT } else { 0 };
+        let filter_space = if open && dropdown.is_some() && count > 0 {
+            HOUSE_ROW
+        } else {
+            0
+        };
+        let strip_height = if intel_offset.is_some() {
+            STRIP_HEIGHT
+        } else {
+            0
+        };
         let scale = density
             .min(w.saturating_sub(16) as f32 / WIDTH as f32)
-            .min(available_height / (strip_height + menu_height + 4) as f32);
+            .min(available_height / (strip_height + menu_height + filter_space + 4) as f32);
         if scale < 0.5 {
             return None;
         }
@@ -623,25 +672,53 @@ impl Layout {
             origin: [x as f32 + 8.0, y as f32 + 8.0 + strip_height as f32 * scale],
             scale,
             open,
-            intel,
-            intel_offset: intel_offset.min(count.saturating_sub(STRIP_PLAYERS)),
+            intel: intel_offset.is_some(),
+            intel_offset: intel_offset
+                .unwrap_or(0)
+                .min(count.saturating_sub(STRIP_PLAYERS)),
             strip_width: (w.saturating_sub(16) as f32 / scale) as i32,
             strip_height: STRIP_HEIGHT,
             card_heights: [0; STRIP_PLAYERS],
             actions,
-            drop_tabs: None,
-            dropdown: None,
+            drop_page: None,
+            drop_armed: false,
+            dropdown,
             dropdown_offset: 0,
             dropdown_count: 0,
         })
     }
 
-    fn menu_height(self) -> i32 {
-        if self.actions.is_some() {
-            ACTION_MENU_HEIGHT
-        } else {
-            DISPLAY_MENU_HEIGHT
+    fn base_menu_height(self) -> i32 {
+        self.actions.map_or(DISPLAY_HEIGHT, |actions| {
+            ACTION_HEIGHT + loan_height(actions)
+        })
+    }
+
+    fn filters_height(self) -> i32 {
+        self.dropdown_count as i32 * HOUSE_ROW
+    }
+
+    fn fit_house_rows(&mut self, viewport_bottom: u32, rows: usize, offset: usize) {
+        if !self.open || self.drop_page.is_some() || self.dropdown.is_none() {
+            return;
         }
+        let available = ((viewport_bottom as f32 - 8.0 - self.origin[1]) / self.scale) as i32
+            - self.base_menu_height();
+        self.dropdown_count = ((available.max(0) / HOUSE_ROW) as usize).min(8).min(rows);
+        self.dropdown_offset = offset.min(rows.saturating_sub(self.dropdown_count));
+    }
+
+    fn actions_y(self) -> i32 {
+        ACTION_ROW + self.filters_height()
+    }
+
+    fn air_drop(self) -> [i32; 4] {
+        [
+            PAD,
+            self.base_menu_height() + self.filters_height() - 33,
+            WIDTH - 2 * PAD,
+            25,
+        ]
     }
 
     fn raster(self) -> TextRaster {
@@ -655,6 +732,7 @@ impl Layout {
     fn hit(self, point: [f32; 2], rows: &[PlayerRow]) -> Option<Control> {
         let [x, y] =
             [0, 1].map(|axis| ((point[axis] - self.origin[axis]) / self.scale).floor() as i32);
+        let point = [x, y];
         if self.intel && x >= 0 && x < self.strip_width && (-self.strip_height..0).contains(&y) {
             let width = (self.strip_width / STRIP_PLAYERS as i32).max(1);
             let index = (x / width) as usize;
@@ -663,84 +741,168 @@ impl Layout {
             }
             return Some(Control::IntelCard);
         }
-        if y < 0 || x < 0 {
+        if !self.open {
+            return inside([0, 0, COLLAPSED_WIDTH, TITLE], point).then_some(Control::Open);
+        }
+        if let Some(drop) = self.drop_page {
+            return drop_hit(drop, point);
+        }
+        if !inside(
+            [0, 0, WIDTH, self.base_menu_height() + self.filters_height()],
+            point,
+        ) {
             return None;
         }
-        if !self.open {
-            return (x < 126 && y < TITLE).then_some(Control::Open);
+        if y < TITLE {
+            return Some(Control::Open);
         }
-        let menu_height = self.menu_height();
-        if let Some(tabs) = self.drop_tabs {
-            if x >= WIDTH || y >= menu_height {
-                return None;
+        for (row, left, dropdown) in DISPLAY_CONTROLS {
+            if inside(column(LEFT, row), point) {
+                return Some(left);
             }
-            return Some(match (x, y) {
-                (346..=383, 0..=31) => Control::CloseDropPicker,
-                (276..=307, 3..=27) if tabs.next(false).is_some() => {
-                    Control::DropFactionPage(false)
-                }
-                (312..=343, 3..=27) if tabs.next(true).is_some() => Control::DropFactionPage(true),
-                (10..=373, 34..=58) => {
-                    let index = tabs.start + ((x - 10) / DROP_FACTION_WIDTH) as usize;
-                    if index < tabs.count {
-                        Control::DropFaction(index)
-                    } else {
-                        Control::Background
-                    }
-                }
-                (10..=373, 61..=85) => {
-                    Control::DropCategory(DROP_CATEGORIES[(x as usize - 10) / 122].0)
-                }
-                (10..=373, DROP_LIST_TOP..=204) => {
-                    let row = ((y - DROP_LIST_TOP) / DROP_LIST_ROW) as usize;
-                    Control::DropUnit(row * 2 + usize::from(x >= 192))
-                }
-                (10..=147, DROP_FOOTER..=224) => Control::DropPage(false),
-                (236..=373, DROP_FOOTER..=224) => Control::DropPage(true),
-                _ => Control::Background,
-            });
+            if inside(column(RIGHT, row), point) {
+                return Some(if inside(filter_button(row), point) {
+                    Control::Dropdown(dropdown)
+                } else {
+                    Control::Switch(dropdown)
+                });
+            }
         }
         if let Some(dropdown) = self.dropdown
-            && (202..374).contains(&x)
-            && y >= menu_height
-            && y < menu_height + self.dropdown_count as i32 * 36
+            && inside([RIGHT, FILTER_TOP, COLUMN, self.filters_height()], point)
         {
-            let index = self.dropdown_offset + ((y - menu_height) / 36) as usize;
+            let index = self.dropdown_offset + ((y - FILTER_TOP) / HOUSE_ROW) as usize;
             return rows.get(index).map(|row| Control::House(dropdown, row.id));
         }
-        if x >= WIDTH || y >= menu_height {
-            return None;
+        if let Some(actions) = self.actions {
+            let y = self.actions_y();
+            for (bounds, control) in [
+                (column(LEFT, y), Control::ForceOrders),
+                (column(RIGHT, y), Control::BorrowUnits),
+                (
+                    column(LEFT, y + ROW + loan_height(actions)),
+                    Control::Protection,
+                ),
+                (
+                    column(LEFT, y + 2 * ROW + loan_height(actions)),
+                    Control::MigStrikes,
+                ),
+                (
+                    column(RIGHT, y + 2 * ROW + loan_height(actions)),
+                    Control::UnlimitedSupers,
+                ),
+            ] {
+                if inside(bounds, point) {
+                    return Some(control);
+                }
+            }
+            if actions.borrowed > 0 && inside(column(RIGHT, y + ROW), point) {
+                return Some(Control::ReturnAll);
+            }
+            for (index, (mode, _)) in PROTECTION_MODES.into_iter().enumerate() {
+                if inside(
+                    protection_mode(y + ROW + loan_height(actions), index),
+                    point,
+                ) {
+                    return Some(Control::ProtectionMode(mode));
+                }
+            }
+            let [x, y, w, h] = self.air_drop();
+            if inside([x, y, w, h], point) {
+                return Some(
+                    if self.drop_armed && point[0] >= x + w - DROP_CANCEL_WIDTH {
+                        Control::CancelDrop
+                    } else {
+                        Control::OpenDropPicker
+                    },
+                );
+            }
         }
-        if self.actions.is_some() && (PROTECTION_ROW..PROTECTION_ROW + CONTROL_HEIGHT).contains(&y)
-        {
-            if (10..194).contains(&x) {
-                return Some(Control::Protection);
-            }
-            if let Ok(offset) = usize::try_from(x - MODE_X)
-                && let Some((mode, _)) = PROTECTION_MODES.get(offset / MODE_WIDTH as usize)
-            {
-                return Some(Control::ProtectionMode(*mode));
-            }
-        }
-        Some(match (x, y) {
-            (346..=383, 0..=31) => Control::Open,
-            (10..=193, 38..=62) => Control::Shroud,
-            (202..=225, 38..=62) => Control::Switch(Dropdown::Markers),
-            (226..=373, 38..=62) => Control::Dropdown(Dropdown::Markers),
-            (10..=193, 65..=89) => Control::Intel,
-            (202..=225, 65..=89) => Control::Switch(Dropdown::Psychic),
-            (226..=373, 65..=89) => Control::Dropdown(Dropdown::Psychic),
-            (10..=193, 92..=116) if self.actions.is_some() => Control::ForceOrders,
-            (10..=193, DROP_ROW..=197) if self.actions.is_some() => Control::OpenDropPicker,
-            (202..=373, DROP_ROW..=197) if self.actions.is_some() => Control::UnlimitedSupers,
-            (10..=193, MIG_ROW..=224) if self.actions.is_some() => Control::MigStrikes,
-            (202..=373, 92..=116) if self.actions.is_some() => Control::BorrowUnits,
-            (202..=373, 146..=170) if self.actions.is_some_and(|actions| actions.borrowed > 0) => {
-                Control::ReturnAll
-            }
-            _ => Control::Background,
-        })
+        Some(Control::Background)
     }
+}
+
+const DISPLAY_CONTROLS: [(i32, Control, Dropdown); 2] = [
+    (DISPLAY_ROW, Control::Shroud, Dropdown::Markers),
+    (DISPLAY_ROW + ROW, Control::Intel, Dropdown::Psychic),
+];
+
+fn inside([x, y, w, h]: [i32; 4], point: [i32; 2]) -> bool {
+    (x..x + w).contains(&point[0]) && (y..y + h).contains(&point[1])
+}
+
+fn column(x: i32, y: i32) -> [i32; 4] {
+    [x, y, COLUMN, CONTROL_HEIGHT]
+}
+
+fn loan_height(actions: ActionState) -> i32 {
+    if actions.borrowed > 0 { ROW } else { 0 }
+}
+
+fn filter_button(y: i32) -> [i32; 4] {
+    [
+        RIGHT + COLUMN - FILTER_WIDTH,
+        y,
+        FILTER_WIDTH,
+        CONTROL_HEIGHT,
+    ]
+}
+
+fn protection_mode(y: i32, index: usize) -> [i32; 4] {
+    let width = COLUMN / 3;
+    [RIGHT + index as i32 * (width + 1), y, width, CONTROL_HEIGHT]
+}
+
+fn drop_tab(y: i32, width: i32, index: usize) -> [i32; 4] {
+    [PAD + index as i32 * width, y, width - 2, CONTROL_HEIGHT]
+}
+
+fn drop_unit(index: usize) -> [i32; 4] {
+    let x = [LEFT, RIGHT][index % 2];
+    let y = DROP_LIST_TOP + (index / 2) as i32 * DROP_LIST_ROW;
+    [x, y, COLUMN, DROP_LIST_ROW - 1]
+}
+
+fn faction_page(forward: bool) -> [i32; 4] {
+    [WIDTH - PAD - if forward { 24 } else { 52 }, 4, 24, 24]
+}
+
+fn unit_page(forward: bool) -> [i32; 4] {
+    let x = WIDTH / 2 + if forward { 32 } else { -64 };
+    [x, DROP_FOOTER, 32, 23]
+}
+
+fn drop_hit(drop: DropPage, point: [i32; 2]) -> Option<Control> {
+    if !inside([0, 0, WIDTH, DROP_HEIGHT], point) {
+        return None;
+    }
+    if inside([0, 0, 36, TITLE], point) {
+        return Some(Control::CloseDropPicker);
+    }
+    for forward in [false, true] {
+        if drop.tabs.next(forward).is_some() && inside(faction_page(forward), point) {
+            return Some(Control::DropFactionPage(forward));
+        }
+        if drop.can_turn(forward) && inside(unit_page(forward), point) {
+            return Some(Control::DropPage(forward));
+        }
+    }
+    for (column, index) in drop.tabs.visible().enumerate() {
+        if inside(drop_tab(DROP_FACTION_Y, DROP_FACTION_WIDTH, column), point) {
+            return Some(Control::DropFaction(index));
+        }
+    }
+    for (index, (category, _)) in DROP_CATEGORIES.into_iter().enumerate() {
+        if inside(drop_tab(DROP_CATEGORY_Y, DROP_CATEGORY_WIDTH, index), point) {
+            return Some(Control::DropCategory(category));
+        }
+    }
+    for index in 0..drop.units {
+        if inside(drop_unit(index), point) {
+            return Some(Control::DropUnit(index));
+        }
+    }
+    Some(Control::Background)
 }
 
 fn assist_player(matched: &MatchState) -> Option<(&Simulation, i8, InternedId)> {
@@ -814,16 +976,28 @@ fn layout_for(
         (density * 0.85).clamp(0.75, 1.7),
         assistant.open,
         assistant.rows.len(),
-        assistant.intel_open,
-        assistant.intel_offset,
+        assistant.intel_open.then_some(assistant.intel_offset),
         action_state(matched),
+        assistant.dropdown,
     )
     .map(|mut layout| {
         if layout.intel {
             let font = &renderer.bit_font;
             let width = (layout.strip_width / STRIP_PLAYERS as i32).max(1);
-            let max_height =
-                ((clip.h as f32 / layout.scale) as i32 - layout.menu_height() - 60).max(40);
+            let max_height = ((clip.h as f32 - 16.0) / layout.scale) as i32
+                - if !layout.open {
+                    TITLE
+                } else if assistant.drop_picker.is_some() {
+                    DROP_HEIGHT
+                } else {
+                    layout.base_menu_height()
+                        + if layout.dropdown.is_some() {
+                            HOUSE_ROW
+                        } else {
+                            0
+                        }
+                };
+            let max_height = max_height.max(40);
             let mut height = 0;
             for (index, row) in assistant
                 .rows
@@ -839,22 +1013,22 @@ fn layout_for(
             layout.strip_height = height.max(1);
             layout.origin[1] += (layout.strip_height - STRIP_HEIGHT) as f32 * layout.scale;
         }
-        layout.drop_tabs = assistant
+        layout.drop_armed = assistant.armed_drop.is_some();
+        layout.drop_page = assistant
             .drop_picker
             .as_ref()
             .filter(|_| layout.open && layout.actions.is_some())
-            .map(|picker| DropTabs::new(assistant.drop_faction, picker.factions.len()));
-        layout.dropdown = assistant
-            .dropdown
-            .filter(|_| layout.open && layout.drop_tabs.is_none());
-        layout.dropdown_count = (((clip.y + clip.h) as f32 - layout.origin[1]) / layout.scale
-            - layout.menu_height() as f32)
-            .max(0.0) as usize
-            / 36;
-        layout.dropdown_count = layout.dropdown_count.min(8).min(assistant.rows.len());
-        layout.dropdown_offset = assistant
-            .dropdown_offset
-            .min(assistant.rows.len().saturating_sub(layout.dropdown_count));
+            .map(|picker| DropPage {
+                tabs: DropTabs::new(assistant.drop_faction, picker.factions.len()),
+                units: picker.page_units().len(),
+                page: picker.page,
+                pages: picker.page_count(),
+            });
+        layout.fit_house_rows(
+            clip.y + clip.h,
+            assistant.rows.len(),
+            assistant.dropdown_offset,
+        );
         (layout, clip)
     })
 }
@@ -920,7 +1094,7 @@ pub(crate) fn wheel(state: &mut AppState, lines: f32) -> bool {
     let position = cursor(state);
     let assistant = &mut state.match_state.match_presentation.yuri_assistant;
     let hit = layout.hit(position, &assistant.rows);
-    if layout.drop_tabs.is_some() && hit.is_some_and(|hit| hit != Control::IntelCard) {
+    if layout.drop_page.is_some() && hit.is_some_and(|hit| hit != Control::IntelCard) {
         if lines != 0.0 {
             if let Some(picker) = assistant.drop_picker.as_mut() {
                 picker.turn_page(lines < 0.0);
@@ -1138,6 +1312,7 @@ fn open_drop_picker(state: &mut AppState, faction_index: usize, category: Object
     assistant.dropdown = None;
     assistant.armed_drop = None;
     assistant.drop_faction = faction_index;
+    assistant.drop_category = Some(category);
     assistant.drop_picker = Some(DropPicker {
         factions,
         category,
@@ -1166,7 +1341,8 @@ fn activate(state: &mut AppState, control: Control) {
         }
         Control::OpenDropPicker => {
             let faction = assistant.drop_faction;
-            open_drop_picker(state, faction, ObjectCategory::Infantry);
+            let category = assistant.drop_category.unwrap_or(ObjectCategory::Infantry);
+            open_drop_picker(state, faction, category);
         }
         Control::DropFaction(faction) => {
             let category = assistant
@@ -1405,10 +1581,19 @@ fn panel_instances(
             ..Default::default()
         }));
     };
-    let mut label = |value: &str, x: i32, y: i32, width: u32, tint| {
+    let mut label = |value: &str, [x, y, w, h]: [i32; 4], tint, center| {
+        let scale = (h as f32 / font.cell_height()).min(1.0);
+        let width = (w.max(0) as f32 / scale) as u32;
         text.extend(font.fitted(font.fit_line(value, width), |font| {
             let value = font.truncate_to_width(value, width);
-            font.build_text(&value, x as f32, y as f32, 1.0, 0.0, tint, [0.0; 2])
+            let x = x as f32
+                + if center {
+                    (w as f32 - font.text_width(&value) as f32 * scale) / 2.0
+                } else {
+                    0.0
+                };
+            let y = y as f32 + ((h as f32 - font.cell_height() * scale) / 2.0).floor();
+            font.build_text(&value, x, y, scale, 0.0, tint, [0.0; 2])
         }));
     };
     let tr = crate::i18n::tr;
@@ -1513,191 +1698,151 @@ fn panel_instances(
         }
     }
     if !layout.open {
-        panel_card(&mut rect, 0, 0, 126, TITLE, ACCENT);
-        label(&tr("VERA:YuriPanel"), 10, 7, 98, ACCENT);
-        label("+", 112, 7, 10, SUBTLE);
-    } else if let (Some(picker), Some(tabs), Some(runtime)) = (
+        panel_surface(&mut rect, COLLAPSED_WIDTH, TITLE);
+        label(
+            &tr("VERA:YuriPanel"),
+            [PAD, 0, COLLAPSED_WIDTH - 38, TITLE],
+            TEXT,
+            false,
+        );
+        chevron(&mut rect, [COLLAPSED_WIDTH - 15, 15], [0, 1], ACCENT);
+    } else if let (Some(picker), Some(drop), Some(runtime)) = (
         assistant.drop_picker.as_ref(),
-        layout.drop_tabs,
+        layout.drop_page,
         host.runtime(),
     ) {
-        panel_card(&mut rect, 0, 0, WIDTH, ACTION_MENU_HEIGHT, ACCENT);
-        label(&tr("VERA:YuriAirDrop"), 10, 7, 260, ACCENT);
-        label("×", 357, 7, 20, TEXT);
-        for (forward, x, glyph) in [(false, 276, "‹"), (true, 312, "›")] {
-            if tabs.next(forward).is_some() {
-                rect([x, 3, 32, 25], CONTROL_FILL, 0.72);
-                label(glyph, x + 12, 7, 18, TEXT);
+        panel_surface(&mut rect, WIDTH, DROP_HEIGHT);
+        chevron(&mut rect, [18, 15], [-1, 0], ACCENT);
+        label(
+            &tr("VERA:YuriAirDrop"),
+            [36, 0, WIDTH - 110, TITLE],
+            TEXT,
+            false,
+        );
+        for forward in [false, true] {
+            if drop.tabs.next(forward).is_some() {
+                arrow_button(&mut rect, faction_page(forward), forward, true);
             }
         }
-        for (column, index) in tabs.visible().enumerate() {
-            let x = 10 + column as i32 * DROP_FACTION_WIDTH;
-            rect([x, 34, DROP_FACTION_WIDTH - 2, 25], CONTROL_FILL, 0.72);
-            if assistant.drop_faction == index {
-                rect([x, 57, DROP_FACTION_WIDTH - 2, 2], ACCENT, 0.9);
-            }
+        for (column, index) in drop.tabs.visible().enumerate() {
+            let bounds = drop_tab(DROP_FACTION_Y, DROP_FACTION_WIDTH, column);
+            let selected = assistant.drop_faction == index;
             let name = picker.factions[index].label(&runtime.resources.rules);
-            label(&name, x + 6, 38, (DROP_FACTION_WIDTH - 14) as u32, TEXT);
+            segment(&mut rect, bounds, selected);
+            label(
+                &name,
+                inset(bounds, 4),
+                if selected { ACCENT } else { TEXT },
+                true,
+            );
         }
         for (index, (category, key)) in DROP_CATEGORIES.into_iter().enumerate() {
-            let x = 10 + index as i32 * 122;
-            rect([x, 61, 120, 25], CONTROL_FILL, 0.72);
-            if picker.category == category {
-                rect([x, 84, 120, 2], ACCENT, 0.9);
-            }
-            label(&tr(key), x + 6, 65, 108, TEXT);
-        }
-        for (index, unit) in picker
-            .units
-            .iter()
-            .skip(picker.page * DROP_PAGE_SIZE)
-            .take(DROP_PAGE_SIZE)
-            .enumerate()
-        {
-            let x = 10 + (index % 2) as i32 * 182;
-            let y = DROP_LIST_TOP + (index / 2) as i32 * DROP_LIST_ROW;
-            rect([x, y, 180, DROP_LIST_ROW - 1], CONTROL_FILL, 0.72);
-            let name = if unit.name == unit.id {
-                unit.id.clone()
-            } else {
-                format!("{} ({})", unit.name, unit.id)
-            };
-            label(&name, x + 6, y + 3, 168, TEXT);
-        }
-        if picker.units.is_empty() {
-            label(
-                &tr("VERA:YuriDropEmpty"),
-                16,
-                DROP_LIST_TOP + 3,
-                350,
-                SUBTLE,
-            );
-        }
-        for (x, key, enabled) in [
-            (10, "VERA:YuriDropPrevious", picker.page > 0),
-            (
-                236,
-                "VERA:YuriDropNext",
-                picker.page + 1 < picker.page_count(),
-            ),
-        ] {
-            rect([x, DROP_FOOTER, 138, 19], CONTROL_FILL, 0.72);
+            let bounds = drop_tab(DROP_CATEGORY_Y, DROP_CATEGORY_WIDTH, index);
+            let selected = picker.category == category;
+            segment(&mut rect, bounds, selected);
             label(
                 &tr(key),
-                x + 6,
-                DROP_FOOTER,
-                124,
-                if enabled { TEXT } else { SUBTLE },
+                inset(bounds, 4),
+                if selected { ACCENT } else { TEXT },
+                true,
             );
         }
-        label(
-            &format!("{}/{}", picker.page + 1, picker.page_count()),
-            160,
-            DROP_FOOTER,
-            68,
-            SUBTLE,
-        );
+        for (index, unit) in picker.page_units().iter().enumerate() {
+            let bounds = drop_unit(index);
+            rect(bounds, CONTROL_FILL, 0.85);
+            let [x, y, w, h] = inset(bounds, 7);
+            if unit.name == unit.id {
+                label(&unit.id, [x, y, w, h], TEXT, false);
+            } else {
+                let id_width = (font.text_width(&unit.id) as i32).min(61);
+                label(&unit.name, [x, y, w - id_width - 7, h], TEXT, false);
+                label(&unit.id, [x + w - id_width, y, id_width, h], SUBTLE, true);
+            }
+        }
+        if drop.units == 0 {
+            label(
+                &tr("VERA:YuriDropEmpty"),
+                [PAD, DROP_LIST_TOP, WIDTH - 2 * PAD, 105],
+                SUBTLE,
+                true,
+            );
+        }
+        if drop.pages > 1 {
+            for forward in [false, true] {
+                arrow_button(
+                    &mut rect,
+                    unit_page(forward),
+                    forward,
+                    drop.can_turn(forward),
+                );
+            }
+            label(
+                &format!("{} / {}", drop.page + 1, drop.pages),
+                [WIDTH / 2 - 32, DROP_FOOTER, 64, 23],
+                SUBTLE,
+                true,
+            );
+        }
     } else {
-        let menu_height = layout.menu_height();
-        panel_card(&mut rect, 0, 0, WIDTH, menu_height, ACCENT);
-        label(&tr("VERA:YuriPanel"), 10, 7, 290, ACCENT);
-        label("×", 357, 7, 20, TEXT);
-        for (x, y, width, active, key) in [
-            (10, 38, 184, assistant.shroud_disabled, "VERA:YuriShroud"),
-            (10, 65, 184, assistant.intel_open, "VERA:YuriIntel"),
-        ] {
-            rect([x, y, width, 25], CONTROL_FILL, 0.72);
-            checkbox(&mut rect, x + 8, y + 6, active);
-            label(&tr(key), x + 27, y + 4, 137, TEXT);
-        }
-        for (y, active, key) in [
-            (38, !assistant.markers_disabled, "VERA:YuriMarkers"),
-            (65, host.enemy_actions_on(), "VERA:YuriPsychicDetection"),
-        ] {
-            rect([202, y, 172, 25], CONTROL_FILL, 0.72);
-            checkbox(&mut rect, 210, y + 6, active);
-            label(&tr(key), 229, y + 4, 122, TEXT);
-            label("v", 355, y + 4, 15, TEXT);
-        }
-        if let Some(actions) = layout.actions {
-            for (x, width, active, text) in [
-                (10, 184, actions.force_orders, "VERA:YuriForceOrders"),
-                (202, 172, actions.borrow_units, "VERA:YuriBorrowUnits"),
-            ] {
-                rect([x, 92, width, 25], CONTROL_FILL, 0.72);
-                checkbox(&mut rect, x + 8, 98, active);
-                label(&tr(text), x + 27, 96, (width - 34) as u32, TEXT);
-            }
+        panel_surface(
+            &mut rect,
+            WIDTH,
+            layout.base_menu_height() + layout.filters_height(),
+        );
+        label(
+            &tr("VERA:YuriPanel"),
+            [PAD, 0, WIDTH - 45, TITLE],
+            TEXT,
+            false,
+        );
+        chevron(&mut rect, [WIDTH - 20, 15], [0, -1], ACCENT);
+        label(
+            &tr("VERA:YuriDisplayGroup"),
+            [PAD, TITLE, WIDTH - 2 * PAD, 14],
+            SUBTLE,
+            false,
+        );
+        for ((y, _, dropdown), (left_key, left_on, right_key, right_on)) in
+            DISPLAY_CONTROLS.into_iter().zip([
+                (
+                    "VERA:YuriShroud",
+                    assistant.shroud_disabled,
+                    "VERA:YuriMarkers",
+                    !assistant.markers_disabled,
+                ),
+                (
+                    "VERA:YuriIntel",
+                    assistant.intel_open,
+                    "VERA:YuriPsychicDetection",
+                    host.enemy_actions_on(),
+                ),
+            ])
+        {
+            label(
+                &tr(left_key),
+                switch_tile(&mut rect, column(LEFT, y), left_on),
+                TEXT,
+                false,
+            );
+            let [x, y, w, h] = column(RIGHT, y);
+            label(
+                &tr(right_key),
+                switch_tile(&mut rect, [x, y, w - FILTER_WIDTH - 1, h], right_on),
+                TEXT,
+                false,
+            );
+            let bounds = filter_button(y);
+            let selected = layout.dropdown == Some(dropdown);
             rect(
-                [10, PROTECTION_ROW, 184, CONTROL_HEIGHT],
-                CONTROL_FILL,
-                0.72,
+                bounds,
+                if selected { ACTIVE_FILL } else { CONTROL_FILL },
+                0.9,
             );
-            checkbox(
+            chevron(
                 &mut rect,
-                18,
-                PROTECTION_ROW + 6,
-                actions.protection.enabled,
-            );
-            label(
-                &tr("VERA:YuriProtection"),
-                37,
-                PROTECTION_ROW + 4,
-                150,
-                TEXT,
-            );
-            for (index, (mode, key)) in PROTECTION_MODES.into_iter().enumerate() {
-                let x = MODE_X + index as i32 * MODE_WIDTH;
-                let selected = mode == actions.protection.response;
-                rect(
-                    [x, PROTECTION_ROW, MODE_WIDTH - 1, CONTROL_HEIGHT],
-                    CONTROL_FILL,
-                    0.72,
-                );
-                if selected {
-                    rect(
-                        [x, PROTECTION_ROW + CONTROL_HEIGHT - 2, MODE_WIDTH - 1, 2],
-                        ACCENT,
-                        0.9,
-                    );
-                }
-                label(
-                    &tr(key),
-                    x + 5,
-                    PROTECTION_ROW + 4,
-                    (MODE_WIDTH - 10) as u32,
-                    if selected { ACCENT } else { SUBTLE },
-                );
-            }
-            rect([10, DROP_ROW, 184, 25], CONTROL_FILL, 0.72);
-            let drop_label = assistant.armed_drop.as_ref().map_or_else(
-                || tr("VERA:YuriAirDrop"),
-                |unit| tr("VERA:YuriDropArmed").replace("{unit}", &unit.name),
-            );
-            label(&drop_label, 18, DROP_ROW + 4, 168, ACCENT);
-            rect([202, DROP_ROW, 172, 25], CONTROL_FILL, 0.72);
-            checkbox(&mut rect, 210, DROP_ROW + 6, actions.unlimited_supers);
-            label(
-                &tr("VERA:YuriUnlimitedSupers"),
-                229,
-                DROP_ROW + 4,
-                137,
-                TEXT,
-            );
-            rect([10, MIG_ROW, 184, 25], CONTROL_FILL, 0.72);
-            checkbox(&mut rect, 18, MIG_ROW + 6, actions.mig_strikes);
-            label(&tr("VERA:YuriMigStrikes"), 37, MIG_ROW + 4, 150, TEXT);
-            let count =
-                tr("VERA:YuriBorrowedCount").replace("{count}", &actions.borrowed.to_string());
-            label(&count, 18, 150, 170, SUBTLE);
-            let can_return = actions.borrowed > 0;
-            rect([202, 146, 172, 25], CONTROL_FILL, 0.72);
-            label(
-                &tr("VERA:YuriReturnAll"),
-                212,
-                150,
-                152,
-                if can_return { ACCENT } else { SUBTLE },
+                [bounds[0] + FILTER_WIDTH / 2, y + h / 2],
+                [0, if selected { -1 } else { 1 }],
+                if selected { ACCENT } else { TEXT },
             );
         }
         if let Some(dropdown) = layout.dropdown {
@@ -1708,31 +1853,124 @@ fn panel_instances(
                 .take(layout.dropdown_count)
                 .enumerate()
             {
-                let y = menu_height + index as i32 * 36;
-                rect([202, y, 172, 36], [0.06, 0.12, 0.10], 0.97);
+                let y = FILTER_TOP + index as i32 * HOUSE_ROW;
+                rect([RIGHT, y, COLUMN, HOUSE_ROW - 1], CONTROL_FILL, 0.88);
                 let selected = match dropdown {
                     Dropdown::Markers => assistant.enemies.get(&row.id).copied().unwrap_or(false),
                     Dropdown::Psychic => host.shows_enemy_actions(row.id),
                 };
-                checkbox(&mut rect, 210, y + 5, selected);
+                switch_track(&mut rect, RIGHT + 7, y + 11, selected);
                 label(
                     &row.name,
-                    229,
-                    y + 3,
-                    140,
+                    [RIGHT + 32, y, COLUMN - 41, 17],
                     row.color.map(|v| f32::from(v) / 255.0),
+                    false,
                 );
-                label(&row.affiliation, 229, y + 18, 137, SUBTLE);
+                label(
+                    &row.affiliation,
+                    [RIGHT + 32, y + 16, COLUMN - 41, 15],
+                    SUBTLE,
+                    false,
+                );
             }
             if assistant.rows.len() > layout.dropdown_count && layout.dropdown_count > 0 {
-                let height = layout.dropdown_count as i32 * 36;
+                let height = layout.filters_height();
                 let thumb =
                     (height * layout.dropdown_count as i32 / assistant.rows.len() as i32).max(4);
                 let travel = height - thumb;
                 let offset = travel * layout.dropdown_offset as i32
                     / (assistant.rows.len() - layout.dropdown_count) as i32;
-                rect([370, menu_height, 3, height], SUBTLE, 0.3);
-                rect([370, menu_height + offset, 3, thumb], ACCENT, 0.9);
+                rect([RIGHT + COLUMN - 3, FILTER_TOP, 2, height], SUBTLE, 0.3);
+                rect(
+                    [RIGHT + COLUMN - 3, FILTER_TOP + offset, 2, thumb],
+                    ACCENT,
+                    0.9,
+                );
+            }
+        }
+        if let Some(actions) = layout.actions {
+            let y = layout.actions_y();
+            rect([PAD, y - 18, WIDTH - 2 * PAD, 1], SUBTLE, 0.27);
+            label(
+                &tr("VERA:YuriActionGroup"),
+                [PAD, y - 17, WIDTH - 2 * PAD, 16],
+                SUBTLE,
+                false,
+            );
+            let protection_y = y + ROW + loan_height(actions);
+            let strikes_y = protection_y + ROW;
+            for (bounds, active, key) in [
+                (
+                    column(LEFT, y),
+                    actions.force_orders,
+                    "VERA:YuriForceOrders",
+                ),
+                (
+                    column(RIGHT, y),
+                    actions.borrow_units,
+                    "VERA:YuriBorrowUnits",
+                ),
+                (
+                    column(LEFT, protection_y),
+                    actions.protection.enabled,
+                    "VERA:YuriProtection",
+                ),
+                (
+                    column(LEFT, strikes_y),
+                    actions.mig_strikes,
+                    "VERA:YuriMigStrikes",
+                ),
+                (
+                    column(RIGHT, strikes_y),
+                    actions.unlimited_supers,
+                    "VERA:YuriUnlimitedSupers",
+                ),
+            ] {
+                label(
+                    &tr(key),
+                    switch_tile(&mut rect, bounds, active),
+                    TEXT,
+                    false,
+                );
+            }
+            if actions.borrowed > 0 {
+                let count =
+                    tr("VERA:YuriBorrowedCount").replace("{count}", &actions.borrowed.to_string());
+                label(&count, inset(column(LEFT, y + ROW), 7), SUBTLE, false);
+                let bounds = column(RIGHT, y + ROW);
+                rect(bounds, CONTROL_FILL, 0.9);
+                label(&tr("VERA:YuriReturnAll"), inset(bounds, 7), ACCENT, true);
+            }
+            for (index, (mode, key)) in PROTECTION_MODES.into_iter().enumerate() {
+                let bounds = protection_mode(protection_y, index);
+                let selected = mode == actions.protection.response;
+                segment(&mut rect, bounds, selected);
+                label(
+                    &tr(key),
+                    inset(bounds, 3),
+                    if selected { ACCENT } else { SUBTLE },
+                    true,
+                );
+            }
+
+            let [x, y, w, h] = layout.air_drop();
+            if let Some(unit) = &assistant.armed_drop {
+                let main = [x, y, w - DROP_CANCEL_WIDTH - 1, h];
+                rect(main, ACTIVE_FILL, 1.0);
+                let status = tr("VERA:YuriDropArmed").replace("{unit}", &unit.name);
+                label(&status, inset(main, 8), ACCENT, false);
+                let cancel = [x + w - DROP_CANCEL_WIDTH, y, DROP_CANCEL_WIDTH, h];
+                rect(cancel, CONTROL_FILL, 1.0);
+                label("×", cancel, TEXT, true);
+            } else {
+                rect([x, y, w, h], ACTIVE_FILL, 1.0);
+                label(
+                    &tr("VERA:YuriAirDrop"),
+                    [x + 8, y, w - 36, h],
+                    ACCENT,
+                    false,
+                );
+                chevron(&mut rect, [x + w - 14, y + h / 2], [1, 0], ACCENT);
             }
         }
     }
@@ -1753,12 +1991,79 @@ fn panel_card(
     rect([x, y, 2, height], accent, 0.9);
 }
 
-fn checkbox(rect: &mut impl FnMut([i32; 4], [f32; 3], f32), x: i32, y: i32, on: bool) {
-    rect([x, y, 13, 13], if on { ACCENT } else { SUBTLE }, 1.0);
-    rect([x + 1, y + 1, 11, 11], [0.04, 0.09, 0.06], 1.0);
-    if on {
-        rect([x + 3, y + 3, 7, 7], ACCENT, 1.0);
+fn inset([x, y, w, h]: [i32; 4], spacing: i32) -> [i32; 4] {
+    [x + spacing, y, w - 2 * spacing, h]
+}
+
+fn panel_surface(rect: &mut impl FnMut([i32; 4], [f32; 3], f32), w: i32, h: i32) {
+    rect([0, 0, w, h], PANEL_FILL, 0.94);
+    rect([0, 0, w, TITLE], HEADER_FILL, 0.96);
+    rect([0, TITLE - 1, w, 1], SUBTLE, 0.24);
+}
+
+fn chevron(
+    rect: &mut impl FnMut([i32; 4], [f32; 3], f32),
+    [x, y]: [i32; 2],
+    [dx, dy]: [i32; 2],
+    tint: [f32; 3],
+) {
+    for step in -3_i32..=3 {
+        let tip = 1 - step.abs();
+        rect(
+            [x + dx * tip + dy * step, y + dy * tip + dx * step, 2, 2],
+            tint,
+            1.0,
+        );
     }
+}
+
+fn arrow_button(
+    rect: &mut impl FnMut([i32; 4], [f32; 3], f32),
+    [x, y, w, h]: [i32; 4],
+    forward: bool,
+    enabled: bool,
+) {
+    rect([x, y, w, h], CONTROL_FILL, if enabled { 1.0 } else { 0.5 });
+    chevron(
+        rect,
+        [x + w / 2 - 1, y + h / 2 - 1],
+        [if forward { 1 } else { -1 }, 0],
+        if enabled { TEXT } else { DISABLED },
+    );
+}
+
+fn segment(rect: &mut impl FnMut([i32; 4], [f32; 3], f32), bounds: [i32; 4], selected: bool) {
+    let [x, y, w, h] = bounds;
+    rect(
+        bounds,
+        if selected { ACTIVE_FILL } else { CONTROL_FILL },
+        0.9,
+    );
+    if selected {
+        rect([x, y + h - 2, w, 2], ACCENT, 0.95);
+    }
+}
+
+fn switch_tile(
+    rect: &mut impl FnMut([i32; 4], [f32; 3], f32),
+    [x, y, w, h]: [i32; 4],
+    on: bool,
+) -> [i32; 4] {
+    rect([x, y, w, h], CONTROL_FILL, 0.85);
+    switch_track(rect, x + 6, y + (h - 10) / 2, on);
+    [x + 31, y, w - 36, h]
+}
+
+fn switch_track(rect: &mut impl FnMut([i32; 4], [f32; 3], f32), x: i32, y: i32, on: bool) {
+    let color = if on { ACTIVE_FILL } else { PANEL_FILL };
+    rect([x + 1, y, 18, 10], color, 1.0);
+    rect([x, y + 1, 20, 8], color, 1.0);
+    let thumb_x = x + if on { 11 } else { 2 };
+    rect(
+        [thumb_x, y + 2, 7, 6],
+        if on { ACCENT } else { SUBTLE },
+        1.0,
+    );
 }
 
 #[cfg(all(test, tests_app_presentation))]
@@ -1833,7 +2138,8 @@ mod tests {
 
     #[test]
     fn intelligence_cards_leave_empty_battlefield_clickable() {
-        let mut layout = Layout::new([100, 60, 880, 540], 1.5, true, 2, true, 0, None).unwrap();
+        let mut layout =
+            Layout::new([100, 60, 880, 540], 1.5, true, 2, Some(0), None, None).unwrap();
         layout.card_heights[0] = STRIP_HEIGHT;
         layout.card_heights[1] = 40;
         let width = (layout.strip_width / STRIP_PLAYERS as i32) as f32;
@@ -1891,45 +2197,125 @@ mod tests {
         }
     }
 
-    #[test]
-    fn drop_picker_keeps_unit_cells_and_paging_inside_the_panel() {
-        let actions = ActionState {
+    fn player_actions(borrowed: usize) -> ActionState {
+        ActionState {
             force_orders: false,
             borrow_units: false,
             protection: PlayerProtection::default(),
             unlimited_supers: false,
             mig_strikes: false,
-            borrowed: 0,
-        };
-        let mut layout =
-            Layout::new([0, 0, 640, 360], 1.5, true, 0, false, 0, Some(actions)).unwrap();
-        let hit = |layout: Layout, x, y| layout.hit(layout.raster().point([x, y]), &[]);
-        assert_eq!(hit(layout, 18.0, 185.0), Some(Control::OpenDropPicker));
-        assert_eq!(hit(layout, 212.0, 185.0), Some(Control::UnlimitedSupers));
+            borrowed,
+        }
+    }
 
-        assert_eq!(hit(layout, 20.0, 211.0), Some(Control::MigStrikes));
-        layout.drop_tabs = Some(DropTabs::new(0, 6));
-        assert_eq!(hit(layout, 290.0, 40.0), Some(Control::DropFaction(3)));
+    fn hit_at(layout: Layout, x: f32, y: f32) -> Option<Control> {
+        layout.hit(layout.raster().point([x, y]), &[])
+    }
+
+    #[test]
+    fn drop_picker_keeps_unit_cells_and_paging_inside_the_panel() {
+        let mut layout = Layout::new(
+            [0, 0, 640, 360],
+            1.5,
+            true,
+            0,
+            None,
+            Some(player_actions(0)),
+            None,
+        )
+        .unwrap();
+        assert_eq!(hit_at(layout, 18.0, 203.0), Some(Control::OpenDropPicker));
+        assert_eq!(hit_at(layout, 356.0, 203.0), Some(Control::OpenDropPicker));
+        layout.drop_armed = true;
+        assert_eq!(hit_at(layout, 356.0, 203.0), Some(Control::CancelDrop));
+
+        layout.drop_page = Some(DropPage {
+            tabs: DropTabs::new(0, 6),
+            units: 10,
+            page: 0,
+            pages: 2,
+        });
+        assert_eq!(hit_at(layout, 288.0, 43.0), Some(Control::DropFaction(3)));
         assert_eq!(
-            hit(layout, 320.0, 12.0),
+            hit_at(layout, 356.0, 12.0),
             Some(Control::DropFactionPage(true))
         );
-        assert_eq!(hit(layout, 285.0, 12.0), Some(Control::Background));
+        assert_eq!(hit_at(layout, 329.0, 12.0), Some(Control::Background));
+        assert_eq!(hit_at(layout, 18.0, 12.0), Some(Control::CloseDropPicker));
+        assert_eq!(hit_at(layout, 230.0, 184.0), Some(Control::DropUnit(9)));
+        assert_eq!(hit_at(layout, 238.0, 216.0), Some(Control::DropPage(true)));
+        assert_eq!(hit_at(layout, 141.0, 216.0), Some(Control::Background));
 
-        layout.drop_tabs = Some(DropTabs::new(4, 6));
-        assert_eq!(hit(layout, 112.0, 40.0), Some(Control::DropFaction(5)));
-        assert_eq!(hit(layout, 290.0, 40.0), Some(Control::Background));
+        layout.drop_page = Some(DropPage {
+            tabs: DropTabs::new(4, 6),
+            units: 1,
+            page: 1,
+            pages: 2,
+        });
+        assert_eq!(hit_at(layout, 112.0, 43.0), Some(Control::DropFaction(5)));
+        assert_eq!(hit_at(layout, 288.0, 43.0), Some(Control::Background));
         assert_eq!(
-            hit(layout, 285.0, 12.0),
+            hit_at(layout, 329.0, 12.0),
             Some(Control::DropFactionPage(false))
         );
-        assert_eq!(hit(layout, 320.0, 12.0), Some(Control::Background));
+        assert_eq!(hit_at(layout, 356.0, 12.0), Some(Control::Background));
         assert_eq!(
-            hit(layout, 280.0, 66.0),
+            hit_at(layout, 280.0, 71.0),
             Some(Control::DropCategory(ObjectCategory::Aircraft))
         );
-        assert_eq!(hit(layout, 260.0, 192.0), Some(Control::DropUnit(9)));
-        assert_eq!(hit(layout, 260.0, 216.0), Some(Control::DropPage(true)));
+        assert_eq!(hit_at(layout, 180.0, 97.0), Some(Control::DropUnit(0)));
+        assert_eq!(hit_at(layout, 192.0, 97.0), Some(Control::Background));
+        assert_eq!(hit_at(layout, 220.0, 97.0), Some(Control::Background));
+        assert_eq!(hit_at(layout, 141.0, 216.0), Some(Control::DropPage(false)));
+        assert_eq!(hit_at(layout, 238.0, 216.0), Some(Control::Background));
+        assert_eq!(hit_at(layout, 238.0, 235.0), None);
+    }
+
+    #[test]
+    fn display_only_and_loan_layouts_keep_controls_in_their_rows() {
+        let mut layout = Layout::new([0, 0, 640, 360], 1.0, true, 0, None, None, None).unwrap();
+        assert_eq!(hit_at(layout, 160.0, 12.0), Some(Control::Open));
+        assert_eq!(hit_at(layout, 52.0, 58.0), Some(Control::Shroud));
+        assert_eq!(hit_at(layout, 52.0, 80.0), Some(Control::Intel));
+        assert_eq!(hit_at(layout, 52.0, 120.0), None);
+
+        layout.actions = Some(player_actions(0));
+        assert_eq!(hit_at(layout, 243.0, 123.0), Some(Control::BorrowUnits));
+        assert_eq!(hit_at(layout, 56.0, 149.0), Some(Control::Protection));
+        assert_eq!(hit_at(layout, 56.0, 173.0), Some(Control::MigStrikes));
+        assert_eq!(hit_at(layout, 244.0, 173.0), Some(Control::UnlimitedSupers));
+
+        layout.actions = Some(player_actions(1));
+        assert_eq!(hit_at(layout, 243.0, 149.0), Some(Control::ReturnAll));
+        assert_eq!(hit_at(layout, 56.0, 149.0), Some(Control::Background));
+        assert_eq!(hit_at(layout, 56.0, 173.0), Some(Control::Protection));
+        for (index, (mode, _)) in PROTECTION_MODES.into_iter().enumerate() {
+            let [x, y, _, _] = protection_mode(ACTION_ROW + 2 * ROW, index);
+            assert_eq!(
+                hit_at(layout, (x + 5) as f32, (y + 5) as f32),
+                Some(Control::ProtectionMode(mode))
+            );
+        }
+        assert_eq!(hit_at(layout, 56.0, 224.0), Some(Control::OpenDropPicker));
+    }
+
+    #[test]
+    fn narrow_viewport_reserves_space_for_a_player_filter_row() {
+        let mut layout = Layout::new(
+            [20, 40, 320, 200],
+            1.5,
+            true,
+            12,
+            None,
+            Some(player_actions(1)),
+            Some(Dropdown::Markers),
+        )
+        .unwrap();
+        layout.fit_house_rows(240, 12, 20);
+        assert!(layout.dropdown_count > 0);
+        assert_eq!(layout.dropdown_offset + layout.dropdown_count, 12);
+        let [_, y, _, height] = layout.air_drop();
+        assert!(layout.raster().point([0.0, (y + height) as f32])[1] < 240.0);
     }
 
     #[test]
@@ -1947,65 +2333,39 @@ mod tests {
                 production: String::new(),
             })
             .collect();
-        let actions = Some(ActionState {
-            force_orders: false,
-            borrow_units: false,
-            borrowed: 1,
-            protection: PlayerProtection::default(),
-            unlimited_supers: false,
-            mig_strikes: false,
-        });
         let mut layout = Layout::new(
             [100, 60, 880, 540],
-            1.5,
+            1.0,
             true,
             players.len(),
-            true,
-            3,
-            actions,
+            Some(3),
+            Some(player_actions(1)),
+            Some(Dropdown::Markers),
         )
         .unwrap();
-        layout.dropdown = Some(Dropdown::Markers);
         layout.dropdown_offset = 3;
-        layout.dropdown_count = 8;
+        layout.dropdown_count = 5;
         layout.card_heights[0] = STRIP_HEIGHT;
-        let point = layout
-            .raster()
-            .point([210.0, (ACTION_MENU_HEIGHT + 4) as f32]);
+        let hit = |x, y| layout.hit(layout.raster().point([x, y]), &players);
         assert_eq!(
-            layout.hit(point, &players),
+            hit(220.0, 107.0),
             Some(Control::House(Dropdown::Markers, players[3].id))
         );
         assert_eq!(
-            layout.hit(layout.raster().point([211.0, 45.0]), &players),
-            Some(Control::Switch(Dropdown::Markers))
+            hit(220.0, 141.0),
+            Some(Control::House(Dropdown::Markers, players[4].id))
         );
+        assert_eq!(hit(300.0, 55.0), Some(Control::Switch(Dropdown::Markers)));
+        assert_eq!(hit(360.0, 55.0), Some(Control::Dropdown(Dropdown::Markers)));
+        assert_eq!(hit(360.0, 79.0), Some(Control::Dropdown(Dropdown::Psychic)));
         assert_eq!(
-            layout.hit(layout.raster().point([240.0, 45.0]), &players),
-            Some(Control::Dropdown(Dropdown::Markers))
-        );
-        assert_eq!(
-            layout.hit(layout.raster().point([210.0, 104.0]), &players),
+            hit(250.0, (layout.actions_y() + 10) as f32),
             Some(Control::BorrowUnits)
         );
         assert_eq!(
-            layout.hit(layout.raster().point([210.0, 157.0]), &players),
+            hit(250.0, (layout.actions_y() + ROW + 10) as f32),
             Some(Control::ReturnAll)
         );
-        assert_eq!(
-            layout.hit(layout.raster().point([18.0, 130.0]), &players),
-            Some(Control::Protection)
-        );
-        for (index, (mode, _)) in PROTECTION_MODES.into_iter().enumerate() {
-            let x = MODE_X + MODE_WIDTH * index as i32 + 3;
-            assert_eq!(
-                layout.hit(layout.raster().point([x as f32, 130.0]), &players),
-                Some(Control::ProtectionMode(mode))
-            );
-        }
-        assert_eq!(
-            layout.hit(layout.raster().point([5.0, -75.0]), &players),
-            Some(Control::IntelCard)
-        );
+        assert_eq!(hit(5.0, -75.0), Some(Control::IntelCard));
     }
 }
