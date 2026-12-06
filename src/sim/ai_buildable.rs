@@ -41,6 +41,21 @@ impl CountryBuildMasks {
     pub(crate) fn owner_bit(self) -> u32 {
         self.owner
     }
+
+    /// Apply the type's authored Owner, RequiredHouses and ForbiddenHouses gates.
+    pub fn allows_type(self, candidate: &ObjectType, rules: &RuleSet) -> bool {
+        if !owner_allows(candidate, self.owner, rules) {
+            return false;
+        }
+        let required = candidate.required_houses_mask(rules);
+        if required != u32::MAX && required & self.actual == 0 {
+            return false;
+        }
+        // FirstBuildable505259 skips ForbiddenHouses==-1, including a
+        // nonempty authored list whose parsed OR-mask is all bits set.
+        let forbidden = candidate.forbidden_houses_mask(rules);
+        forbidden == u32::MAX || forbidden & self.actual == 0
+    }
 }
 
 /// The first `[General] HarvesterUnit=` type (`Rules+0xB3C`) whose `Owner=`
@@ -96,17 +111,7 @@ pub fn candidate_allowed(
     super_weapons: bool,
     rules: &RuleSet,
 ) -> bool {
-    if !owner_allows(candidate, country.owner, rules) {
-        return false;
-    }
-    let required = candidate.required_houses_mask(rules);
-    if required != u32::MAX && required & country.actual == 0 {
-        return false;
-    }
-    // FirstBuildable505259 skips ForbiddenHouses==-1, including a
-    // nonempty authored list whose parsed OR-mask is all bits set.
-    let forbidden = candidate.forbidden_houses_mask(rules);
-    if forbidden != u32::MAX && forbidden & country.actual != 0 {
+    if !country.allows_type(candidate, rules) {
         return false;
     }
     if !candidate.planned_for_side(side_index) {

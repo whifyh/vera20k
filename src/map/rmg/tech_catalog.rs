@@ -324,11 +324,7 @@ fn spawn_civilians(rules: &RuleSet) -> SpawnFoots {
     // COW is Civilian=yes but also `Name=Animal Cow`; leave it to the Animals
     // slider so the three sliders are disjoint.
     let is_civilian = |object: &crate::rules::object_type::ObjectType| {
-        object.civilian
-            && !object
-                .name
-                .as_deref()
-                .is_some_and(|name| name.starts_with("Animal "))
+        object.civilian && !object.is_rules_animal()
     };
     let is_traffic = |object: &crate::rules::object_type::ObjectType| {
         object.tech_level < 0
@@ -340,10 +336,7 @@ fn spawn_civilians(rules: &RuleSet) -> SpawnFoots {
                 == crate::rules::ini_value::TechnoTypeCategory::TransportVehicle
             // The dinosaurs are `TechLevel=-1` vehicles too; they belong to
             // the Animals slider alone.
-            && !object
-                .name
-                .as_deref()
-                .is_some_and(|name| name.starts_with("Animal "))
+            && !object.is_rules_animal()
     };
     let (infantry, water_infantry) = split_by_water(rules, rules.infantry_ids.iter(), is_civilian);
     let (vehicles, water_vehicles) = split_by_water(rules, rules.vehicle_ids.iter(), is_traffic);
@@ -360,12 +353,7 @@ fn spawn_civilians(rules: &RuleSet) -> SpawnFoots {
 /// and the bears (infantry). The Bront is `MovementZone=Water`, so it lands
 /// in the water lists and spawns at sea.
 fn spawn_animals(rules: &RuleSet) -> SpawnFoots {
-    let animal = |object: &crate::rules::object_type::ObjectType| {
-        object
-            .name
-            .as_deref()
-            .is_some_and(|name| name.starts_with("Animal "))
-    };
+    let animal = crate::rules::object_type::ObjectType::is_rules_animal;
     let (infantry, water_infantry) = split_by_water(rules, rules.infantry_ids.iter(), animal);
     let (vehicles, water_vehicles) = split_by_water(rules, rules.vehicle_ids.iter(), animal);
     SpawnFoots {
@@ -407,10 +395,7 @@ fn spawn_wild(rules: &RuleSet) -> SpawnFoots {
             )
             && !object.prerequisite.is_empty()
             && object.weapon_list.iter().any(|weapon| weapon.is_some())
-            && !object
-                .name
-                .as_deref()
-                .is_some_and(|name| name.starts_with("Animal "))
+            && !object.is_rules_animal()
     };
     let (infantry, water_infantry) = split_by_water(rules, rules.infantry_ids.iter(), buildable);
     let (vehicles, water_vehicles) = split_by_water(rules, rules.vehicle_ids.iter(), buildable);

@@ -1657,6 +1657,13 @@ impl ObjectType {
             .is_some_and(|entry| entry.silo_damage)
     }
 
+    /// Rules naming convention used by the random map generator for animals.
+    pub fn is_rules_animal(&self) -> bool {
+        self.name
+            .as_deref()
+            .is_some_and(|name| name.starts_with("Animal "))
+    }
+
     /// The AI base planning side filter: `AIBasePlanningSide=` (`+0x6D0`) is
     /// -1 or the house's side (`HouseTypeClass+0xBC`), as
     /// `FirstBuildableFromArray @ 0x005051E0` and `AI_BuildWalls @ 0x0050C340`

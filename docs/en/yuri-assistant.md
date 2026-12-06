@@ -58,12 +58,14 @@ type and show as many entries as fit. Scroll over a card to see more players.
   transport, the transport takes the response once for that frame, and the
   passengers' attacks on your house are intercepted.
 
-- **Air-Drop Units** groups the roster by Allied, Soviet, Yuri and neutral
-  ownership, with filters for infantry, vehicles and ships, and aircraft.
-  Pick a type and left-click the battlefield or radar. A transport flies in
-  from the map edge and parachutes five units for your house near that spot.
-  Shrouded cells can be targeted. Left-click again to send another transport,
-  or right-click or press **Esc** to exit the targeting mode.
+- **Air-Drop Units** groups infantry, vehicles and ships, and aircraft by the
+  sides defined in the active rules. Civilians, animals, and units without an
+  eligible side appear under Neutral. Use the arrows in the title bar if
+  the rules define more factions than fit in one row. Pick a type and
+  left-click the battlefield or radar to parachute one unit for your house
+  directly above that spot. If the chosen cell is unsuitable, the game looks
+  for a landing cell nearby. Shrouded cells can be targeted. Click again to
+  drop another unit, or right-click or press **Esc** to exit targeting mode.
 - **MiG Strikes (J)** enables a hotkey for the selected units or buildings.
   Press **J** to mark the selection for repeated Boris-style strikes. If the
   whole selection is already marked, **J** clears it. The target carries an

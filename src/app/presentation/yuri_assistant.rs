@@ -20,7 +20,9 @@ use crate::app::{AppState, PlatformState};
 use crate::render::batch::{InstanceBufferPool, SpriteInstance};
 use crate::render::bit_font::{BitFont, TextRaster};
 use crate::render::shell_text::{ScissorRect, TextRect};
-use crate::rules::object_type::ObjectCategory;
+use crate::rules::object_type::{ObjectCategory, ObjectType};
+use crate::rules::ruleset::{RuleSet, SideIdx};
+use crate::sim::ai_buildable::CountryBuildMasks;
 use crate::sim::intern::InternedId;
 use crate::sim::world::{
     BattlefieldAssistAction, PlayerProtection, ProtectionResponse, Simulation,
@@ -41,6 +43,8 @@ const DROP_LIST_TOP: i32 = 90;
 const DROP_FOOTER: i32 = 205;
 const DROP_LIST_ROW: i32 = 23;
 const DROP_PAGE_SIZE: usize = 10;
+const DROP_FACTION_COLUMNS: usize = 4;
+const DROP_FACTION_WIDTH: i32 = 91;
 const DROP_CATEGORIES: [(ObjectCategory, &str); 3] = [
     (ObjectCategory::Infantry, "VERA:YuriDropInfantry"),
     (ObjectCategory::Vehicle, "VERA:YuriDropVehicles"),
@@ -79,7 +83,7 @@ pub(crate) struct YuriAssistant {
     dropdown_offset: usize,
     pointer: [Option<Control>; 3],
     drop_picker: Option<DropPicker>,
-    drop_faction: DropFaction,
+    drop_faction: usize,
     armed_drop: Option<DropUnit>,
     drop_pressed: bool,
     /// Eligible House -> marker enabled. Both this map and the player's
@@ -406,43 +410,100 @@ fn player_rows(
     rows
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum DropFaction {
-    #[default]
-    Allied,
-    Soviet,
-    Yuri,
+    Side(SideIdx),
     Neutral,
 }
 
-const DROP_FACTIONS: [(DropFaction, &str); 4] = [
-    (DropFaction::Allied, "VERA:YuriDropAllied"),
-    (DropFaction::Soviet, "VERA:YuriDropSoviet"),
-    (DropFaction::Yuri, "VERA:YuriDropYuri"),
-    (DropFaction::Neutral, "VERA:YuriDropNeutral"),
-];
-
 impl DropFaction {
-    fn from_country(rules: &crate::rules::ruleset::RuleSet, country: &str) -> Self {
-        let side = rules
-            .country_side_index(country)
-            .and_then(|side| rules.side_name(side))
-            .unwrap_or(country);
-        match side.to_ascii_lowercase().as_str() {
-            "gdi" | "allied" | "allies" => Self::Allied,
-            "nod" | "soviet" | "soviets" => Self::Soviet,
-            "thirdside" | "yuri" | "yuricountry" => Self::Yuri,
-            _ => Self::Neutral,
+    fn countries(rules: &RuleSet) -> Vec<(SideIdx, CountryBuildMasks)> {
+        rules
+            .cooperative_country_candidates()
+            .filter(|(country, _)| !rules.country_multiplay_passive(country))
+            .filter_map(|(country, _)| {
+                Some((
+                    rules.country_side_index(country)?,
+                    CountryBuildMasks::for_country(rules, country),
+                ))
+            })
+            .collect()
+    }
+
+    fn tabs(rules: &RuleSet, countries: &[(SideIdx, CountryBuildMasks)]) -> Vec<Self> {
+        rules
+            .allocated_sides()
+            .filter(|(side, _)| {
+                countries
+                    .iter()
+                    .any(|(country_side, _)| country_side == side)
+            })
+            .map(|(side, _)| Self::Side(side))
+            .chain([Self::Neutral])
+            .collect()
+    }
+
+    fn includes(
+        self,
+        rules: &RuleSet,
+        countries: &[(SideIdx, CountryBuildMasks)],
+        unit: &ObjectType,
+    ) -> bool {
+        // Stock civilians and animals can list playable countries in Owner=.
+        if unit.civilian || unit.is_rules_animal() || (unit.insignificant && unit.tech_level < 0) {
+            return self == Self::Neutral;
+        }
+
+        let mut sides = countries
+            .iter()
+            .filter(|(_, country)| country.allows_type(unit, rules))
+            .map(|(side, _)| *side);
+        match self {
+            Self::Side(side) => sides.any(|candidate| candidate == side),
+            Self::Neutral => sides.next().is_none(),
         }
     }
 
-    fn includes(self, rules: &crate::rules::ruleset::RuleSet, owners: &[String]) -> bool {
-        if owners.is_empty() {
-            return self == Self::Neutral;
+    fn label(self, rules: &RuleSet) -> String {
+        let Self::Side(side) = self else {
+            return crate::i18n::tr("VERA:YuriDropNeutral");
+        };
+        let name = rules.side_name(side).unwrap_or_default();
+        let key = match name.to_ascii_lowercase().as_str() {
+            "gdi" | "allied" | "allies" => "VERA:YuriDropAllied",
+            "nod" | "soviet" | "soviets" => "VERA:YuriDropSoviet",
+            "thirdside" | "yuri" | "yuricountry" => "VERA:YuriDropYuri",
+            _ => return name.to_owned(),
+        };
+        crate::i18n::tr(key)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct DropTabs {
+    start: usize,
+    count: usize,
+}
+
+impl DropTabs {
+    fn new(selected: usize, count: usize) -> Self {
+        Self {
+            start: selected / DROP_FACTION_COLUMNS * DROP_FACTION_COLUMNS,
+            count,
         }
-        owners
-            .iter()
-            .any(|owner| Self::from_country(rules, owner) == self)
+    }
+
+    fn visible(self) -> std::ops::Range<usize> {
+        self.start..(self.start + DROP_FACTION_COLUMNS).min(self.count)
+    }
+
+    fn next(self, forward: bool) -> Option<usize> {
+        if forward {
+            let next = self.start + DROP_FACTION_COLUMNS;
+            (next < self.count).then_some(next)
+        } else {
+            self.start.checked_sub(DROP_FACTION_COLUMNS)
+        }
     }
 }
 
@@ -454,6 +515,7 @@ struct DropUnit {
 }
 
 struct DropPicker {
+    factions: Vec<DropFaction>,
     category: ObjectCategory,
     units: Vec<DropUnit>,
     page: usize,
@@ -496,7 +558,8 @@ enum Control {
     OpenDropPicker,
     CloseDropPicker,
     CancelDrop,
-    DropFaction(DropFaction),
+    DropFaction(usize),
+    DropFactionPage(bool),
     DropCategory(ObjectCategory),
     DropPage(bool),
     DropUnit(usize),
@@ -526,7 +589,7 @@ struct Layout {
     strip_height: i32,
     card_heights: [i32; STRIP_PLAYERS],
     actions: Option<ActionState>,
-    drop_picker: bool,
+    drop_tabs: Option<DropTabs>,
     dropdown: Option<Dropdown>,
     dropdown_offset: usize,
     dropdown_count: usize,
@@ -566,7 +629,7 @@ impl Layout {
             strip_height: STRIP_HEIGHT,
             card_heights: [0; STRIP_PLAYERS],
             actions,
-            drop_picker: false,
+            drop_tabs: None,
             dropdown: None,
             dropdown_offset: 0,
             dropdown_count: 0,
@@ -607,14 +670,23 @@ impl Layout {
             return (x < 126 && y < TITLE).then_some(Control::Open);
         }
         let menu_height = self.menu_height();
-        if self.drop_picker {
+        if let Some(tabs) = self.drop_tabs {
             if x >= WIDTH || y >= menu_height {
                 return None;
             }
             return Some(match (x, y) {
                 (346..=383, 0..=31) => Control::CloseDropPicker,
+                (276..=307, 3..=27) if tabs.next(false).is_some() => {
+                    Control::DropFactionPage(false)
+                }
+                (312..=343, 3..=27) if tabs.next(true).is_some() => Control::DropFactionPage(true),
                 (10..=373, 34..=58) => {
-                    Control::DropFaction(DROP_FACTIONS[(x as usize - 10) / 91].0)
+                    let index = tabs.start + ((x - 10) / DROP_FACTION_WIDTH) as usize;
+                    if index < tabs.count {
+                        Control::DropFaction(index)
+                    } else {
+                        Control::Background
+                    }
                 }
                 (10..=373, 61..=85) => {
                     Control::DropCategory(DROP_CATEGORIES[(x as usize - 10) / 122].0)
@@ -767,11 +839,14 @@ fn layout_for(
             layout.strip_height = height.max(1);
             layout.origin[1] += (layout.strip_height - STRIP_HEIGHT) as f32 * layout.scale;
         }
-        layout.drop_picker =
-            layout.open && layout.actions.is_some() && assistant.drop_picker.is_some();
+        layout.drop_tabs = assistant
+            .drop_picker
+            .as_ref()
+            .filter(|_| layout.open && layout.actions.is_some())
+            .map(|picker| DropTabs::new(assistant.drop_faction, picker.factions.len()));
         layout.dropdown = assistant
             .dropdown
-            .filter(|_| layout.open && !layout.drop_picker);
+            .filter(|_| layout.open && layout.drop_tabs.is_none());
         layout.dropdown_count = (((clip.y + clip.h) as f32 - layout.origin[1]) / layout.scale
             - layout.menu_height() as f32)
             .max(0.0) as usize
@@ -845,7 +920,7 @@ pub(crate) fn wheel(state: &mut AppState, lines: f32) -> bool {
     let position = cursor(state);
     let assistant = &mut state.match_state.match_presentation.yuri_assistant;
     let hit = layout.hit(position, &assistant.rows);
-    if layout.drop_picker && hit.is_some_and(|hit| hit != Control::IntelCard) {
+    if layout.drop_tabs.is_some() && hit.is_some_and(|hit| hit != Control::IntelCard) {
         if lines != 0.0 {
             if let Some(picker) = assistant.drop_picker.as_mut() {
                 picker.turn_page(lines < 0.0);
@@ -1028,29 +1103,27 @@ pub(crate) fn drop_pointer(
         )
     };
     if let Some(cell) = cell.filter(|&cell| sim.battlefield_airdrop_contains(cell)) {
-        queue_battlefield_assist(
-            state,
-            [BattlefieldAssistAction::TransportDrop { unit, cell }],
-        );
+        queue_battlefield_assist(state, [BattlefieldAssistAction::AirDrop { unit, cell }]);
     }
     true
 }
 
-fn open_drop_picker(state: &mut AppState, faction: DropFaction, category: ObjectCategory) {
+fn open_drop_picker(state: &mut AppState, faction_index: usize, category: ObjectCategory) {
     if assist_player(&state.match_state).is_none() {
         return;
     }
     let Some(runtime) = state.match_state.sim_runtime.runtime() else {
         return;
     };
-    let mut units: Vec<_> = runtime
-        .resources
-        .rules
+    let rules = &runtime.resources.rules;
+    let countries = DropFaction::countries(rules);
+    let factions = DropFaction::tabs(rules, &countries);
+    let faction_index = faction_index.min(factions.len() - 1);
+    let faction = factions[faction_index];
+    let mut units: Vec<_> = rules
         .all_objects()
         .enumerate()
-        .filter(|(_, ty)| {
-            ty.category == category && faction.includes(&runtime.resources.rules, &ty.owner)
-        })
+        .filter(|(_, ty)| ty.category == category && faction.includes(rules, &countries, ty))
         .map(|(index, ty)| DropUnit {
             index: index as u32,
             id: ty.id.clone(),
@@ -1064,8 +1137,9 @@ fn open_drop_picker(state: &mut AppState, faction: DropFaction, category: Object
     let assistant = &mut state.match_state.match_presentation.yuri_assistant;
     assistant.dropdown = None;
     assistant.armed_drop = None;
-    assistant.drop_faction = faction;
+    assistant.drop_faction = faction_index;
     assistant.drop_picker = Some(DropPicker {
+        factions,
         category,
         units,
         page: 0,
@@ -1100,6 +1174,15 @@ fn activate(state: &mut AppState, control: Control) {
                 .as_ref()
                 .map_or(ObjectCategory::Infantry, |picker| picker.category);
             open_drop_picker(state, faction, category);
+        }
+        Control::DropFactionPage(forward) => {
+            if let Some(picker) = assistant.drop_picker.as_ref()
+                && let Some(faction) =
+                    DropTabs::new(assistant.drop_faction, picker.factions.len()).next(forward)
+            {
+                let category = picker.category;
+                open_drop_picker(state, faction, category);
+            }
         }
         Control::DropCategory(category) => {
             let faction = assistant.drop_faction;
@@ -1433,21 +1516,28 @@ fn panel_instances(
         panel_card(&mut rect, 0, 0, 126, TITLE, ACCENT);
         label(&tr("VERA:YuriPanel"), 10, 7, 98, ACCENT);
         label("+", 112, 7, 10, SUBTLE);
-    } else if let Some(picker) = assistant
-        .drop_picker
-        .as_ref()
-        .filter(|_| layout.drop_picker)
-    {
+    } else if let (Some(picker), Some(tabs), Some(runtime)) = (
+        assistant.drop_picker.as_ref(),
+        layout.drop_tabs,
+        host.runtime(),
+    ) {
         panel_card(&mut rect, 0, 0, WIDTH, ACTION_MENU_HEIGHT, ACCENT);
-        label(&tr("VERA:YuriAirDrop"), 10, 7, 290, ACCENT);
+        label(&tr("VERA:YuriAirDrop"), 10, 7, 260, ACCENT);
         label("×", 357, 7, 20, TEXT);
-        for (index, (faction, key)) in DROP_FACTIONS.into_iter().enumerate() {
-            let x = 10 + index as i32 * 91;
-            rect([x, 34, 89, 25], CONTROL_FILL, 0.72);
-            if assistant.drop_faction == faction {
-                rect([x, 57, 89, 2], ACCENT, 0.9);
+        for (forward, x, glyph) in [(false, 276, "‹"), (true, 312, "›")] {
+            if tabs.next(forward).is_some() {
+                rect([x, 3, 32, 25], CONTROL_FILL, 0.72);
+                label(glyph, x + 12, 7, 18, TEXT);
             }
-            label(&tr(key), x + 6, 38, 77, TEXT);
+        }
+        for (column, index) in tabs.visible().enumerate() {
+            let x = 10 + column as i32 * DROP_FACTION_WIDTH;
+            rect([x, 34, DROP_FACTION_WIDTH - 2, 25], CONTROL_FILL, 0.72);
+            if assistant.drop_faction == index {
+                rect([x, 57, DROP_FACTION_WIDTH - 2, 2], ACCENT, 0.9);
+            }
+            let name = picker.factions[index].label(&runtime.resources.rules);
+            label(&name, x + 6, 38, (DROP_FACTION_WIDTH - 14) as u32, TEXT);
         }
         for (index, (category, key)) in DROP_CATEGORIES.into_iter().enumerate() {
             let x = 10 + index as i32 * 122;
@@ -1761,20 +1851,44 @@ mod tests {
     }
 
     #[test]
-    fn drop_factions_use_country_ownership_and_keep_shared_units_reachable() {
-        let rules =
-            crate::rules::ruleset::RuleSet::from_ini(&crate::rules::ini_parser::IniFile::from_str(
-                "[Countries]\n0=Americans\n1=Russians\n2=YuriCountry\n3=Neutral\n\
-                 [Sides]\nGDI=Americans\nNod=Russians\nThirdSide=YuriCountry\nCivilian=Neutral\n",
-            ))
-            .unwrap();
-        let shared = ["Americans".to_owned(), "Russians".to_owned()];
-        assert!(DropFaction::Allied.includes(&rules, &shared));
-        assert!(DropFaction::Soviet.includes(&rules, &shared));
-        assert!(!DropFaction::Neutral.includes(&rules, &shared));
-        assert!(DropFaction::Yuri.includes(&rules, &["YuriCountry".into()]));
-        assert!(DropFaction::Neutral.includes(&rules, &["Neutral".into()]));
-        assert!(DropFaction::Neutral.includes(&rules, &[]));
+    fn drop_factions_follow_rules_and_keep_civilians_and_animals_neutral() {
+        let rules = RuleSet::from_ini(&crate::rules::ini_parser::IniFile::from_str(
+            "[Countries]\n0=Americans\n1=Russians\n2=YuriCountry\n3=Neutral\n4=Moon\n5=Mars\n\
+             [Sides]\nGDI=Americans\nNod=Russians\nThirdSide=YuriCountry\nCivilian=Neutral\n\
+             Lunar=Moon\nMartian=Mars\n\
+             [Americans]\nMultiplay=yes\n[Russians]\nMultiplay=yes\n[YuriCountry]\nMultiplay=yes\n\
+             [Neutral]\nMultiplayPassive=yes\n[Moon]\nMultiplay=yes\n[Mars]\nMultiplay=yes\n\
+             [InfantryTypes]\n0=SHARED\n1=CIV1\n2=POLARB\n3=ENGINEER\n4=MOONUNIT\n5=NEUTRALUNIT\n6=UNOWNED\n\
+             [SHARED]\nOwner=Americans,Russians\n\
+             [CIV1]\nCivilian=yes\nOwner=Americans,Russians,YuriCountry,Moon,Mars\n\
+             [POLARB]\nName=Animal Polar Bear\nOwner=Americans,Russians,YuriCountry\n\
+             [ENGINEER]\nOwner=Americans,Russians,YuriCountry\nForbiddenHouses=Russians,YuriCountry\n\
+             [MOONUNIT]\nOwner=Moon,Mars\nRequiredHouses=Moon\n\
+             [NEUTRALUNIT]\nOwner=Neutral\n[UNOWNED]\nStrength=10\n\
+             [VehicleTypes]\n0=CAR\n[CAR]\nOwner=Russians\nTechLevel=-1\nInsignificant=yes\n",
+        ))
+        .unwrap();
+        let countries = DropFaction::countries(&rules);
+        let tabs = DropFaction::tabs(&rules, &countries);
+        let side = |name| DropFaction::Side(rules.side_index(name).unwrap());
+        let [allied, soviet, yuri, lunar, martian] =
+            ["GDI", "Nod", "ThirdSide", "Lunar", "Martian"].map(side);
+        let neutral = DropFaction::Neutral;
+        assert_eq!(tabs, [allied, soviet, yuri, lunar, martian, neutral]);
+        assert_eq!(lunar.label(&rules), "Lunar");
+
+        let groups = |id| {
+            tabs.iter()
+                .copied()
+                .filter(|faction| faction.includes(&rules, &countries, rules.object(id).unwrap()))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(groups("SHARED"), [allied, soviet]);
+        assert_eq!(groups("ENGINEER"), [allied]);
+        assert_eq!(groups("MOONUNIT"), [lunar]);
+        for id in ["CIV1", "POLARB", "CAR", "NEUTRALUNIT", "UNOWNED"] {
+            assert_eq!(groups(id), [neutral], "{id}");
+        }
     }
 
     #[test]
@@ -1794,11 +1908,22 @@ mod tests {
         assert_eq!(hit(layout, 212.0, 185.0), Some(Control::UnlimitedSupers));
 
         assert_eq!(hit(layout, 20.0, 211.0), Some(Control::MigStrikes));
-        layout.drop_picker = true;
+        layout.drop_tabs = Some(DropTabs::new(0, 6));
+        assert_eq!(hit(layout, 290.0, 40.0), Some(Control::DropFaction(3)));
         assert_eq!(
-            hit(layout, 290.0, 40.0),
-            Some(Control::DropFaction(DropFaction::Neutral))
+            hit(layout, 320.0, 12.0),
+            Some(Control::DropFactionPage(true))
         );
+        assert_eq!(hit(layout, 285.0, 12.0), Some(Control::Background));
+
+        layout.drop_tabs = Some(DropTabs::new(4, 6));
+        assert_eq!(hit(layout, 112.0, 40.0), Some(Control::DropFaction(5)));
+        assert_eq!(hit(layout, 290.0, 40.0), Some(Control::Background));
+        assert_eq!(
+            hit(layout, 285.0, 12.0),
+            Some(Control::DropFactionPage(false))
+        );
+        assert_eq!(hit(layout, 320.0, 12.0), Some(Control::Background));
         assert_eq!(
             hit(layout, 280.0, 66.0),
             Some(Control::DropCategory(ObjectCategory::Aircraft))
