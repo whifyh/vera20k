@@ -549,6 +549,9 @@ pub const VERA_PAID_SUPER_PAYLOAD_LEN: u8 = 21;
 pub const TARGET_HOUSE_OPCODE: u8 = 0x33;
 pub const BATTLEFIELD_ASSIST_OPCODE: u8 = 0x35;
 pub const BATTLEFIELD_ASSIST_PAYLOAD_LEN: u8 = 9;
+// Explicit recipients use a separate body to preserve existing assist records.
+const BATTLEFIELD_ASSIST_OWNED_DROP_OPCODE: u8 = 0x36;
+const BATTLEFIELD_ASSIST_OWNED_DROP_PAYLOAD_LEN: u8 = 12;
 
 /// Offline Battlefield Assist actions in the local command queue and replay.
 pub struct BattlefieldAssistRecord;
@@ -584,6 +587,23 @@ impl BattlefieldAssistRecord {
                 10,
                 u64::from(unit) | (u64::from(x) << 32) | (u64::from(y) << 48),
             ),
+            AirDropFor {
+                unit,
+                cell: (x, y),
+                recipient,
+            } => {
+                let mut payload = [0; BATTLEFIELD_ASSIST_OWNED_DROP_PAYLOAD_LEN as usize];
+                payload[..4].copy_from_slice(&unit.to_le_bytes());
+                payload[4..6].copy_from_slice(&x.to_le_bytes());
+                payload[6..8].copy_from_slice(&y.to_le_bytes());
+                payload[8..12].copy_from_slice(&recipient.to_le_bytes());
+                return CommandRecord::encode(
+                    BATTLEFIELD_ASSIST_OWNED_DROP_OPCODE,
+                    i32::from(source),
+                    frame,
+                    &payload,
+                );
+            }
             SetProtectionResponse(response) => {
                 use crate::sim::world::ProtectionResponse::*;
                 (
@@ -617,8 +637,22 @@ impl BattlefieldAssistRecord {
 
     pub fn decode(record: &CommandRecord) -> Option<crate::sim::world::BattlefieldAssistAction> {
         use crate::sim::world::BattlefieldAssistAction::*;
-        if record.opcode() != BATTLEFIELD_ASSIST_OPCODE || record.house_id() < 0 {
+        if record.house_id() < 0 {
             return None;
+        }
+        match record.opcode() {
+            BATTLEFIELD_ASSIST_OWNED_DROP_OPCODE => {
+                return Some(AirDropFor {
+                    unit: u32::from_le_bytes(record.payload_field::<0, 4>()),
+                    cell: (
+                        u16::from_le_bytes(record.payload_field::<4, 2>()),
+                        u16::from_le_bytes(record.payload_field::<6, 2>()),
+                    ),
+                    recipient: u32::from_le_bytes(record.payload_field::<8, 4>()),
+                });
+            }
+            BATTLEFIELD_ASSIST_OPCODE => {}
+            _ => return None,
         }
         let value = u64::from_le_bytes(record.payload_field::<1, 8>());
         match record.payload()[0] {
@@ -693,6 +727,7 @@ pub(crate) fn event_body_len(opcode: u8) -> Option<u8> {
         TARGET_HOUSE_OPCODE => Some(TARGET_HOUSE_PAYLOAD_LEN),
         VERA_MODULE_MESSAGE_OPCODE => Some(VERA_MODULE_MESSAGE_PAYLOAD_LEN),
         BATTLEFIELD_ASSIST_OPCODE => Some(BATTLEFIELD_ASSIST_PAYLOAD_LEN),
+        BATTLEFIELD_ASSIST_OWNED_DROP_OPCODE => Some(BATTLEFIELD_ASSIST_OWNED_DROP_PAYLOAD_LEN),
         // Ares 3.0 1006A130: TrenchRedirectClick (0x60) carries 10 bytes. Only
         // a game Ares plays in raises one (`context_order`'s trench Enter).
         ARES_TRENCH_REDIRECT_OPCODE => Some(ARES_TRENCH_REDIRECT_PAYLOAD_LEN),

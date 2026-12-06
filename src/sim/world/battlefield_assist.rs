@@ -23,17 +23,38 @@ pub(crate) use air_support::BattlefieldAirSupport;
 pub enum BattlefieldAssistAction {
     SetForce(bool),
     SetBorrow(bool),
-    ToggleUnit { id: u64, returning: bool },
-    ToggleBuilding { id: u64, returning: bool },
+    ToggleUnit {
+        id: u64,
+        returning: bool,
+    },
+    ToggleBuilding {
+        id: u64,
+        returning: bool,
+    },
     ReturnAll,
     SetProtectionEnabled(bool),
     SetProtectionResponse(ProtectionResponse),
     SetUnlimitedSupers(bool),
     // Opcode 10 remains the direct drop used by existing replays.
-    AirDrop { unit: u32, cell: (u16, u16) },
-    TransportDrop { unit: u32, cell: (u16, u16) },
+    AirDrop {
+        unit: u32,
+        cell: (u16, u16),
+    },
+    TransportDrop {
+        unit: u32,
+        cell: (u16, u16),
+    },
     SetMigStrikes(bool),
-    SetMigTarget { id: u64, marked: bool },
+    SetMigTarget {
+        id: u64,
+        marked: bool,
+    },
+    /// The recipient is a native House array index, independent of the sender.
+    AirDropFor {
+        unit: u32,
+        cell: (u16, u16),
+        recipient: u32,
+    },
 }
 
 #[derive(
@@ -710,6 +731,17 @@ impl Simulation {
             BattlefieldAssistAction::AirDrop { unit, cell } => {
                 self.battlefield_airdrop(house, unit, cell, rules, effects)
             }
+            BattlefieldAssistAction::AirDropFor {
+                unit,
+                cell,
+                recipient,
+            } => {
+                let Some(owner) = self.houses.order().get(recipient as usize).copied() else {
+                    return false;
+                };
+                self.battlefield_airdrop_recipient_allowed(owner, rules)
+                    && self.battlefield_airdrop(owner, unit, cell, rules, effects)
+            }
             BattlefieldAssistAction::ToggleUnit { id, returning }
             | BattlefieldAssistAction::ToggleBuilding { id, returning } => {
                 if !self.battlefield_assist_borrow(source) {
@@ -1011,6 +1043,41 @@ impl Simulation {
         Some(hasher.finish())
     }
 
+    /// The scenario's existing neutral House, including Civilian-side maps.
+    pub fn battlefield_airdrop_neutral(&self, rules: &RuleSet) -> Option<InternedId> {
+        let eligible = |id: &InternedId| {
+            self.houses.get(id).is_some_and(|house| {
+                house.multiplay_passive()
+                    && !house.is_defeated()
+                    && !self.session.is_observer_house(*id)
+            })
+        };
+        rules
+            .country_index("Neutral")
+            .and_then(|country| {
+                super::house_by_country_index(&self.interner, &self.houses, country, rules)
+            })
+            .filter(eligible)
+            .or_else(|| self.interner.get("Neutral").filter(eligible))
+            .or_else(|| {
+                super::house_defeat::civilian_side_house(&self.interner, &self.houses, rules)
+                    .filter(eligible)
+            })
+    }
+
+    pub fn battlefield_airdrop_recipient_allowed(
+        &self,
+        owner: InternedId,
+        rules: &RuleSet,
+    ) -> bool {
+        self.houses.get(&owner).is_some_and(|house| {
+            !house.is_defeated()
+                && !self.session.is_observer_house(owner)
+                && (!house.multiplay_passive()
+                    || self.battlefield_airdrop_neutral(rules) == Some(owner))
+        })
+    }
+
     /// Whether the requested drop target is a real cell in the playable field.
     pub fn battlefield_airdrop_contains(&self, cell: (u16, u16)) -> bool {
         let terrain = self.map.resolved_terrain.as_ref();
@@ -1274,6 +1341,89 @@ mod tests {
             ));
         }
         assert_eq!(sim.entities().values().count(), count);
+    }
+
+    #[test]
+    fn battlefield_airdrop_assigns_recipient_through_the_record() {
+        let (mut sim, _, [local, enemy, rival]) = scenario();
+        let neutral = sim.intern("Neutral");
+        let mut civilian = HouseState::new(neutral, 3, None, false, 0, 0);
+        civilian.make_multiplay_passive();
+        sim.register_house(civilian);
+        let special = sim.intern("Special");
+        let mut passive = HouseState::new(special, 4, None, false, 0, 0);
+        passive.make_multiplay_passive();
+        sim.register_house(passive);
+        let rules = RuleSet::from_ini(&crate::sim::arena_fixture::clear_ground_ini(
+            "[VehicleTypes]\n0=TANK\n[TANK]\nStrength=200\nSpeed=6\n\
+             Locomotor={4A582741-9839-11D1-B709-00A024DDAFD1}\n",
+        ))
+        .unwrap();
+        crate::sim::arena_fixture::flat_ground(&mut sim, &rules);
+        assert_eq!(sim.battlefield_airdrop_neutral(&rules), Some(neutral));
+        let unit = rules.all_objects().position(|ty| ty.id == "TANK").unwrap() as u32;
+
+        for (action, expected, cell) in [
+            (
+                BattlefieldAssistAction::AirDrop {
+                    unit,
+                    cell: (10, 10),
+                },
+                local,
+                (10, 10),
+            ),
+            (
+                BattlefieldAssistAction::AirDropFor {
+                    unit,
+                    cell: (11, 11),
+                    recipient: 1,
+                },
+                enemy,
+                (11, 11),
+            ),
+            (
+                BattlefieldAssistAction::AirDropFor {
+                    unit,
+                    cell: (12, 12),
+                    recipient: 3,
+                },
+                neutral,
+                (12, 12),
+            ),
+        ] {
+            let record = BattlefieldAssistRecord::encode(0, 17, action).unwrap();
+            let admitted =
+                crate::sim::command::CommandRecord::admit_exact(record.as_bytes()).unwrap();
+            assert_eq!(admitted.house_id(), 0);
+            assert_eq!(BattlefieldAssistRecord::decode(&admitted), Some(action));
+            assert!(apply(&mut sim, &rules, action));
+            assert!(sim.entities().values().any(|entity| {
+                entity.owner() == expected
+                    && (entity.position.rx(), entity.position.ry()) == cell
+                    && entity.is_falling_down()
+            }));
+        }
+
+        // A departed player, a passive non-neutral house and an out-of-range
+        // array index must not create any unit or fall back to the sender.
+        sim.houses_mut_for_test()
+            .get_mut(&rival)
+            .unwrap()
+            .set_is_defeated_for_test(true);
+        sim.session.install_observer_houses_for_test(vec![enemy]);
+        let before = sim.entities().values().count();
+        for recipient in [1, 2, 4, u32::MAX] {
+            assert!(!apply(
+                &mut sim,
+                &rules,
+                BattlefieldAssistAction::AirDropFor {
+                    unit,
+                    cell: (13, 13),
+                    recipient,
+                }
+            ));
+        }
+        assert_eq!(sim.entities().values().count(), before);
     }
 
     fn battlefield_air_support_scene() -> (Simulation, RuleSet, InternedId) {

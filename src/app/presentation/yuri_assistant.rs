@@ -49,13 +49,14 @@ const DISPLAY_HEIGHT: i32 = 102;
 const ACTION_ROW: i32 = 113;
 const ACTION_HEIGHT: i32 = 222;
 const HOUSE_ROW: i32 = 32;
-const DROP_FACTION_Y: i32 = 38;
-const DROP_CATEGORY_Y: i32 = 64;
-const DROP_LIST_TOP: i32 = 92;
-const DROP_LIST_ROW: i32 = 21;
-const DROP_FOOTER: i32 = 202;
-const DROP_HEIGHT: i32 = 232;
-const DROP_PAGE_SIZE: usize = 10;
+const DROP_OWNER_Y: i32 = 38;
+const DROP_FACTION_Y: i32 = 66;
+const DROP_CATEGORY_Y: i32 = 92;
+const DROP_LIST_TOP: i32 = 120;
+const DROP_LIST_ROW: i32 = 20;
+const DROP_VISIBLE_ROWS: usize = 10;
+const DROP_LIST_WIDTH: i32 = WIDTH - 2 * PAD - 15;
+const DROP_HEIGHT: i32 = DROP_LIST_TOP + DROP_LIST_ROW * DROP_VISIBLE_ROWS as i32 + 8;
 const DROP_FACTION_COLUMNS: usize = 4;
 const DROP_FACTION_WIDTH: i32 = (WIDTH - 2 * PAD) / DROP_FACTION_COLUMNS as i32;
 const DROP_CATEGORY_WIDTH: i32 = (WIDTH - 2 * PAD) / 3;
@@ -85,7 +86,6 @@ const PANEL_FILL: [f32; 3] = [0.045, 0.072, 0.075];
 const HEADER_FILL: [f32; 3] = [0.081, 0.116, 0.112];
 const CONTROL_FILL: [f32; 3] = [0.117, 0.165, 0.157];
 const ACTIVE_FILL: [f32; 3] = [0.24, 0.32, 0.22];
-const DISABLED: [f32; 3] = [0.46, 0.53, 0.50];
 
 #[derive(Default)]
 pub(crate) struct YuriAssistant {
@@ -100,7 +100,8 @@ pub(crate) struct YuriAssistant {
     drop_picker: Option<DropPicker>,
     drop_faction: usize,
     drop_category: Option<ObjectCategory>,
-    armed_drop: Option<DropUnit>,
+    armed_drop: Option<ArmedDrop>,
+    drop_scroll_grab: Option<i32>,
     drop_pressed: bool,
     /// Eligible House -> marker enabled. Both this map and the player's
     /// exceptions are local display state scoped to the installed scenario.
@@ -145,6 +146,7 @@ impl YuriAssistant {
             self.drop_picker = None;
             self.armed_drop = None;
             self.drop_pressed = false;
+            self.drop_scroll_grab = None;
         }
         self.next_sample = None;
         self.changed();
@@ -530,29 +532,89 @@ struct DropUnit {
     name: String,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum DropOwner {
+    #[default]
+    Player,
+    Neutral,
+    House(InternedId),
+}
+
+impl DropOwner {
+    fn name(self, rows: &[PlayerRow]) -> String {
+        match self {
+            Self::Player => crate::i18n::tr("VERA:YuriDropSelf"),
+            Self::Neutral => crate::i18n::tr("VERA:YuriDropNeutral"),
+            Self::House(house) => rows.iter().find(|row| row.id == house).map_or_else(
+                || crate::i18n::tr("VERA:YuriDropOwnerUnavailable"),
+                |row| row.name.clone(),
+            ),
+        }
+    }
+
+    fn house(self, sim: &Simulation, rules: &RuleSet, player: InternedId) -> Option<InternedId> {
+        let owner = match self {
+            Self::Player => player,
+            Self::Neutral => sim.battlefield_airdrop_neutral(rules)?,
+            Self::House(house) => house,
+        };
+        sim.battlefield_airdrop_recipient_allowed(owner, rules)
+            .then_some(owner)
+    }
+}
+
+struct ArmedDrop {
+    unit: DropUnit,
+    owner: DropOwner,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct DropOwners {
+    player: InternedId,
+    neutral: bool,
+}
+
+impl DropOwners {
+    fn choices(self, rows: &[PlayerRow]) -> impl Iterator<Item = DropOwner> + '_ {
+        std::iter::once(DropOwner::Player)
+            .chain(self.neutral.then_some(DropOwner::Neutral))
+            .chain(
+                rows.iter()
+                    .filter(move |row| row.id != self.player)
+                    .map(|row| DropOwner::House(row.id)),
+            )
+    }
+}
+
 struct DropPicker {
     factions: Vec<DropFaction>,
     category: ObjectCategory,
     units: Vec<DropUnit>,
-    page: usize,
+    unit_scroll: f32,
+    owner: DropOwner,
+    owners: DropOwners,
+    owner_scroll: Option<f32>,
 }
 
 impl DropPicker {
-    fn page_count(&self) -> usize {
-        self.units.len().div_ceil(DROP_PAGE_SIZE).max(1)
-    }
-
-    fn page_units(&self) -> &[DropUnit] {
-        let start = self.page * DROP_PAGE_SIZE;
-        &self.units[start..(start + DROP_PAGE_SIZE).min(self.units.len())]
-    }
-
-    fn turn_page(&mut self, forward: bool) {
-        self.page = if forward {
-            (self.page + 1).min(self.page_count() - 1)
+    fn layout(&self, faction: usize, rows: &[PlayerRow]) -> DropList {
+        let (owners, scroll) = if let Some(offset) = self.owner_scroll {
+            (
+                Some(self.owners),
+                ScrollRows::new(self.owners.choices(rows).count(), offset),
+            )
         } else {
-            self.page.saturating_sub(1)
+            (None, ScrollRows::new(self.units.len(), self.unit_scroll))
         };
+        DropList {
+            tabs: DropTabs::new(faction, self.factions.len()),
+            owners,
+            scroll,
+        }
+    }
+
+    fn scroll_offset(&mut self) -> &mut f32 {
+        self.owner_scroll.as_mut().unwrap_or(&mut self.unit_scroll)
     }
 }
 
@@ -582,7 +644,9 @@ enum Control {
     DropFaction(usize),
     DropFactionPage(bool),
     DropCategory(ObjectCategory),
-    DropPage(bool),
+    DropOwnerMenu,
+    DropOwner(DropOwner),
+    DropScroll,
     DropUnit(usize),
     Dropdown(Dropdown),
     Switch(Dropdown),
@@ -599,22 +663,59 @@ struct ActionState {
     borrowed: usize,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
-struct DropPage {
-    tabs: DropTabs,
-    units: usize,
-    page: usize,
-    pages: usize,
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ScrollRows {
+    total: usize,
+    first: usize,
 }
 
-impl DropPage {
-    fn can_turn(self, forward: bool) -> bool {
-        if forward {
-            self.page + 1 < self.pages
-        } else {
-            self.page > 0
+impl ScrollRows {
+    fn new(total: usize, offset: f32) -> Self {
+        Self {
+            total,
+            first: (offset.round() as usize).min(total.saturating_sub(DROP_VISIBLE_ROWS)),
         }
     }
+
+    fn max_offset(self) -> usize {
+        self.total.saturating_sub(DROP_VISIBLE_ROWS)
+    }
+
+    fn visible(self) -> std::ops::Range<usize> {
+        self.first..(self.first + DROP_VISIBLE_ROWS).min(self.total)
+    }
+
+    fn thumb(self) -> Option<[i32; 4]> {
+        let max = self.max_offset();
+        if max == 0 {
+            return None;
+        }
+        let [x, y, w, h] = drop_track();
+        let height = (h as usize * DROP_VISIBLE_ROWS / self.total).max(14) as i32;
+        let offset = (h - height) as usize * self.first / max;
+        Some([x + 2, y + offset as i32, w - 4, height])
+    }
+
+    fn dragged_offset(self, y: i32, grab: i32) -> Option<f32> {
+        let [_, _, _, height] = self.thumb()?;
+        let [_, top, _, track_height] = drop_track();
+        let travel = track_height - height;
+        let relative = (y - top - grab).clamp(0, travel);
+        Some(self.max_offset() as f32 * relative as f32 / travel as f32)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct DropList {
+    tabs: DropTabs,
+    owners: Option<DropOwners>,
+    scroll: ScrollRows,
+}
+
+#[derive(Clone, Copy)]
+enum Submenu {
+    PlayerFilter(Dropdown),
+    Drop(DropList),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -628,7 +729,7 @@ struct Layout {
     strip_height: i32,
     card_heights: [i32; STRIP_PLAYERS],
     actions: Option<ActionState>,
-    drop_page: Option<DropPage>,
+    drop_list: Option<DropList>,
     drop_armed: bool,
     dropdown: Option<Dropdown>,
     dropdown_offset: usize,
@@ -643,13 +744,22 @@ impl Layout {
         count: usize,
         intel_offset: Option<usize>,
         actions: Option<ActionState>,
-        dropdown: Option<Dropdown>,
+        submenu: Option<Submenu>,
     ) -> Option<Self> {
+        let dropdown = match submenu {
+            Some(Submenu::PlayerFilter(filter)) if open => Some(filter),
+            _ => None,
+        };
+        let drop_list = match submenu {
+            Some(Submenu::Drop(list)) if open && actions.is_some() => Some(list),
+            _ => None,
+        };
         let [x, y, w, h] = tactical;
         let available_height = h.saturating_sub(16) as f32;
         let menu_height = match (open, actions) {
             (false, _) => TITLE,
-            (true, Some(actions)) => (ACTION_HEIGHT + loan_height(actions)).max(DROP_HEIGHT),
+            (true, Some(_)) if drop_list.is_some() => DROP_HEIGHT,
+            (true, Some(actions)) => ACTION_HEIGHT + loan_height(actions),
             (true, None) => DISPLAY_HEIGHT,
         };
         let filter_space = if open && dropdown.is_some() && count > 0 {
@@ -680,7 +790,7 @@ impl Layout {
             strip_height: STRIP_HEIGHT,
             card_heights: [0; STRIP_PLAYERS],
             actions,
-            drop_page: None,
+            drop_list,
             drop_armed: false,
             dropdown,
             dropdown_offset: 0,
@@ -699,7 +809,7 @@ impl Layout {
     }
 
     fn fit_house_rows(&mut self, viewport_bottom: u32, rows: usize, offset: usize) {
-        if !self.open || self.drop_page.is_some() || self.dropdown.is_none() {
+        if !self.open || self.drop_list.is_some() || self.dropdown.is_none() {
             return;
         }
         let available = ((viewport_bottom as f32 - 8.0 - self.origin[1]) / self.scale) as i32
@@ -729,9 +839,12 @@ impl Layout {
         }
     }
 
+    fn local_point(self, point: [f32; 2]) -> [i32; 2] {
+        [0, 1].map(|axis| ((point[axis] - self.origin[axis]) / self.scale).floor() as i32)
+    }
+
     fn hit(self, point: [f32; 2], rows: &[PlayerRow]) -> Option<Control> {
-        let [x, y] =
-            [0, 1].map(|axis| ((point[axis] - self.origin[axis]) / self.scale).floor() as i32);
+        let [x, y] = self.local_point(point);
         let point = [x, y];
         if self.intel && x >= 0 && x < self.strip_width && (-self.strip_height..0).contains(&y) {
             let width = (self.strip_width / STRIP_PLAYERS as i32).max(1);
@@ -744,8 +857,8 @@ impl Layout {
         if !self.open {
             return inside([0, 0, COLLAPSED_WIDTH, TITLE], point).then_some(Control::Open);
         }
-        if let Some(drop) = self.drop_page {
-            return drop_hit(drop, point);
+        if let Some(drop) = self.drop_list {
+            return drop_hit(drop, point, rows);
         }
         if !inside(
             [0, 0, WIDTH, self.base_menu_height() + self.filters_height()],
@@ -857,34 +970,41 @@ fn drop_tab(y: i32, width: i32, index: usize) -> [i32; 4] {
     [PAD + index as i32 * width, y, width - 2, CONTROL_HEIGHT]
 }
 
-fn drop_unit(index: usize) -> [i32; 4] {
-    let x = [LEFT, RIGHT][index % 2];
-    let y = DROP_LIST_TOP + (index / 2) as i32 * DROP_LIST_ROW;
-    [x, y, COLUMN, DROP_LIST_ROW - 1]
+fn drop_row(index: usize) -> [i32; 4] {
+    let y = DROP_LIST_TOP + index as i32 * DROP_LIST_ROW;
+    [PAD, y, DROP_LIST_WIDTH, DROP_LIST_ROW - 1]
+}
+
+fn drop_track() -> [i32; 4] {
+    [
+        PAD + DROP_LIST_WIDTH + 4,
+        DROP_LIST_TOP,
+        11,
+        DROP_VISIBLE_ROWS as i32 * DROP_LIST_ROW - 1,
+    ]
+}
+
+fn drop_owner_button() -> [i32; 4] {
+    [PAD, DROP_OWNER_Y, WIDTH - 2 * PAD, CONTROL_HEIGHT]
 }
 
 fn faction_page(forward: bool) -> [i32; 4] {
     [WIDTH - PAD - if forward { 24 } else { 52 }, 4, 24, 24]
 }
 
-fn unit_page(forward: bool) -> [i32; 4] {
-    let x = WIDTH / 2 + if forward { 32 } else { -64 };
-    [x, DROP_FOOTER, 32, 23]
-}
-
-fn drop_hit(drop: DropPage, point: [i32; 2]) -> Option<Control> {
+fn drop_hit(drop: DropList, point: [i32; 2], rows: &[PlayerRow]) -> Option<Control> {
     if !inside([0, 0, WIDTH, DROP_HEIGHT], point) {
         return None;
     }
     if inside([0, 0, 36, TITLE], point) {
         return Some(Control::CloseDropPicker);
     }
+    if inside(drop_owner_button(), point) {
+        return Some(Control::DropOwnerMenu);
+    }
     for forward in [false, true] {
         if drop.tabs.next(forward).is_some() && inside(faction_page(forward), point) {
             return Some(Control::DropFactionPage(forward));
-        }
-        if drop.can_turn(forward) && inside(unit_page(forward), point) {
-            return Some(Control::DropPage(forward));
         }
     }
     for (column, index) in drop.tabs.visible().enumerate() {
@@ -897,9 +1017,16 @@ fn drop_hit(drop: DropPage, point: [i32; 2]) -> Option<Control> {
             return Some(Control::DropCategory(category));
         }
     }
-    for index in 0..drop.units {
-        if inside(drop_unit(index), point) {
-            return Some(Control::DropUnit(index));
+    if drop.scroll.max_offset() > 0 && inside(drop_track(), point) {
+        return Some(Control::DropScroll);
+    }
+    for (row, index) in drop.scroll.visible().enumerate() {
+        if inside(drop_row(row), point) {
+            return if let Some(owners) = drop.owners {
+                owners.choices(rows).nth(index).map(Control::DropOwner)
+            } else {
+                Some(Control::DropUnit(index))
+            };
         }
     }
     Some(Control::Background)
@@ -978,7 +1105,11 @@ fn layout_for(
         assistant.rows.len(),
         assistant.intel_open.then_some(assistant.intel_offset),
         action_state(matched),
-        assistant.dropdown,
+        assistant
+            .drop_picker
+            .as_ref()
+            .map(|picker| Submenu::Drop(picker.layout(assistant.drop_faction, &assistant.rows)))
+            .or_else(|| assistant.dropdown.map(Submenu::PlayerFilter)),
     )
     .map(|mut layout| {
         if layout.intel {
@@ -987,7 +1118,7 @@ fn layout_for(
             let max_height = ((clip.h as f32 - 16.0) / layout.scale) as i32
                 - if !layout.open {
                     TITLE
-                } else if assistant.drop_picker.is_some() {
+                } else if layout.drop_list.is_some() {
                     DROP_HEIGHT
                 } else {
                     layout.base_menu_height()
@@ -1014,16 +1145,6 @@ fn layout_for(
             layout.origin[1] += (layout.strip_height - STRIP_HEIGHT) as f32 * layout.scale;
         }
         layout.drop_armed = assistant.armed_drop.is_some();
-        layout.drop_page = assistant
-            .drop_picker
-            .as_ref()
-            .filter(|_| layout.open && layout.actions.is_some())
-            .map(|picker| DropPage {
-                tabs: DropTabs::new(assistant.drop_faction, picker.factions.len()),
-                units: picker.page_units().len(),
-                page: picker.page,
-                pages: picker.page_count(),
-            });
         layout.fit_house_rows(
             clip.y + clip.h,
             assistant.rows.len(),
@@ -1060,13 +1181,10 @@ pub(crate) fn pointer(state: &mut AppState, button: MouseButton, pressed: bool) 
         MouseButton::Middle => 2,
         _ => return false,
     };
-    let hit = layout(state).and_then(|(layout, _)| {
-        layout.hit(
-            cursor(state),
-            &state.match_state.match_presentation.yuri_assistant.rows,
-        )
-    });
+    let position = cursor(state);
+    let layout = layout(state).map(|(layout, _)| layout);
     let assistant = &mut state.match_state.match_presentation.yuri_assistant;
+    let hit = layout.and_then(|layout| layout.hit(position, &assistant.rows));
     if pressed {
         if button == MouseButton::Right
             && (assistant.armed_drop.is_some() || assistant.drop_picker.is_some())
@@ -1076,7 +1194,27 @@ pub(crate) fn pointer(state: &mut AppState, button: MouseButton, pressed: bool) 
             return true;
         }
         assistant.pointer[index] = hit;
+        if button == MouseButton::Left
+            && hit == Some(Control::DropScroll)
+            && let Some(layout) = layout
+            && let Some(scroll) = layout.drop_list.map(|list| list.scroll)
+            && let Some([_, top, _, height]) = scroll.thumb()
+        {
+            let y = layout.local_point(position)[1];
+            if (top..top + height).contains(&y) {
+                assistant.drop_scroll_grab = Some(y - top);
+            } else {
+                let grab = height / 2;
+                assistant.drop_scroll_grab = Some(grab);
+                if let Some(offset) = scroll.dragged_offset(y, grab) {
+                    set_drop_scroll(state, offset);
+                }
+            }
+        }
         return hit.is_some();
+    }
+    if button == MouseButton::Left {
+        assistant.drop_scroll_grab = None;
     }
     let Some(down) = assistant.pointer[index].take() else {
         return false;
@@ -1087,6 +1225,43 @@ pub(crate) fn pointer(state: &mut AppState, button: MouseButton, pressed: bool) 
     true
 }
 
+pub(crate) fn pointer_moved(state: &mut AppState) -> bool {
+    let Some(grab) = state
+        .match_state
+        .match_presentation
+        .yuri_assistant
+        .drop_scroll_grab
+    else {
+        return false;
+    };
+    if let Some((layout, _)) = layout(state)
+        && let Some(list) = layout.drop_list
+        && let Some(offset) = list
+            .scroll
+            .dragged_offset(layout.local_point(cursor(state))[1], grab)
+    {
+        set_drop_scroll(state, offset);
+        return true;
+    }
+    state
+        .match_state
+        .match_presentation
+        .yuri_assistant
+        .drop_scroll_grab = None;
+    false
+}
+
+fn set_drop_scroll(state: &mut AppState, offset: f32) {
+    let assistant = &mut state.match_state.match_presentation.yuri_assistant;
+    if let Some(picker) = assistant.drop_picker.as_mut() {
+        let current = picker.scroll_offset();
+        if *current != offset {
+            *current = offset;
+            state.platform.window.request_redraw();
+        }
+    }
+}
+
 pub(crate) fn wheel(state: &mut AppState, lines: f32) -> bool {
     let Some((layout, _)) = layout(state) else {
         return false;
@@ -1094,13 +1269,15 @@ pub(crate) fn wheel(state: &mut AppState, lines: f32) -> bool {
     let position = cursor(state);
     let assistant = &mut state.match_state.match_presentation.yuri_assistant;
     let hit = layout.hit(position, &assistant.rows);
-    if layout.drop_page.is_some() && hit.is_some_and(|hit| hit != Control::IntelCard) {
-        if lines != 0.0 {
-            if let Some(picker) = assistant.drop_picker.as_mut() {
-                picker.turn_page(lines < 0.0);
-            }
-            assistant.changed();
-            state.platform.window.request_redraw();
+    if let Some(list) = layout.drop_list
+        && hit.is_some_and(|hit| hit != Control::IntelCard)
+    {
+        if lines.is_finite()
+            && let Some(picker) = assistant.drop_picker.as_mut()
+        {
+            let max = list.scroll.max_offset() as f32;
+            let offset = (picker.scroll_offset().min(max) - lines).clamp(0.0, max);
+            set_drop_scroll(state, offset);
         }
         return true;
     }
@@ -1148,6 +1325,7 @@ pub(crate) fn cancel_pointer(matched: &mut MatchState) {
     let assistant = &mut matched.match_presentation.yuri_assistant;
     assistant.pointer = [None; 3];
     assistant.drop_pressed = false;
+    assistant.drop_scroll_grab = None;
 }
 
 pub(crate) fn assist_key(state: &mut AppState, key: KeyCode, repeat: bool) -> bool {
@@ -1207,6 +1385,7 @@ pub(crate) fn cancel_drop(state: &mut AppState) -> bool {
     let assistant = &mut state.match_state.match_presentation.yuri_assistant;
     let picker = assistant.drop_picker.take().is_some();
     let armed = assistant.armed_drop.take().is_some();
+    assistant.drop_scroll_grab = None;
     if picker || armed {
         assistant.changed();
         state.platform.window.request_redraw();
@@ -1232,11 +1411,11 @@ pub(crate) fn drop_pointer(
     if !std::mem::take(&mut assistant.drop_pressed) {
         return false;
     }
-    let Some(unit) = assistant
+    let Some((unit, owner)) = assistant
         .armed_drop
         .as_ref()
         .filter(|_| armed)
-        .map(|unit| unit.index)
+        .map(|drop| (drop.unit.index, drop.owner))
     else {
         return true;
     };
@@ -1251,7 +1430,14 @@ pub(crate) fn drop_pointer(
         return true;
     }
     let matched = &state.match_state;
-    let Some((sim, _, _)) = assist_player(matched) else {
+    let Some((sim, _, player)) = assist_player(matched) else {
+        return true;
+    };
+    let Some(runtime) = matched.sim_runtime.runtime() else {
+        return true;
+    };
+    let Some(owner) = owner.house(sim, &runtime.resources.rules, player) else {
+        cancel_drop(state);
         return true;
     };
     let cell = if minimap {
@@ -1277,19 +1463,46 @@ pub(crate) fn drop_pointer(
         )
     };
     if let Some(cell) = cell.filter(|&cell| sim.battlefield_airdrop_contains(cell)) {
-        queue_battlefield_assist(state, [BattlefieldAssistAction::AirDrop { unit, cell }]);
+        let action = if owner == player {
+            BattlefieldAssistAction::AirDrop { unit, cell }
+        } else if let Some(recipient) = sim
+            .houses()
+            .index_of(owner)
+            .and_then(|index| u32::try_from(index).ok())
+        {
+            BattlefieldAssistAction::AirDropFor {
+                unit,
+                cell,
+                recipient,
+            }
+        } else {
+            return true;
+        };
+        queue_battlefield_assist(state, [action]);
     }
     true
 }
 
 fn open_drop_picker(state: &mut AppState, faction_index: usize, category: ObjectCategory) {
-    if assist_player(&state.match_state).is_none() {
+    let Some((sim, _, player)) = assist_player(&state.match_state) else {
         return;
-    }
+    };
     let Some(runtime) = state.match_state.sim_runtime.runtime() else {
         return;
     };
     let rules = &runtime.resources.rules;
+    let assistant = &state.match_state.match_presentation.yuri_assistant;
+    let owner = assistant
+        .drop_picker
+        .as_ref()
+        .map(|picker| picker.owner)
+        .or_else(|| assistant.armed_drop.as_ref().map(|drop| drop.owner))
+        .filter(|owner| owner.house(sim, rules, player).is_some())
+        .unwrap_or_default();
+    let owners = DropOwners {
+        player,
+        neutral: sim.battlefield_airdrop_neutral(rules).is_some(),
+    };
     let countries = DropFaction::countries(rules);
     let factions = DropFaction::tabs(rules, &countries);
     let faction_index = faction_index.min(factions.len() - 1);
@@ -1311,13 +1524,17 @@ fn open_drop_picker(state: &mut AppState, faction_index: usize, category: Object
     let assistant = &mut state.match_state.match_presentation.yuri_assistant;
     assistant.dropdown = None;
     assistant.armed_drop = None;
+    assistant.drop_scroll_grab = None;
     assistant.drop_faction = faction_index;
     assistant.drop_category = Some(category);
     assistant.drop_picker = Some(DropPicker {
         factions,
         category,
         units,
-        page: 0,
+        unit_scroll: 0.0,
+        owner,
+        owners,
+        owner_scroll: None,
     });
     assistant.changed();
 }
@@ -1325,7 +1542,7 @@ fn open_drop_picker(state: &mut AppState, faction_index: usize, category: Object
 fn activate(state: &mut AppState, control: Control) {
     let assistant = &mut state.match_state.match_presentation.yuri_assistant;
     match control {
-        Control::Background | Control::IntelCard => return,
+        Control::Background | Control::IntelCard | Control::DropScroll => return,
         Control::Open => {
             assistant.set_open(!assistant.open);
             capture(state);
@@ -1370,19 +1587,30 @@ fn activate(state: &mut AppState, control: Control) {
         Control::CancelDrop => {
             cancel_drop(state);
         }
-        Control::DropPage(forward) => {
+        Control::DropOwnerMenu => {
             if let Some(picker) = assistant.drop_picker.as_mut() {
-                picker.turn_page(forward);
+                picker.owner_scroll = if picker.owner_scroll.is_some() {
+                    None
+                } else {
+                    Some(0.0)
+                };
+            }
+        }
+        Control::DropOwner(owner) => {
+            if let Some(picker) = assistant.drop_picker.as_mut() {
+                picker.owner = owner;
+                picker.owner_scroll = None;
                 assistant.changed();
             }
         }
         Control::DropUnit(index) => {
-            if let Some(unit) = assistant
-                .drop_picker
-                .as_ref()
-                .and_then(|picker| picker.units.get(picker.page * DROP_PAGE_SIZE + index))
+            if let Some(picker) = assistant.drop_picker.as_ref()
+                && let Some(unit) = picker.units.get(index)
             {
-                assistant.armed_drop = Some(unit.clone());
+                assistant.armed_drop = Some(ArmedDrop {
+                    unit: unit.clone(),
+                    owner: picker.owner,
+                });
                 assistant.drop_picker = None;
             }
         }
@@ -1708,7 +1936,7 @@ fn panel_instances(
         chevron(&mut rect, [COLLAPSED_WIDTH - 15, 15], [0, 1], ACCENT);
     } else if let (Some(picker), Some(drop), Some(runtime)) = (
         assistant.drop_picker.as_ref(),
-        layout.drop_page,
+        layout.drop_list,
         host.runtime(),
     ) {
         panel_surface(&mut rect, WIDTH, DROP_HEIGHT);
@@ -1721,9 +1949,29 @@ fn panel_instances(
         );
         for forward in [false, true] {
             if drop.tabs.next(forward).is_some() {
-                arrow_button(&mut rect, faction_page(forward), forward, true);
+                arrow_button(&mut rect, faction_page(forward), forward);
             }
         }
+        let bounds = drop_owner_button();
+        rect(
+            bounds,
+            if drop.owners.is_some() {
+                ACTIVE_FILL
+            } else {
+                CONTROL_FILL
+            },
+            0.95,
+        );
+        let owner =
+            tr("VERA:YuriDropOwner").replace("{owner}", &picker.owner.name(&assistant.rows));
+        let [x, y, w, h] = bounds;
+        label(&owner, [x + 7, y, w - 32, h], ACCENT, false);
+        chevron(
+            &mut rect,
+            [x + w - 14, y + h / 2],
+            [0, if drop.owners.is_some() { -1 } else { 1 }],
+            ACCENT,
+        );
         for (column, index) in drop.tabs.visible().enumerate() {
             let bounds = drop_tab(DROP_FACTION_Y, DROP_FACTION_WIDTH, column);
             let selected = assistant.drop_faction == index;
@@ -1747,41 +1995,58 @@ fn panel_instances(
                 true,
             );
         }
-        for (index, unit) in picker.page_units().iter().enumerate() {
-            let bounds = drop_unit(index);
-            rect(bounds, CONTROL_FILL, 0.85);
-            let [x, y, w, h] = inset(bounds, 7);
-            if unit.name == unit.id {
-                label(&unit.id, [x, y, w, h], TEXT, false);
-            } else {
-                let id_width = (font.text_width(&unit.id) as i32).min(61);
-                label(&unit.name, [x, y, w - id_width - 7, h], TEXT, false);
-                label(&unit.id, [x + w - id_width, y, id_width, h], SUBTLE, true);
-            }
-        }
-        if drop.units == 0 {
-            label(
-                &tr("VERA:YuriDropEmpty"),
-                [PAD, DROP_LIST_TOP, WIDTH - 2 * PAD, 105],
-                SUBTLE,
-                true,
-            );
-        }
-        if drop.pages > 1 {
-            for forward in [false, true] {
-                arrow_button(
-                    &mut rect,
-                    unit_page(forward),
-                    forward,
-                    drop.can_turn(forward),
+        if let Some(owners) = drop.owners {
+            for (row, owner) in owners
+                .choices(&assistant.rows)
+                .skip(drop.scroll.first)
+                .take(DROP_VISIBLE_ROWS)
+                .enumerate()
+            {
+                let bounds = drop_row(row);
+                let selected = picker.owner == owner;
+                rect(
+                    bounds,
+                    if selected { ACTIVE_FILL } else { CONTROL_FILL },
+                    0.9,
+                );
+                label(
+                    &owner.name(&assistant.rows),
+                    inset(bounds, 7),
+                    if selected { ACCENT } else { TEXT },
+                    false,
                 );
             }
-            label(
-                &format!("{} / {}", drop.page + 1, drop.pages),
-                [WIDTH / 2 - 32, DROP_FOOTER, 64, 23],
-                SUBTLE,
-                true,
-            );
+        } else {
+            for (row, index) in drop.scroll.visible().enumerate() {
+                let unit = &picker.units[index];
+                let bounds = drop_row(row);
+                rect(bounds, CONTROL_FILL, 0.85);
+                let [x, y, w, h] = inset(bounds, 7);
+                if unit.name == unit.id {
+                    label(&unit.id, [x, y, w, h], TEXT, false);
+                } else {
+                    let id_width = (font.text_width(&unit.id) as i32).min(80);
+                    label(&unit.name, [x, y, w - id_width - 9, h], TEXT, false);
+                    label(&unit.id, [x + w - id_width, y, id_width, h], SUBTLE, true);
+                }
+            }
+            if picker.units.is_empty() {
+                label(
+                    &tr("VERA:YuriDropEmpty"),
+                    [
+                        PAD,
+                        DROP_LIST_TOP,
+                        DROP_LIST_WIDTH,
+                        DROP_LIST_ROW * DROP_VISIBLE_ROWS as i32,
+                    ],
+                    SUBTLE,
+                    true,
+                );
+            }
+        }
+        if let Some(thumb) = drop.scroll.thumb() {
+            rect(drop_track(), CONTROL_FILL, 0.95);
+            rect(thumb, ACCENT, 0.8);
         }
     } else {
         panel_surface(
@@ -1954,10 +2219,12 @@ fn panel_instances(
             }
 
             let [x, y, w, h] = layout.air_drop();
-            if let Some(unit) = &assistant.armed_drop {
+            if let Some(drop) = &assistant.armed_drop {
                 let main = [x, y, w - DROP_CANCEL_WIDTH - 1, h];
                 rect(main, ACTIVE_FILL, 1.0);
-                let status = tr("VERA:YuriDropArmed").replace("{unit}", &unit.name);
+                let status = tr("VERA:YuriDropArmed")
+                    .replace("{owner}", &drop.owner.name(&assistant.rows))
+                    .replace("{unit}", &drop.unit.name);
                 label(&status, inset(main, 8), ACCENT, false);
                 let cancel = [x + w - DROP_CANCEL_WIDTH, y, DROP_CANCEL_WIDTH, h];
                 rect(cancel, CONTROL_FILL, 1.0);
@@ -2021,14 +2288,13 @@ fn arrow_button(
     rect: &mut impl FnMut([i32; 4], [f32; 3], f32),
     [x, y, w, h]: [i32; 4],
     forward: bool,
-    enabled: bool,
 ) {
-    rect([x, y, w, h], CONTROL_FILL, if enabled { 1.0 } else { 0.5 });
+    rect([x, y, w, h], CONTROL_FILL, 1.0);
     chevron(
         rect,
         [x + w / 2 - 1, y + h / 2 - 1],
         [if forward { 1 } else { -1 }, 0],
-        if enabled { TEXT } else { DISABLED },
+        TEXT,
     );
 }
 
@@ -2213,7 +2479,12 @@ mod tests {
     }
 
     #[test]
-    fn drop_picker_keeps_unit_cells_and_paging_inside_the_panel() {
+    fn drop_picker_scrolls_ten_rows_and_does_not_hit_hidden_units() {
+        let list = |total, offset| DropList {
+            tabs: DropTabs::new(0, 6),
+            owners: None,
+            scroll: ScrollRows::new(total, offset),
+        };
         let mut layout = Layout::new(
             [0, 0, 640, 360],
             1.5,
@@ -2221,54 +2492,89 @@ mod tests {
             0,
             None,
             Some(player_actions(0)),
-            None,
+            Some(Submenu::Drop(list(23, 0.0))),
         )
         .unwrap();
-        assert_eq!(hit_at(layout, 18.0, 203.0), Some(Control::OpenDropPicker));
-        assert_eq!(hit_at(layout, 356.0, 203.0), Some(Control::OpenDropPicker));
-        layout.drop_armed = true;
-        assert_eq!(hit_at(layout, 356.0, 203.0), Some(Control::CancelDrop));
-
-        layout.drop_page = Some(DropPage {
-            tabs: DropTabs::new(0, 6),
-            units: 10,
-            page: 0,
-            pages: 2,
-        });
-        assert_eq!(hit_at(layout, 288.0, 43.0), Some(Control::DropFaction(3)));
+        assert!(layout.raster().point([0.0, DROP_HEIGHT as f32])[1] < 360.0);
+        assert_eq!(hit_at(layout, 18.0, 12.0), Some(Control::CloseDropPicker));
+        assert_eq!(hit_at(layout, 288.0, 73.0), Some(Control::DropFaction(3)));
         assert_eq!(
             hit_at(layout, 356.0, 12.0),
             Some(Control::DropFactionPage(true))
         );
-        assert_eq!(hit_at(layout, 329.0, 12.0), Some(Control::Background));
-        assert_eq!(hit_at(layout, 18.0, 12.0), Some(Control::CloseDropPicker));
-        assert_eq!(hit_at(layout, 230.0, 184.0), Some(Control::DropUnit(9)));
-        assert_eq!(hit_at(layout, 238.0, 216.0), Some(Control::DropPage(true)));
-        assert_eq!(hit_at(layout, 141.0, 216.0), Some(Control::Background));
-
-        layout.drop_page = Some(DropPage {
-            tabs: DropTabs::new(4, 6),
-            units: 1,
-            page: 1,
-            pages: 2,
-        });
-        assert_eq!(hit_at(layout, 112.0, 43.0), Some(Control::DropFaction(5)));
-        assert_eq!(hit_at(layout, 288.0, 43.0), Some(Control::Background));
         assert_eq!(
-            hit_at(layout, 329.0, 12.0),
-            Some(Control::DropFactionPage(false))
-        );
-        assert_eq!(hit_at(layout, 356.0, 12.0), Some(Control::Background));
-        assert_eq!(
-            hit_at(layout, 280.0, 71.0),
+            hit_at(layout, 280.0, 99.0),
             Some(Control::DropCategory(ObjectCategory::Aircraft))
         );
-        assert_eq!(hit_at(layout, 180.0, 97.0), Some(Control::DropUnit(0)));
-        assert_eq!(hit_at(layout, 192.0, 97.0), Some(Control::Background));
-        assert_eq!(hit_at(layout, 220.0, 97.0), Some(Control::Background));
-        assert_eq!(hit_at(layout, 141.0, 216.0), Some(Control::DropPage(false)));
-        assert_eq!(hit_at(layout, 238.0, 216.0), Some(Control::Background));
-        assert_eq!(hit_at(layout, 238.0, 235.0), None);
+        assert_eq!(hit_at(layout, 18.0, 47.0), Some(Control::DropOwnerMenu));
+        assert_eq!(hit_at(layout, 230.0, 126.0), Some(Control::DropUnit(0)));
+        assert_eq!(hit_at(layout, 230.0, 306.0), Some(Control::DropUnit(9)));
+        assert_eq!(hit_at(layout, 230.0, 322.0), Some(Control::Background));
+        assert_eq!(hit_at(layout, 366.0, 126.0), Some(Control::DropScroll));
+
+        layout.drop_list = Some(list(23, 1.0));
+        assert_eq!(hit_at(layout, 230.0, 126.0), Some(Control::DropUnit(1)));
+        assert_eq!(hit_at(layout, 230.0, 306.0), Some(Control::DropUnit(10)));
+        let scroll = list(23, 1.0).scroll;
+        let height = scroll.thumb().unwrap()[3];
+        assert_eq!(scroll.dragged_offset(i32::MIN / 2, height / 2), Some(0.0));
+        let bottom = scroll.dragged_offset(400, height / 2).unwrap();
+        layout.drop_list = Some(list(23, bottom));
+        assert_eq!(hit_at(layout, 230.0, 126.0), Some(Control::DropUnit(13)));
+        assert_eq!(hit_at(layout, 230.0, 306.0), Some(Control::DropUnit(22)));
+
+        layout.drop_list = Some(list(10, 50.0));
+        assert_eq!(hit_at(layout, 230.0, 126.0), Some(Control::DropUnit(0)));
+        assert_eq!(hit_at(layout, 366.0, 126.0), Some(Control::Background));
+        layout.drop_list = Some(list(1, 0.0));
+        assert_eq!(hit_at(layout, 230.0, 146.0), Some(Control::Background));
+    }
+
+    fn player_row(index: u32) -> PlayerRow {
+        PlayerRow {
+            id: InternedId::from_index(index),
+            name: format!("Player {index}"),
+            team: None,
+            affiliation: String::new(),
+            color: [0; 3],
+            credits: 0,
+            power: 0,
+            miners: 0,
+            production: String::new(),
+        }
+    }
+
+    #[test]
+    fn drop_owners_list_self_once_and_can_scroll_to_other_players() {
+        let players: Vec<_> = (1..=12).map(player_row).collect();
+        let owners = DropOwners {
+            player: players[2].id,
+            neutral: true,
+        };
+        let choices = owners.choices(&players).collect::<Vec<_>>();
+        assert_eq!(
+            choices[..3],
+            [
+                DropOwner::Player,
+                DropOwner::Neutral,
+                DropOwner::House(players[0].id)
+            ]
+        );
+        assert!(!choices.contains(&DropOwner::House(players[2].id)));
+
+        let list = DropList {
+            tabs: DropTabs::new(0, 4),
+            owners: Some(owners),
+            scroll: ScrollRows::new(choices.len(), 100.0),
+        };
+        assert_eq!(
+            drop_hit(list, [18, 306], &players),
+            Some(Control::DropOwner(DropOwner::House(players[11].id)))
+        );
+        assert_eq!(
+            drop_hit(list, [18, 326], &players),
+            Some(Control::Background)
+        );
     }
 
     #[test]
@@ -2308,7 +2614,7 @@ mod tests {
             12,
             None,
             Some(player_actions(1)),
-            Some(Dropdown::Markers),
+            Some(Submenu::PlayerFilter(Dropdown::Markers)),
         )
         .unwrap();
         layout.fit_house_rows(240, 12, 20);
@@ -2320,19 +2626,7 @@ mod tests {
 
     #[test]
     fn dropdown_targets_the_scrolled_player() {
-        let players: Vec<_> = (1..=12)
-            .map(|id| PlayerRow {
-                id: InternedId::from_index(id),
-                name: String::new(),
-                team: None,
-                affiliation: String::new(),
-                color: [0; 3],
-                credits: 0,
-                power: 0,
-                miners: 0,
-                production: String::new(),
-            })
-            .collect();
+        let players: Vec<_> = (1..=12).map(player_row).collect();
         let mut layout = Layout::new(
             [100, 60, 880, 540],
             1.0,
@@ -2340,7 +2634,7 @@ mod tests {
             players.len(),
             Some(3),
             Some(player_actions(1)),
-            Some(Dropdown::Markers),
+            Some(Submenu::PlayerFilter(Dropdown::Markers)),
         )
         .unwrap();
         layout.dropdown_offset = 3;

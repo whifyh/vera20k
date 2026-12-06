@@ -2058,6 +2058,9 @@ pub(crate) fn handle_cursor_moved_in_game(state: &mut AppState) {
         }
         Some(ModalPage::ShellError | ModalPage::ShellMessageBox) | None => {}
     }
+    if crate::app::presentation::yuri_assistant::pointer_moved(state) {
+        return;
+    }
     // The chrome's hover and its held button's pushed look follow the
     // cursor (G7, G22 rows 2/3), the layout edit mode included.
     if !state.match_state.paused() {
