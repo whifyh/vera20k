@@ -593,6 +593,7 @@ fn a_berserk_object_calms_down_when_its_time_runs_out() {
                 sim.map.overlay_grid.as_ref(),
                 1,
                 &rules,
+                false,
             );
             sim.apply_call_follow_ups_for_test(&rules);
             let actor = sim.substrate.entities.get(1).unwrap();

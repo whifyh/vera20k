@@ -444,6 +444,7 @@ impl Simulation {
             // VERA: a Wasm module `Defeat` decision may veto this check
             // (RFC 0001 6f, `sim::ext_modules::decide`).
             if defeat_gate
+                && !self.has_neutralized_attacker_from(owner)
                 && house_holds_nothing(
                     &self.substrate.entities,
                     &self.interner,

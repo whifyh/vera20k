@@ -604,6 +604,9 @@ impl BattlefieldAssistRecord {
                     &payload,
                 );
             }
+            SetProtectionEffect { effect, enabled } => {
+                (15, (effect as u64) * 2 + u64::from(enabled))
+            }
             SetProtectionResponse(response) => {
                 use crate::sim::world::ProtectionResponse::*;
                 (
@@ -682,6 +685,17 @@ impl BattlefieldAssistRecord {
                 unit: value as u32,
                 cell: ((value >> 32) as u16, (value >> 48) as u16),
             }),
+            15 if value < 6 => {
+                use crate::sim::world::ProtectionEffect::*;
+                Some(SetProtectionEffect {
+                    effect: match value / 2 {
+                        0 => Berserk,
+                        1 => Retreat,
+                        _ => Neutralize,
+                    },
+                    enabled: value % 2 != 0,
+                })
+            }
             8 => {
                 use crate::sim::world::ProtectionResponse::*;
                 Some(SetProtectionResponse(match value {

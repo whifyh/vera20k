@@ -113,7 +113,8 @@ pub fn traced_snapshot_layout() -> u32 {
 
 const SNAPSHOT_PRODUCT_MAGIC: [u8; 8] = *b"VERA20K\0";
 const BATTLEFIELD_ASSIST_TRAILER: &[u8] = b"VERA20K Battlefield Assist\x01";
-const BATTLEFIELD_PROTECTION_TRAILER: &[u8] = b"VERA20K Player Protection\x01";
+const LEGACY_BATTLEFIELD_PROTECTION_TRAILER: &[u8] = b"VERA20K Player Protection\x01";
+const BATTLEFIELD_PROTECTION_TRAILER: &[u8] = b"VERA20K Player Protection\x02";
 const BATTLEFIELD_UNLIMITED_SUPERS_TRAILER: &[u8] = b"VERA20K Unlimited Supers\x01";
 const BATTLEFIELD_AIR_SUPPORT_TRAILER: &[u8] = b"VERA20K Battlefield Air Support\x01";
 const BATTLEFIELD_ASSIST_ATTACK_TRAILER: &[u8] = b"VERA20K Battlefield Assist Attack\x01";
@@ -1307,7 +1308,13 @@ impl GameSnapshot {
             snapshot.sim.restore_battlefield_assist(assist);
             trailing = remainder;
         }
-        if let Some(data) = trailing.strip_prefix(BATTLEFIELD_PROTECTION_TRAILER) {
+        if let Some(data) = trailing.strip_prefix(LEGACY_BATTLEFIELD_PROTECTION_TRAILER) {
+            let (protection, remainder) = save_codec::deserialize_with_remainder(data)?;
+            snapshot
+                .sim
+                .restore_legacy_battlefield_protection(protection);
+            trailing = remainder;
+        } else if let Some(data) = trailing.strip_prefix(BATTLEFIELD_PROTECTION_TRAILER) {
             let (protection, remainder) = save_codec::deserialize_with_remainder(data)?;
             snapshot.sim.restore_battlefield_protection(protection);
             trailing = remainder;

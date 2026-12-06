@@ -51,13 +51,23 @@ type and show as many entries as fit. Scroll over a card to see more players.
 
 - **Player Protection** starts off. Turn it on to intercept attacks targeting
   your units or buildings, including hostile capture, infiltration and
-  sabotage orders. **Stop**, the default response, applies the same
-  command as the S key. **Berserk** briefly puts the attacker into the
-  Chaos Drone's berserk state. **Retreat** issues a Move order to a cell near
-  one of the attacker's own surviving buildings. If it has no usable base
-  destination, it stops instead. When a passenger fires from an open-topped
-  transport, the transport takes the response once for that frame, and the
-  passengers' attacks on your house are intercepted.
+  sabotage orders. Check any combination of **Berserk**, **Retreat**, and
+  **Neutral**. Retreat is checked by default. Clearing all three checkboxes
+  suspends interception.
+  - **Berserk** briefly applies the Chaos Drone's berserk state.
+  - **Retreat** sends the attacker near one of its house's surviving buildings.
+    If it has no usable destination, it stops. With Berserk checked, the
+    attacker goes berserk and keeps its retreat order.
+  - **Neutral** stops the current attack and temporarily moves the attacker
+    to the neutral house. The purple hourglass disappears when it returns
+    to its original house after ten game seconds. Saving preserves the timer.
+    With Retreat checked, it heads toward its original house's base.
+    An attacker with an active mind-control link keeps that link and its
+    current allegiance. Its attack is still intercepted.
+
+  When a passenger fires from an open-topped transport, the transport takes
+  the selected effects once for that frame. The passengers' attacks on your
+  house are intercepted.
 
 - **Air-Drop Units** groups infantry, vehicles and ships, and aircraft by the
   sides defined in the active rules. Civilians, animals, and units without an

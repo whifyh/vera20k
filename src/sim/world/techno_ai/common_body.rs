@@ -793,6 +793,7 @@ pub(super) fn techno_common_steps(
     // A queued voice probes its handle only when this actor really reaches
     // this slot; recording final Logic membership would lose early exits.
     record_unit_voice_visit(&sim.unit_voice_visit_interest, &mut sim.sound_events, id);
+    let keep_retreating = sim.expire_protection_berserk_retreat(id);
     berserk_step(
         &mut sim.substrate.entities,
         &mut sim.substrate.call_follow_ups,
@@ -806,6 +807,7 @@ pub(super) fn techno_common_steps(
         sim.map.overlay_grid.as_ref(),
         id,
         rules,
+        keep_retreating,
     );
     sim.apply_call_follow_ups(rules, effects);
     // A quiet unit holds its rank, drains nothing and is not drained, does
@@ -1058,6 +1060,7 @@ pub(super) fn berserk_step(
     overlays: Option<&OverlayGrid>,
     id: u64,
     rules: &RuleSet,
+    keep_retreating: bool,
 ) {
     let Some(entity) = entities.get_mut_if(id, |entity| entity.berserk.is_active()) else {
         return;
@@ -1082,6 +1085,9 @@ pub(super) fn berserk_step(
         rules,
         false,
     );
+    if keep_retreating {
+        return;
+    }
     let mission = if houses.get(&owner).is_some_and(|house| house.is_human()) {
         MissionType::Guard
     } else {

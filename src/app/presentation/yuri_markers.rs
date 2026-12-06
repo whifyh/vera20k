@@ -30,6 +30,7 @@ const NAME_WIDTH: u32 = 96;
 #[derive(Clone, Copy)]
 enum StatusBadge {
     Borrowed,
+    Neutralized,
     MigTarget,
 }
 
@@ -49,6 +50,17 @@ impl StatusBadge {
                     [1.0, 3.0, 2.0, 1.0],
                     [6.0, 3.0, 2.0, 1.0],
                     [4.0, 3.0, 1.0, 1.0],
+                ],
+            },
+            Self::Neutralized => BadgeStyle {
+                color: [0.83, 0.76, 1.0],
+                // Hourglass: the neutral allegiance expires.
+                strokes: &[
+                    [2.0, 1.0, 5.0, 1.0],
+                    [3.0, 2.0, 3.0, 1.0],
+                    [4.0, 3.0, 1.0, 2.0],
+                    [3.0, 5.0, 3.0, 1.0],
+                    [2.0, 6.0, 5.0, 1.0],
                 ],
             },
             Self::Borrowed => BadgeStyle {
@@ -189,8 +201,9 @@ pub(crate) fn build(
     let sim = &runtime.simulation;
     let player_markers = assistant.markers_active();
     let borrowed_markers = sim.battlefield_assist_has_loans();
+    let neutralized_markers = sim.battlefield_assist_has_neutralized();
     let mig_markers = sim.battlefield_mig_has_targets();
-    if !player_markers && !borrowed_markers && !mig_markers {
+    if !player_markers && !borrowed_markers && !neutralized_markers && !mig_markers {
         return;
     }
     let Some(frame) = host.frame() else {
@@ -235,8 +248,9 @@ pub(crate) fn build(
         let owner = entity.owner();
         let marks_house = player_markers && drawn < MAX_MARKERS && assistant.marks(owner);
         let borrowed = borrowed_markers && sim.battlefield_assist_is_borrowed(member.id, owner);
+        let neutralized = neutralized_markers && sim.battlefield_assist_is_neutralized(member.id);
         let mig_target = mig_markers && sim.battlefield_mig_is_target(member.id);
-        if (!marks_house && !borrowed && !mig_target) || !marker_admits(entity) {
+        if (!marks_house && !borrowed && !neutralized && !mig_target) || !marker_admits(entity) {
             continue;
         }
         // The stock draw plan also contains sprites that the A plane blacks out.
@@ -257,6 +271,7 @@ pub(crate) fn build(
             outline,
             [
                 borrowed.then_some(StatusBadge::Borrowed),
+                neutralized.then_some(StatusBadge::Neutralized),
                 mig_target.then_some(StatusBadge::MigTarget),
             ]
             .into_iter()
@@ -294,7 +309,7 @@ pub(crate) fn build(
             named += 1;
         }
         drawn += 1;
-        if drawn == MAX_MARKERS && !borrowed_markers && !mig_markers {
+        if drawn == MAX_MARKERS && !borrowed_markers && !neutralized_markers && !mig_markers {
             break;
         }
     }

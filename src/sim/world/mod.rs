@@ -27,7 +27,9 @@
 pub(crate) mod authored_load_host;
 mod battlefield_assist;
 pub(crate) use battlefield_assist::BattlefieldAssist;
-pub use battlefield_assist::{BattlefieldAssistAction, PlayerProtection, ProtectionResponse};
+pub use battlefield_assist::{
+    BattlefieldAssistAction, PlayerProtection, ProtectionEffect, ProtectionResponse,
+};
 mod bounce_terrain;
 pub mod bridge_orchestrator;
 #[cfg(any(test, feature = "test-support"))]
@@ -870,9 +872,9 @@ pub(crate) use techno_ai::greatest_threat_represented;
 pub(crate) use techno_ai::infantry_idle_guard_pick_for_test;
 pub(crate) use techno_ai::note_disguise_blink_started;
 pub(crate) use techno_ai::object_ai_post_movement_promote_one;
-pub(crate) use techno_ai::{object_seen_by, object_visible_on_known_cell};
 pub(crate) use techno_ai::selected_weapon_fire_error;
 pub(crate) use techno_ai::target_check;
+pub(crate) use techno_ai::{object_seen_by, object_visible_on_known_cell};
 pub(crate) use terrain_deformation::dig_meteor_craters;
 pub(crate) use terrain_deformation::roll_terrain_deformation;
 pub(crate) use track_cell_recalc::recalculate_track_cell;

@@ -24,9 +24,7 @@ use crate::rules::object_type::{ObjectCategory, ObjectType};
 use crate::rules::ruleset::{RuleSet, SideIdx};
 use crate::sim::ai_buildable::CountryBuildMasks;
 use crate::sim::intern::InternedId;
-use crate::sim::world::{
-    BattlefieldAssistAction, PlayerProtection, ProtectionResponse, Simulation,
-};
+use crate::sim::world::{BattlefieldAssistAction, PlayerProtection, ProtectionEffect, Simulation};
 use crate::skirmish_launch::LaunchTeam;
 use crate::ui::game_screen::GameScreen;
 
@@ -67,10 +65,13 @@ const DROP_CATEGORIES: [(ObjectCategory, &str); 3] = [
     (ObjectCategory::Vehicle, "VERA:YuriDropVehicles"),
     (ObjectCategory::Aircraft, "VERA:YuriDropAircraft"),
 ];
-const PROTECTION_MODES: [(ProtectionResponse, &str); 3] = [
-    (ProtectionResponse::Stop, "VERA:YuriProtectionStop"),
-    (ProtectionResponse::Berserk, "VERA:YuriProtectionBerserk"),
-    (ProtectionResponse::Retreat, "VERA:YuriProtectionRetreat"),
+const PROTECTION_OPTIONS: [(ProtectionEffect, &str); 3] = [
+    (ProtectionEffect::Berserk, "VERA:YuriProtectionBerserk"),
+    (ProtectionEffect::Retreat, "VERA:YuriProtectionRetreat"),
+    (
+        ProtectionEffect::Neutralize,
+        "VERA:YuriProtectionNeutralize",
+    ),
 ];
 const STRIP_HEIGHT: i32 = 100;
 const STRIP_TEXT_SCALE: f32 = 0.75;
@@ -733,7 +734,7 @@ enum Control {
     ForceOrders,
     BorrowUnits,
     Protection,
-    ProtectionMode(ProtectionResponse),
+    ProtectionOption(ProtectionEffect),
     ReturnAll,
     UnlimitedSupers,
     MigStrikes,
@@ -1010,12 +1011,12 @@ impl Layout {
             if actions.borrowed > 0 && inside(column(RIGHT, y + ROW), point) {
                 return Some(Control::ReturnAll);
             }
-            for (index, (mode, _)) in PROTECTION_MODES.into_iter().enumerate() {
+            for (index, (mode, _)) in PROTECTION_OPTIONS.into_iter().enumerate() {
                 if inside(
-                    protection_mode(y + ROW + loan_height(actions), index),
+                    protection_option(y + ROW + loan_height(actions), index),
                     point,
                 ) {
-                    return Some(Control::ProtectionMode(mode));
+                    return Some(Control::ProtectionOption(mode));
                 }
             }
             if inside(self.air_drop(), point) {
@@ -1052,7 +1053,7 @@ fn filter_button(y: i32) -> [i32; 4] {
     ]
 }
 
-fn protection_mode(y: i32, index: usize) -> [i32; 4] {
+fn protection_option(y: i32, index: usize) -> [i32; 4] {
     let width = COLUMN / 3;
     [RIGHT + index as i32 * (width + 1), y, width, CONTROL_HEIGHT]
 }
@@ -1664,7 +1665,7 @@ fn activate(state: &mut AppState, control: Control) {
         | Control::BorrowUnits
         | Control::ReturnAll
         | Control::Protection
-        | Control::ProtectionMode(_) => {
+        | Control::ProtectionOption(_) => {
             if let Some(actions) = action_state(&state.match_state) {
                 let action = match control {
                     Control::ForceOrders => {
@@ -1682,8 +1683,11 @@ fn activate(state: &mut AppState, control: Control) {
                     Control::Protection => {
                         BattlefieldAssistAction::SetProtectionEnabled(!actions.protection.enabled)
                     }
-                    Control::ProtectionMode(mode) if mode != actions.protection.response => {
-                        BattlefieldAssistAction::SetProtectionResponse(mode)
+                    Control::ProtectionOption(effect) => {
+                        BattlefieldAssistAction::SetProtectionEffect {
+                            effect,
+                            enabled: !actions.protection.effects.contains(effect),
+                        }
                     }
                     Control::ReturnAll if actions.borrowed > 0 => {
                         BattlefieldAssistAction::ReturnAll
@@ -2278,15 +2282,25 @@ fn panel_instances(
                 rect(bounds, CONTROL_FILL, 0.9);
                 label(&tr("VERA:YuriReturnAll"), inset(bounds, 7), ACCENT, true);
             }
-            for (index, (mode, key)) in PROTECTION_MODES.into_iter().enumerate() {
-                let bounds = protection_mode(protection_y, index);
-                let selected = mode == actions.protection.response;
-                segment(&mut rect, bounds, selected);
+            for (index, (mode, key)) in PROTECTION_OPTIONS.into_iter().enumerate() {
+                let bounds = protection_option(protection_y, index);
+                let checked = actions.protection.effects.contains(mode);
+                let [x, y, w, h] = bounds;
+                rect(bounds, CONTROL_FILL, 0.9);
+                let box_y = y + (h - 9) / 2;
+                rect(
+                    [x + 3, box_y, 9, 9],
+                    if checked { ACCENT } else { SUBTLE },
+                    1.0,
+                );
+                if !checked {
+                    rect([x + 4, box_y + 1, 7, 7], PANEL_FILL, 1.0);
+                }
                 label(
                     &tr(key),
-                    inset(bounds, 3),
-                    if selected { ACCENT } else { SUBTLE },
-                    true,
+                    [x + 14, y, w - 15, h],
+                    if checked { ACCENT } else { SUBTLE },
+                    false,
                 );
             }
 
@@ -2767,11 +2781,11 @@ mod tests {
         assert_eq!(hit_at(layout, 243.0, 149.0), Some(Control::ReturnAll));
         assert_eq!(hit_at(layout, 56.0, 149.0), Some(Control::Background));
         assert_eq!(hit_at(layout, 56.0, 173.0), Some(Control::Protection));
-        for (index, (mode, _)) in PROTECTION_MODES.into_iter().enumerate() {
-            let [x, y, _, _] = protection_mode(ACTION_ROW + 2 * ROW, index);
+        for (index, (mode, _)) in PROTECTION_OPTIONS.into_iter().enumerate() {
+            let [x, y, _, _] = protection_option(ACTION_ROW + 2 * ROW, index);
             assert_eq!(
                 hit_at(layout, (x + 5) as f32, (y + 5) as f32),
-                Some(Control::ProtectionMode(mode))
+                Some(Control::ProtectionOption(mode))
             );
         }
         assert_eq!(hit_at(layout, 56.0, 224.0), Some(Control::OpenDropPicker));

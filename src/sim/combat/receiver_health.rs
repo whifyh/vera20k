@@ -556,9 +556,7 @@ impl BerserkState {
         self.active
     }
 
-    /// The time left. The Psychedelic arm and the countdown use the field;
-    /// tests read it through this.
-    #[cfg(any(test, feature = "test-support"))]
+    /// The time left in simulation frames.
     pub(crate) const fn timer(self) -> i32 {
         self.timer
     }

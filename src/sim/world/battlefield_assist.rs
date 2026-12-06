@@ -33,6 +33,7 @@ pub enum BattlefieldAssistAction {
     },
     ReturnAll,
     SetProtectionEnabled(bool),
+    // Kept for old command logs.
     SetProtectionResponse(ProtectionResponse),
     SetUnlimitedSupers(bool),
     // Opcode 10 remains the direct drop used by existing replays.
@@ -55,6 +56,10 @@ pub enum BattlefieldAssistAction {
         cell: (u16, u16),
         recipient: u32,
     },
+    SetProtectionEffect {
+        effect: ProtectionEffect,
+        enabled: bool,
+    },
 }
 
 #[derive(
@@ -70,18 +75,84 @@ pub enum ProtectionResponse {
 #[derive(
     Debug, Clone, Copy, Default, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize,
 )]
+pub(crate) struct LegacyPlayerProtection {
+    enabled: bool,
+    response: ProtectionResponse,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[repr(u8)]
+pub enum ProtectionEffect {
+    Berserk,
+    Retreat,
+    Neutralize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+pub struct ProtectionEffects(u8);
+
+impl ProtectionEffects {
+    const LEGACY_STOP: u8 = 1 << 3;
+
+    pub fn contains(self, effect: ProtectionEffect) -> bool {
+        self.0 & (1 << effect as u8) != 0
+    }
+
+    fn set(&mut self, effect: ProtectionEffect, enabled: bool) {
+        let bit = 1 << effect as u8;
+        self.0 &= !(Self::LEGACY_STOP | bit);
+        if enabled {
+            self.0 |= bit;
+        }
+    }
+
+    fn from_legacy(response: ProtectionResponse) -> Self {
+        match response {
+            ProtectionResponse::Stop => Self(Self::LEGACY_STOP),
+            ProtectionResponse::Berserk => Self(1 << ProtectionEffect::Berserk as u8),
+            ProtectionResponse::Retreat => Self::default(),
+        }
+    }
+}
+
+impl Default for ProtectionEffects {
+    fn default() -> Self {
+        Self(1 << ProtectionEffect::Retreat as u8)
+    }
+}
+
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize,
+)]
 pub struct PlayerProtection {
     pub enabled: bool,
-    pub response: ProtectionResponse,
+    pub effects: ProtectionEffects,
+}
+
+#[derive(Debug, Clone, Copy, Hash, serde::Serialize, serde::Deserialize)]
+struct NeutralizedAttacker {
+    original: InternedId,
+    neutral: InternedId,
+    expires: u32,
+}
+
+#[derive(Debug, Clone, Default, Hash, serde::Serialize, serde::Deserialize)]
+pub(crate) struct BattlefieldProtection {
+    settings: BTreeMap<InternedId, PlayerProtection>,
+    neutralized: BTreeMap<u64, NeutralizedAttacker>,
+    berserk_retreats: BTreeSet<u64>,
 }
 
 /// A single short Chaos Drone-style burst, in simulation frames.
 const PROTECTION_BERSERK_FRAMES: i32 = 90;
+const PROTECTION_NEUTRAL_FRAMES: u32 = 10 * crate::util::fixed_math::RA2_LOGIC_FRAMES_PER_SECOND;
 
 #[derive(Clone, Copy)]
-pub(super) enum LoanTransfer {
+pub(super) enum AssistTransfer {
     Borrow,
     Return { borrower: InternedId },
+    Neutralize { attacker: u64, expires: u32 },
+    RestoreNeutralized { attacker: u64 },
 }
 
 #[derive(Debug, Clone, Copy, Default, Hash, serde::Serialize, serde::Deserialize)]
@@ -99,7 +170,7 @@ pub(crate) struct BattlefieldAssist {
     loans: BTreeMap<InternedId, BTreeMap<u64, InternedId>>,
     /// Stored in its own snapshot trailer so the original assist layout stays readable.
     #[serde(skip)]
-    protection: BTreeMap<InternedId, PlayerProtection>,
+    protection: BattlefieldProtection,
     /// Open-topped riders take separate Logic turns during one volley. Only
     /// the first interception in the frame retasks their shared carrier.
     #[serde(skip)]
@@ -148,46 +219,95 @@ impl Simulation {
         self.session
             .battlefield_assist
             .protection
+            .settings
             .get(&house)
             .copied()
             .unwrap_or_default()
     }
 
-    pub(crate) fn battlefield_protection_for_save(
-        &self,
-    ) -> Option<&BTreeMap<InternedId, PlayerProtection>> {
+    pub(crate) fn battlefield_protection_for_save(&self) -> Option<&BattlefieldProtection> {
         let protection = &self.session.battlefield_assist.protection;
-        (!protection.is_empty()).then_some(protection)
+        (!protection.settings.is_empty()
+            || !protection.neutralized.is_empty()
+            || !protection.berserk_retreats.is_empty())
+        .then_some(protection)
     }
 
-    pub(crate) fn restore_battlefield_protection(
+    pub(crate) fn restore_legacy_battlefield_protection(
         &mut self,
-        mut protection: BTreeMap<InternedId, PlayerProtection>,
+        protection: BTreeMap<InternedId, LegacyPlayerProtection>,
     ) {
-        if self.battlefield_assist_mode() {
-            protection.retain(|house, settings| {
-                *settings != PlayerProtection::default()
-                    && self.houses.contains_key(house)
-                    && self.interner.try_resolve(*house).is_some()
-            });
-            self.session.battlefield_assist.protection = protection;
+        self.restore_battlefield_protection(BattlefieldProtection {
+            settings: protection
+                .into_iter()
+                .map(|(house, old)| {
+                    let effects = match old.response {
+                        ProtectionResponse::Stop => ProtectionEffects::default(),
+                        response => ProtectionEffects::from_legacy(response),
+                    };
+                    (
+                        house,
+                        PlayerProtection {
+                            enabled: old.enabled,
+                            effects,
+                        },
+                    )
+                })
+                .collect(),
+            ..BattlefieldProtection::default()
+        });
+    }
+
+    pub(crate) fn restore_battlefield_protection(&mut self, mut protection: BattlefieldProtection) {
+        if !self.battlefield_assist_mode() {
+            return;
         }
+        protection.settings.retain(|house, settings| {
+            settings.effects.0 &= 0x0f;
+            *settings != PlayerProtection::default()
+                && self.houses.contains_key(house)
+                && self.interner.try_resolve(*house).is_some()
+        });
+        protection.neutralized.retain(|&id, status| {
+            self.houses.contains_key(&status.original)
+                && self
+                    .houses
+                    .get(&status.neutral)
+                    .is_some_and(|house| house.multiplay_passive())
+                && self.substrate.entities.get(id).is_some_and(|entity| {
+                    entity.owner() == status.neutral && live_assist_subject(entity)
+                })
+        });
+        protection.berserk_retreats.retain(|&id| {
+            self.substrate
+                .entities
+                .get(id)
+                .is_some_and(|entity| live_assist_subject(entity) && entity.berserk.is_active())
+        });
+        self.session.battlefield_assist.protection = protection;
     }
 
     /// The currently played house owns protection in an offline match.
-    fn active_protection(&self) -> Option<(InternedId, ProtectionResponse)> {
-        if self.session.battlefield_assist.protection.is_empty() || !self.battlefield_assist_mode()
+    fn active_protection(&self) -> Option<(InternedId, ProtectionEffects)> {
+        if self
+            .session
+            .battlefield_assist
+            .protection
+            .settings
+            .is_empty()
+            || !self.battlefield_assist_mode()
         {
             return None;
         }
         let house = self.session.current_house()?;
         let settings = self.battlefield_assist_protection(house);
         (settings.enabled
+            && settings.effects.0 != 0
             && self
                 .houses
                 .get(&house)
                 .is_some_and(|house| !house.is_defeated()))
-        .then_some((house, settings.response))
+        .then_some((house, settings.effects))
     }
 
     /// Team scripts install their attack missions directly. Catch those orders
@@ -393,25 +513,36 @@ impl Simulation {
         &mut self,
         attacker: u64,
         target: u64,
-        response: ProtectionResponse,
+        responses: ProtectionEffects,
         rules: &RuleSet,
         registry: Option<&OverlayTypeRegistry>,
         effects: &mut FrameEffects<'_>,
     ) {
-        match response {
-            ProtectionResponse::Stop => {
+        use ProtectionEffect::{Berserk, Neutralize, Retreat};
+
+        if !self.battlefield_assist_is_neutralized(attacker) {
+            // Look up the original House's base before any ownership transfer.
+            let retreat = responses
+                .contains(Retreat)
+                .then(|| self.protection_retreat_cell(attacker, rules))
+                .flatten();
+            let neutralize = responses.contains(Neutralize);
+            if neutralize
+                || responses.0 == ProtectionEffects::LEGACY_STOP
+                || (responses.contains(Retreat) && retreat.is_none())
+            {
                 let _ = self.apply_stop_order(attacker, rules, registry, effects);
             }
-            ProtectionResponse::Berserk => {
-                self.protection_berserk(attacker, rules, effects);
+            if neutralize {
+                self.clear_intercepted_target(attacker, target, rules, effects);
+                self.neutralize_protection_attacker(attacker, rules, registry, effects);
             }
-            ProtectionResponse::Retreat => {
-                if let Some(cell) = self.protection_retreat_cell(attacker, rules) {
-                    self.leave_protection_attacker_team(attacker, true, rules, effects);
-                    self.move_protection_attacker(attacker, cell, rules, effects);
-                } else {
-                    let _ = self.apply_stop_order(attacker, rules, registry, effects);
-                }
+            if let Some(cell) = retreat {
+                self.leave_protection_attacker_team(attacker, true, rules, effects);
+                self.move_protection_attacker(attacker, cell, rules, effects);
+            }
+            if responses.contains(Berserk) {
+                self.protection_berserk(attacker, retreat.is_some(), rules, effects);
             }
         }
         // A native Stop may leave an order alone during a tethered action.
@@ -461,6 +592,7 @@ impl Simulation {
     fn protection_berserk(
         &mut self,
         attacker: u64,
+        retreating: bool,
         rules: &RuleSet,
         effects: &mut FrameEffects<'_>,
     ) {
@@ -471,14 +603,22 @@ impl Simulation {
         if !already_berserk {
             // The Psychedelic receiver also leaves the team before setting its
             // timer, then clears its target and queues Hunt.
-            self.leave_protection_attacker_team(attacker, false, rules, effects);
+            if !retreating {
+                self.leave_protection_attacker_team(attacker, false, rules, effects);
+            }
             let Some(actor) = self.substrate.entities.get_mut(attacker) else {
                 return;
             };
             actor.berserk.start(PROTECTION_BERSERK_FRAMES);
         }
         let _ = self.assign_target_represented(attacker, None, rules, effects);
-        if !already_berserk {
+        if retreating {
+            self.session
+                .battlefield_assist
+                .protection
+                .berserk_retreats
+                .insert(attacker);
+        } else if !already_berserk {
             let _ = self.mission_queue_exact(
                 attacker,
                 MissionId::from_known(MissionType::Hunt),
@@ -486,6 +626,176 @@ impl Simulation {
                 self.session.binary_frame(),
                 &LiveReadyInputProvider { rules },
             );
+        }
+    }
+
+    pub fn battlefield_assist_has_neutralized(&self) -> bool {
+        !self
+            .session
+            .battlefield_assist
+            .protection
+            .neutralized
+            .is_empty()
+    }
+
+    pub fn battlefield_assist_is_neutralized(&self, id: u64) -> bool {
+        self.session
+            .battlefield_assist
+            .protection
+            .neutralized
+            .contains_key(&id)
+    }
+
+    pub(super) fn has_neutralized_attacker_from(&self, owner: InternedId) -> bool {
+        self.session
+            .battlefield_assist
+            .protection
+            .neutralized
+            .iter()
+            .any(|(&id, status)| {
+                status.original == owner
+                    && self
+                        .substrate
+                        .entities
+                        .get(id)
+                        .is_some_and(live_assist_subject)
+            })
+    }
+
+    pub(super) fn expire_protection_berserk_retreat(&mut self, id: u64) -> bool {
+        if self
+            .session
+            .battlefield_assist
+            .protection
+            .berserk_retreats
+            .is_empty()
+        {
+            return false;
+        }
+        let Some(actor) = self.substrate.entities.get(id) else {
+            return false;
+        };
+        if !actor.berserk.is_active() || actor.berserk.timer() > 1 {
+            return false;
+        }
+        let still_moving = actor.navigation.nav_com().is_some()
+            && [actor.mission.current(), actor.mission.queued()]
+                .contains(&MissionId::from_known(MissionType::Move));
+        self.session
+            .battlefield_assist
+            .protection
+            .berserk_retreats
+            .remove(&id)
+            && still_moving
+    }
+
+    fn neutralize_protection_attacker(
+        &mut self,
+        attacker: u64,
+        rules: &RuleSet,
+        registry: Option<&OverlayTypeRegistry>,
+        effects: &mut FrameEffects<'_>,
+    ) {
+        let Some(actor) = self.substrate.entities.get(attacker) else {
+            return;
+        };
+        if !loan_preserves_mind_control(actor) {
+            return;
+        }
+        let original = actor.owner();
+        let neutral = match self.battlefield_airdrop_neutral(rules) {
+            Some(neutral) => neutral,
+            None => {
+                let neutral = self.intern("Neutral");
+                if self.houses.contains_key(&neutral) {
+                    return;
+                }
+                let side = rules.country_side_index_raw("Neutral").unwrap_or(-1);
+                let country = rules.country_index("Neutral").map(|_| neutral);
+                let mut house =
+                    crate::sim::house_state::HouseState::new(neutral, side, country, false, 0, 0);
+                house.make_multiplay_passive();
+                self.houses.register(house);
+                neutral
+            }
+        };
+        self.leave_protection_attacker_team(attacker, false, rules, effects);
+        let expires = self
+            .session
+            .binary_frame()
+            .wrapping_add(PROTECTION_NEUTRAL_FRAMES);
+        if original == neutral {
+            self.session
+                .battlefield_assist
+                .protection
+                .neutralized
+                .insert(
+                    attacker,
+                    NeutralizedAttacker {
+                        original,
+                        neutral,
+                        expires,
+                    },
+                );
+            return;
+        }
+
+        self.change_owner_impl(
+            attacker,
+            neutral,
+            rules,
+            registry,
+            effects,
+            false,
+            Some(AssistTransfer::Neutralize { attacker, expires }),
+        );
+    }
+
+    pub(super) fn tick_neutralized_attackers(
+        &mut self,
+        rules: &RuleSet,
+        registry: Option<&OverlayTypeRegistry>,
+        effects: &mut FrameEffects<'_>,
+    ) {
+        if !self.battlefield_assist_has_neutralized() {
+            return;
+        }
+        let frame = self.session.binary_frame();
+        let due: Vec<_> = self
+            .session
+            .battlefield_assist
+            .protection
+            .neutralized
+            .iter()
+            .filter(|(_, status)| frame.wrapping_sub(status.expires) as i32 >= 0)
+            .map(|(&id, &status)| (id, status))
+            .collect();
+        for (attacker, status) in due {
+            if status.original != status.neutral
+                && self
+                    .houses
+                    .get(&status.original)
+                    .is_some_and(|house| !house.is_defeated())
+                && self.substrate.entities.get(attacker).is_some_and(|actor| {
+                    actor.owner() == status.neutral && live_assist_subject(actor)
+                })
+            {
+                self.change_owner_impl(
+                    attacker,
+                    status.original,
+                    rules,
+                    registry,
+                    effects,
+                    false,
+                    Some(AssistTransfer::RestoreNeutralized { attacker }),
+                );
+            } else {
+                self.session
+                    .battlefield_assist
+                    .protection
+                    .neutralized
+                    .remove(&attacker);
+            }
         }
     }
 
@@ -696,7 +1006,8 @@ impl Simulation {
                 was != on
             }
             BattlefieldAssistAction::SetProtectionEnabled(_)
-            | BattlefieldAssistAction::SetProtectionResponse(_) => {
+            | BattlefieldAssistAction::SetProtectionResponse(_)
+            | BattlefieldAssistAction::SetProtectionEffect { .. } => {
                 let old = self.battlefield_assist_protection(house);
                 let mut settings = old;
                 match action {
@@ -704,11 +1015,14 @@ impl Simulation {
                         settings.enabled = enabled
                     }
                     BattlefieldAssistAction::SetProtectionResponse(response) => {
-                        settings.response = response
+                        settings.effects = ProtectionEffects::from_legacy(response);
+                    }
+                    BattlefieldAssistAction::SetProtectionEffect { effect, enabled } => {
+                        settings.effects.set(effect, enabled);
                     }
                     _ => unreachable!(),
                 }
-                let protection = &mut self.session.battlefield_assist.protection;
+                let protection = &mut self.session.battlefield_assist.protection.settings;
                 if settings == PlayerProtection::default() {
                     protection.remove(&house);
                 } else {
@@ -769,7 +1083,7 @@ impl Simulation {
                         registry,
                         effects,
                         false,
-                        Some(LoanTransfer::Borrow),
+                        Some(AssistTransfer::Borrow),
                     );
                     self.substrate
                         .entities
@@ -840,7 +1154,7 @@ impl Simulation {
             registry,
             effects,
             false,
-            Some(LoanTransfer::Return { borrower }),
+            Some(AssistTransfer::Return { borrower }),
         );
         !self.battlefield_assist_is_borrowed(id, borrower)
     }
@@ -852,9 +1166,10 @@ impl Simulation {
     fn battlefield_assist_can_borrow(&self, viewer: InternedId, entity: &GameEntity) -> bool {
         let allied = |a, b| self.house_alliances.is_allied(&self.interner, a, b);
         let owner = entity.owner();
-        !entity.cloak().is_some_and(|cloak| cloak.is_fully_cloaked())
-            || allied(viewer, owner) && allied(owner, viewer)
-            || self.fog.senses_object_for_house(viewer, entity)
+        !self.battlefield_assist_is_neutralized(entity.stable_id())
+            && (!entity.cloak().is_some_and(|cloak| cloak.is_fully_cloaked())
+                || allied(viewer, owner) && allied(owner, viewer)
+                || self.fog.senses_object_for_house(viewer, entity))
     }
 
     /// Every loan transfer, including the stock follow/dock callbacks, must
@@ -864,12 +1179,14 @@ impl Simulation {
         &self,
         entity: &GameEntity,
         new_owner: InternedId,
-        loan: LoanTransfer,
+        loan: AssistTransfer,
     ) -> bool {
         loan_preserves_mind_control(entity)
             && match loan {
-                LoanTransfer::Borrow => true,
-                LoanTransfer::Return { borrower } => {
+                AssistTransfer::Borrow => {
+                    !self.battlefield_assist_is_neutralized(entity.stable_id())
+                }
+                AssistTransfer::Return { borrower } => {
                     entity.owner() == borrower
                         && live_assist_subject(entity)
                         && self
@@ -880,6 +1197,22 @@ impl Simulation {
                             .and_then(|loans| loans.get(&entity.stable_id()))
                             == Some(&new_owner)
                 }
+                AssistTransfer::Neutralize { attacker, .. } => {
+                    entity.stable_id() == attacker && live_assist_subject(entity)
+                }
+                AssistTransfer::RestoreNeutralized { attacker } => {
+                    entity.stable_id() == attacker
+                        && live_assist_subject(entity)
+                        && self
+                            .session
+                            .battlefield_assist
+                            .protection
+                            .neutralized
+                            .get(&attacker)
+                            .is_some_and(|status| {
+                                status.original == new_owner && status.neutral == entity.owner()
+                            })
+                }
             }
     }
 
@@ -888,11 +1221,24 @@ impl Simulation {
         id: u64,
         old_owner: InternedId,
         new_owner: InternedId,
-        transfer: Option<LoanTransfer>,
+        transfer: Option<AssistTransfer>,
     ) {
-        let previous_original = self.session.battlefield_assist.forget_loan(old_owner, id);
+        let assist = &mut self.session.battlefield_assist;
+        assist.protection.neutralized.remove(&id);
+        if let Some(AssistTransfer::Neutralize { expires, .. }) = transfer {
+            assist.protection.neutralized.insert(
+                id,
+                NeutralizedAttacker {
+                    original: old_owner,
+                    neutral: new_owner,
+                    expires,
+                },
+            );
+        }
+
+        let previous_original = assist.forget_loan(old_owner, id);
         let original = previous_original.unwrap_or(old_owner);
-        if matches!(transfer, Some(LoanTransfer::Borrow))
+        if matches!(transfer, Some(AssistTransfer::Borrow))
             && original != new_owner
             && self
                 .substrate
@@ -909,7 +1255,10 @@ impl Simulation {
         }
     }
 
-    pub(super) fn forget_battlefield_assist_loan(&mut self, id: u64) {
+    pub(super) fn forget_battlefield_assist_unit(&mut self, id: u64) {
+        let protection = &mut self.session.battlefield_assist.protection;
+        protection.neutralized.remove(&id);
+        protection.berserk_retreats.remove(&id);
         if self.battlefield_assist_has_loans()
             && let Some(entity) = self.substrate.entities.get(id)
         {
@@ -921,7 +1270,12 @@ impl Simulation {
 
     /// Native deploy/repack replaces a Techno with a new incarnation.
     /// Carry an outstanding loan through the same successful hand-off.
-    pub(super) fn move_battlefield_assist_loan(&mut self, source: u64, destination: u64) {
+    pub(super) fn move_battlefield_assist_unit(&mut self, source: u64, destination: u64) {
+        let protection = &mut self.session.battlefield_assist.protection;
+        if let Some(status) = protection.neutralized.remove(&source) {
+            protection.neutralized.insert(destination, status);
+        }
+        protection.berserk_retreats.remove(&source);
         if self.battlefield_assist_has_loans()
             && let Some(borrower) = self.substrate.entities.get(source).map(GameEntity::owner)
             && self
@@ -1029,7 +1383,7 @@ impl Simulation {
             assist.loans.hash(&mut hasher);
         }
         if let Some(protection) = protection {
-            b"battlefield-assist-protection-v1".hash(&mut hasher);
+            b"battlefield-assist-protection-v2".hash(&mut hasher);
             protection.hash(&mut hasher);
         }
         if let Some(house) = unlimited_supers {
@@ -1795,7 +2149,7 @@ mod tests {
                 &rules,
                 BattlefieldAssistAction::SetProtectionEnabled(true)
             ));
-            if response != ProtectionResponse::Stop {
+            if response != ProtectionResponse::Retreat {
                 assert!(apply(
                     &mut sim,
                     &rules,
@@ -2084,12 +2438,6 @@ mod tests {
             &rules,
             BattlefieldAssistAction::SetProtectionEnabled(true)
         ));
-        assert!(apply(
-            &mut sim,
-            &rules,
-            BattlefieldAssistAction::SetProtectionResponse(ProtectionResponse::Retreat),
-        ));
-
         assert!(!issue_attack(&mut sim, &rules, actor, unit));
         let attacker = sim.entities().get(actor).unwrap();
         assert_eq!(attacker.attack_target.target(), None);
@@ -2099,6 +2447,128 @@ mod tests {
         };
         let distance = rx.abs_diff(19).max(ry.abs_diff(19));
         assert!((1..=5).contains(&distance), "retreat cell {:?}", (rx, ry));
+    }
+
+    #[test]
+    fn protection_combines_berserk_and_retreat() {
+        for neutralize in [false, true] {
+            let (mut sim, rules, _) = protection_scene();
+            let attacker = sim
+                .spawn_object("FORTRESS", "Enemy", 10, 10, 0, &rules)
+                .unwrap();
+            let target = sim
+                .spawn_object("PLANT", "Local", 13, 10, 0, &rules)
+                .unwrap();
+            sim.spawn_object("PLANT", "Enemy", 19, 19, 0, &rules)
+                .unwrap();
+            assert!(apply(
+                &mut sim,
+                &rules,
+                BattlefieldAssistAction::SetProtectionEnabled(true)
+            ));
+            assert!(apply(
+                &mut sim,
+                &rules,
+                BattlefieldAssistAction::SetProtectionEffect {
+                    effect: ProtectionEffect::Berserk,
+                    enabled: true,
+                }
+            ));
+
+            if neutralize {
+                assert!(apply(
+                    &mut sim,
+                    &rules,
+                    BattlefieldAssistAction::SetProtectionEffect {
+                        effect: ProtectionEffect::Neutralize,
+                        enabled: true,
+                    }
+                ));
+            }
+            assert!(!issue_attack(&mut sim, &rules, attacker, target));
+            assert_eq!(sim.battlefield_assist_is_neutralized(attacker), neutralize);
+            let actor = sim.entities().get(attacker).unwrap();
+            assert_eq!(actor.attack_target.target(), None);
+            assert_eq!(actor.berserk.timer(), PROTECTION_BERSERK_FRAMES);
+            assert_eq!(actor.mission.queued().known(), Some(MissionType::Move));
+            assert!(matches!(
+                actor.navigation.nav_com(),
+                Some(NavTargetRef::Cell { .. })
+            ));
+
+            sim.substrate
+                .entities
+                .get_mut(attacker)
+                .unwrap()
+                .berserk
+                .set_timer_for_test(1);
+            assert!(sim.expire_protection_berserk_retreat(attacker));
+            assert!(!sim.expire_protection_berserk_retreat(attacker));
+        }
+    }
+
+    #[test]
+    fn protection_neutralizes_and_restores_at_ten_game_seconds_after_loading() {
+        let (mut sim, rules, [_, enemy, _]) = scenario();
+        let attacker = sim
+            .spawn_object("TANK", "Enemy", 10, 10, 0, &rules)
+            .unwrap();
+        let target = sim
+            .spawn_object("TANK", "Local", 11, 10, 0, &rules)
+            .unwrap();
+        let neutral = sim.intern("Neutral");
+        let mut house = HouseState::new(neutral, 3, None, false, 0, 0);
+        house.make_multiplay_passive();
+        sim.register_house(house);
+
+        assert!(issue_attack(&mut sim, &rules, attacker, target));
+        assert!(apply(
+            &mut sim,
+            &rules,
+            BattlefieldAssistAction::SetProtectionEnabled(true)
+        ));
+        for (effect, enabled) in [
+            (ProtectionEffect::Retreat, false),
+            (ProtectionEffect::Neutralize, true),
+        ] {
+            assert!(apply(
+                &mut sim,
+                &rules,
+                BattlefieldAssistAction::SetProtectionEffect { effect, enabled }
+            ));
+        }
+        assert!(!issue_attack(&mut sim, &rules, attacker, target));
+        assert_eq!(sim.entities().owner_of(attacker), Some(neutral));
+        assert_eq!(
+            sim.entities().get(attacker).unwrap().attack_target.target(),
+            None
+        );
+        assert!(sim.battlefield_assist_is_neutralized(attacker));
+
+        let save = GameSnapshot::save(&sim, 0, 0, "Neutralized attacker", 0);
+        let mut sim = GameSnapshot::load(&save)
+            .unwrap()
+            .into_simulation_for_test();
+        assert!(sim.battlefield_assist_is_neutralized(attacker));
+        assert_eq!(sim.entities().owner_of(attacker), Some(neutral));
+
+        sim.session
+            .set_binary_frame_for_test(PROTECTION_NEUTRAL_FRAMES - 1);
+        assert!(sim.protect_against_attack(
+            attacker,
+            Some(TargetKind::Entity(target)),
+            &rules,
+            None,
+            &mut FrameEffects::default(),
+        ));
+        sim.tick_neutralized_attackers(&rules, None, &mut FrameEffects::default());
+        assert_eq!(sim.entities().owner_of(attacker), Some(neutral));
+
+        sim.session
+            .set_binary_frame_for_test(PROTECTION_NEUTRAL_FRAMES);
+        sim.advance_tick(&[], Some(&rules), None, Some(rules.overlay_registry()), 33);
+        assert_eq!(sim.entities().owner_of(attacker), Some(enemy));
+        assert!(!sim.battlefield_assist_is_neutralized(attacker));
     }
 
     #[test]
@@ -2121,12 +2591,6 @@ mod tests {
             &rules,
             BattlefieldAssistAction::SetProtectionEnabled(true)
         ));
-        assert!(apply(
-            &mut sim,
-            &rules,
-            BattlefieldAssistAction::SetProtectionResponse(ProtectionResponse::Retreat),
-        ));
-
         assert!(!issue_attack(&mut sim, &rules, actor, unit));
         let attacker = sim.entities().get(actor).unwrap();
         assert_eq!(attacker.attack_target.target(), None);
@@ -2140,7 +2604,7 @@ mod tests {
             restored.battlefield_assist_protection(local),
             PlayerProtection {
                 enabled: true,
-                response: ProtectionResponse::Retreat
+                effects: ProtectionEffects::default()
             },
         );
     }
