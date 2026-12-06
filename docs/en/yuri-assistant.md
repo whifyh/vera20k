@@ -74,7 +74,7 @@ type and show as many entries as fit. Scroll over a card to see more players.
     Poisoned units show a green drop. Infantry killed by poison use the
     radiation death animation.
   - **Weaken** reduces firepower, armor, movement speed, firing rate, weapon
-    range, and sight by 15% for 60 game seconds. Weakened units show a blue
+    range, and sight by 10% for 60 game seconds. Weakened units show a blue
     down arrow.
 
   Poison and weakness can run together. Repeated attacks neither

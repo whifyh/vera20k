@@ -1333,7 +1333,7 @@ impl GameEntity {
 
     pub(crate) fn battlefield_weakness_factor(&self) -> f64 {
         if self.seldom.battlefield_weakened {
-            0.85
+            0.9
         } else {
             1.0
         }

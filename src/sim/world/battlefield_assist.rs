@@ -2409,7 +2409,7 @@ mod tests {
                     .collect();
                 assert_eq!(
                     damages,
-                    [if effect == Weaken { 17 } else { 20 }],
+                    [if effect == Weaken { 18 } else { 20 }],
                     "effect={effect:?}, aboard={aboard}, explicit order={issue_explicit_order}"
                 );
             }
@@ -2966,14 +2966,14 @@ mod tests {
         assert!(status.is_poisoned() && status.is_weakened());
         let actor = sim.entities().get(attacker).unwrap();
         let sight_config = crate::sim::vision::VisionConfig::new(&rules, None, false, []);
-        assert_eq!(actor.effect_firepower_multiplier(), 0.85);
-        assert_eq!(actor.effect_armor_multiplier(1.0), 0.85);
-        assert_eq!(actor.effect_speed_multiplier(), 0.85);
-        assert_eq!(actor.module_scaled_speed(100), 85);
-        assert_eq!(actor.effect_rof_multiplier(), 1.0 / 0.85);
+        assert_eq!(actor.effect_firepower_multiplier(), 0.9);
+        assert_eq!(actor.effect_armor_multiplier(1.0), 0.9);
+        assert_eq!(actor.effect_speed_multiplier(), 0.9);
+        assert_eq!(actor.module_scaled_speed(100), 90);
+        assert_eq!(actor.effect_rof_multiplier(), 1.0 / 0.9);
         assert_eq!(
             crate::sim::attach_effect::range_with_attach_effects(actor, "Rifle", 1024, &rules),
-            870
+            921
         );
         assert_eq!(
             crate::sim::vision::entity_sight_geometry(
@@ -2985,7 +2985,7 @@ mod tests {
                 Some(10)
             )
             .radius,
-            8
+            9
         );
 
         tick(&mut sim, 52);
