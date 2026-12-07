@@ -340,6 +340,62 @@ pub struct RadiationState {
     /// visits it backwards. A merge retains its slot, and dtor65B36A removes
     /// it without reordering survivors. This order affects rounded subtraction.
     creation_order: Vec<(u16, u16)>,
+    #[serde(skip)]
+    superweapon: SuperweaponRadiation,
+}
+
+type RadCell = (u16, u16);
+
+/// Stock CellClass adds all radiation into one number and can retain it
+/// after its site is removed. Keep the superweapon contributions alongside
+/// that field, through exactly the same spread, merge and decay operations.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub(crate) struct SuperweaponRadiation {
+    sites: BTreeMap<RadCell, std::collections::BTreeSet<InternedId>>,
+    cells: BTreeMap<RadCell, BTreeMap<InternedId, f64>>,
+}
+
+impl SuperweaponRadiation {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.sites.is_empty() && self.cells.is_empty()
+    }
+
+    pub(crate) fn hash_into(&self, state: &mut impl Hasher) {
+        self.sites.hash(state);
+        self.cells.len().hash(state);
+        for (cell, sources) in &self.cells {
+            cell.hash(state);
+            sources.len().hash(state);
+            for (house, level) in sources {
+                house.hash(state);
+                level.to_bits().hash(state);
+            }
+        }
+    }
+
+    fn adjust(&mut self, center: RadCell, cell: RadCell, amount: f64, subtract: bool) {
+        let Some(owners) = self.sites.get(&center) else {
+            return;
+        };
+        let sources = self.cells.entry(cell).or_default();
+        for &house in owners {
+            let current = sources.get(&house).copied().unwrap_or_default();
+            let level = if subtract {
+                subtracted_level(current, amount)
+            } else {
+                added_level(current, amount)
+            };
+            let level = f64::from_bits(level.bits());
+            if level > 0.0 {
+                sources.insert(house, level);
+            } else {
+                sources.remove(&house);
+            }
+        }
+        if sources.is_empty() {
+            self.cells.remove(&cell);
+        }
+    }
 }
 
 /// A weapon detonation that emits radiation, recorded by the Bullet transaction and
@@ -362,6 +418,7 @@ pub struct RadDetonation {
     pub firing_house: Option<InternedId>,
     /// The detonating round's firer object. Kept only under `RadHasInvoker`.
     pub invoker: Option<u64>,
+    pub superweapon_house: Option<InternedId>,
 }
 
 /// The distance a radiation site measures from its centre cell to a cell
@@ -432,6 +489,46 @@ fn for_each_square_cell(
 }
 
 impl RadiationState {
+    pub(crate) fn superweapon_provenance(&self) -> &SuperweaponRadiation {
+        &self.superweapon
+    }
+
+    pub(crate) fn restore_superweapon_provenance(&mut self, provenance: SuperweaponRadiation) {
+        self.superweapon = provenance;
+        self.superweapon
+            .sites
+            .retain(|cell, _| self.sites.contains_key(cell));
+    }
+
+    #[cfg(not(feature = "phobos"))]
+    pub(crate) fn superweapon_houses_at(
+        &self,
+        cell: RadCell,
+    ) -> impl Iterator<Item = InternedId> + '_ {
+        self.superweapon
+            .cells
+            .get(&cell)
+            .into_iter()
+            .flat_map(|sources| {
+                sources
+                    .iter()
+                    .filter_map(|(&owner, &level)| (level >= 1.0).then_some(owner))
+            })
+    }
+
+    #[cfg(feature = "phobos")]
+    pub(crate) fn superweapon_houses_for_site(
+        &self,
+        center: RadCell,
+    ) -> impl Iterator<Item = InternedId> + '_ {
+        self.superweapon
+            .sites
+            .get(&center)
+            .into_iter()
+            .flatten()
+            .copied()
+    }
+
     /// Original `RadSiteClass::Load @ 0x0065B3D0`: after AbstractLoad reads
     /// the saved body,65B3F7..65B40F restart both clocks at the loaded frame
     /// with duration0. Field levels, lifetime and LightSource members remain
@@ -468,6 +565,7 @@ impl RadiationState {
         };
         Self {
             creation_order: vec![site.center],
+            superweapon: SuperweaponRadiation::default(),
             sites: BTreeMap::from([(site.center, site)]),
             cells: BTreeMap::new(),
         }
@@ -581,12 +679,15 @@ impl RadiationState {
             return;
         };
         let cells = &mut self.cells;
+        let superweapon = &mut self.superweapon;
         let bounds = terrain
             .map(|t| (t.width(), t.height()))
             .unwrap_or(FALLBACK_BOUNDS);
         for_each_square_cell(site.center, site.spread, bounds, |cell| {
             let stored = X87::store_f64_masked_chop(falloff_at(&site, terrain, cell));
-            add_cell(cells, cell, center, f64::from_bits(stored.bits()));
+            let amount = f64::from_bits(stored.bits());
+            add_cell(cells, cell, center, amount);
+            superweapon.adjust(center, cell, amount, false);
         });
     }
 
@@ -605,6 +706,7 @@ impl RadiationState {
             return;
         };
         let cells = &mut self.cells;
+        let superweapon = &mut self.superweapon;
         let bounds = terrain
             .map(|t| (t.width(), t.height()))
             .unwrap_or(FALLBACK_BOUNDS);
@@ -617,12 +719,9 @@ impl RadiationState {
                 X87::div(falloff, X87::load_i32(site.level_steps)),
                 steps_ahead,
             );
-            sub_cell(
-                cells,
-                cell,
-                center,
-                f64::from_bits(X87::store_f64_masked_chop(amount).bits()),
-            );
+            let amount = f64::from_bits(X87::store_f64_masked_chop(amount).bits());
+            sub_cell(cells, cell, center, amount);
+            superweapon.adjust(center, cell, amount, true);
         });
     }
 
@@ -770,6 +869,13 @@ impl RadiationState {
                 site.remaining = duration;
             }
         }
+        if let Some(owner) = det.superweapon_house {
+            self.superweapon
+                .sites
+                .entry(center)
+                .or_default()
+                .insert(owner);
+        }
         let light_changed = self.activate_site(center, frame, theater, &effective, rules.ares());
         self.spread_site(center, terrain);
         // RadSite activation65B7CA/65B7E8 publishes source changes in this
@@ -828,6 +934,7 @@ impl RadiationState {
             }
             if dead {
                 self.sites.remove(&center);
+                self.superweapon.sites.remove(&center);
                 self.creation_order.retain(|retained| *retained != center);
                 lights.publish(LightingEvent::Radiation {
                     center,
@@ -845,6 +952,7 @@ impl RadiationState {
             return;
         };
         let cells = &mut self.cells;
+        let superweapon = &mut self.superweapon;
         let bounds = terrain
             .map(|t| (t.width(), t.height()))
             .unwrap_or(FALLBACK_BOUNDS);
@@ -852,12 +960,9 @@ impl RadiationState {
             let falloff = falloff_at(&site, terrain, cell);
             // 65BE25..65BE32: no intermediate binary64 falloff spill.
             let amount = X87::div(falloff, X87::load_i32(site.level_steps));
-            sub_cell(
-                cells,
-                cell,
-                center,
-                f64::from_bits(X87::store_f64_masked_chop(amount).bits()),
-            );
+            let amount = f64::from_bits(X87::store_f64_masked_chop(amount).bits());
+            sub_cell(cells, cell, center, amount);
+            superweapon.adjust(center, cell, amount, true);
         });
     }
 }
@@ -912,13 +1017,15 @@ fn store_cell_level(
 
 fn add_cell(cells: &mut RadCells, cell: (u16, u16), site: (u16, u16), amount: f64) {
     // Cell487CE0: FLD incoming, FADD stored, FSTP stored.
-    let value = X87::store_f64_masked_chop(X87::add(
-        X87::load_f64(NativeF64Bits::from_bits(amount.to_bits())),
-        X87::load_f64(NativeF64Bits::from_bits(
-            stored_cell_level(cells, cell, site).to_bits(),
-        )),
-    ));
+    let value = added_level(stored_cell_level(cells, cell, site), amount);
     store_cell_level(cells, cell, site, value);
+}
+
+fn added_level(current: f64, amount: f64) -> NativeF64Bits {
+    X87::store_f64_masked_chop(X87::add(
+        X87::load_f64(NativeF64Bits::from_bits(amount.to_bits())),
+        X87::load_f64(NativeF64Bits::from_bits(current.to_bits())),
+    ))
 }
 
 /// Subtract clamping at exactly 0 (negative results store 0; the entry is
@@ -926,18 +1033,20 @@ fn add_cell(cells: &mut RadCells, cell: (u16, u16), site: (u16, u16), amount: f6
 fn sub_cell(cells: &mut RadCells, cell: (u16, u16), site: (u16, u16), amount: f64) {
     // Cell487D00 compares the register result with zero after its first
     // store; only a negative result clamps. Unordered is retained.
+    let value = subtracted_level(stored_cell_level(cells, cell, site), amount);
+    store_cell_level(cells, cell, site, value);
+}
+
+fn subtracted_level(current: f64, amount: f64) -> NativeF64Bits {
     let difference = X87::sub(
-        X87::load_f64(NativeF64Bits::from_bits(
-            stored_cell_level(cells, cell, site).to_bits(),
-        )),
+        X87::load_f64(NativeF64Bits::from_bits(current.to_bits())),
         X87::load_f64(NativeF64Bits::from_bits(amount.to_bits())),
     );
-    let value = if X87::compare(X87::load_i32(0), difference) == MaskedX87Ordering::Greater {
+    if X87::compare(X87::load_i32(0), difference) == MaskedX87Ordering::Greater {
         NativeF64Bits::POSITIVE_ZERO
     } else {
         X87::store_f64_masked_chop(difference)
-    };
-    store_cell_level(cells, cell, site, value);
+    }
 }
 
 #[cfg(all(test, tests_sim_p_s))]
@@ -1042,6 +1151,7 @@ mod tests {
             rad_type: None,
             firing_house: None,
             invoker: None,
+            superweapon_house: None,
         }
     }
 

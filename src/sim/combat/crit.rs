@@ -695,6 +695,7 @@ fn crit_effects(
                 true,
                 (source_id, source_house, crit_ref),
                 Some(target_id),
+                None,
                 &mut pings,
             );
             effects.append(nested);

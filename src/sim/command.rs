@@ -697,6 +697,7 @@ impl BattlefieldAssistRecord {
                         2 => Neutralize,
                         4 => Poison,
                         5 => Weaken,
+                        6 => SuperweaponImmunity,
                         _ => return None,
                     },
                     enabled: value % 2 != 0,

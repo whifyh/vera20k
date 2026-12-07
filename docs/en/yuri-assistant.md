@@ -53,10 +53,14 @@ type and show as many entries as fit. Scroll over a card to see more players.
   your units or buildings, including hostile capture, infiltration and
   sabotage orders. **Retreat**, **Poison**, and **Weaken** can combine with
   either **Berserk** or **Neutral**. Checking one of those two clears the
-  other. Older saves with both selected keep Neutral. Only **Retreat**
-  intercepts the triggering attack, and it is checked by default. Clearing
+  other. Older saves with both selected keep Neutral. For ordinary attacks,
+  only **Retreat** intercepts the triggering attack. It is checked by default. Clearing
   the final checkbox turns the master switch off. Select an effect before
   turning the master switch on again.
+  - **Superweapon Immunity** gives a unit or building a temporary Iron
+    Curtain when enemy superweapon damage reaches it. Infantry survive the
+    protection. It lasts through the striking phase of a lightning storm,
+    and nuclear radiation renews it while it deals damage.
   - **Berserk** applies the Chaos Drone's berserk state for 60 game seconds.
   - **Retreat** sends the attacker near one of its house's surviving buildings.
     If it has no usable destination, it stops. With Berserk checked, the

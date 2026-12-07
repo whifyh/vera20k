@@ -60,12 +60,13 @@ use crate::rules::overlay_types::OverlayTypeRegistry;
 use crate::rules::ruleset::RuleSet;
 use crate::rules::superweapon_type::SuperWeaponType;
 use crate::sim::combat::RAD_NO_ATTACKER;
-use crate::sim::combat::world_receiver::apply_area_damage;
+use crate::sim::combat::world_receiver::apply_superweapon_area_damage;
 use crate::sim::intern::InternedId;
 use crate::sim::radar::{RadarEventRequest, RadarEventType};
 use crate::sim::superweapon::cell_grid::{live_successor, native_cells_3x3, selected_cell_list};
 use crate::sim::superweapon::targeting::ares_house_relation;
 use crate::sim::world::FrameEffects;
+use crate::sim::world::battlefield_superweapon_immunity::SuperweaponDamage;
 use crate::sim::world::{SimSoundEvent, Simulation};
 
 /// Case 9's area damage (`MOV EDX, 0x2710`, `0x006CD903`).
@@ -172,7 +173,7 @@ pub(crate) fn launch(
         ));
         // SuperClass::Launch6CC390 passes affectsTiberium=false at6CD8FE,
         // independently of WH.Tiberium (original gamemd.exe).
-        apply_area_damage(
+        apply_superweapon_area_damage(
             sim,
             rules,
             overlay_registry,
@@ -181,6 +182,7 @@ pub(crate) fn launch(
             warhead,
             false,
             origin,
+            Some(SuperweaponDamage::impact(owner)),
             frame_effects,
         );
         return true;
@@ -227,7 +229,12 @@ pub(crate) fn launch(
             ) {
                 #[cfg(any(test, feature = "test-support"))]
                 observe(Observed::ReceiveDamage((x, y), event));
-                sim.commit_direct_damage_receiver(rules, overlay_registry, event, frame_effects);
+                sim.commit_direct_damage_receiver(
+                    rules,
+                    overlay_registry,
+                    event.with_superweapon(Some(SuperweaponDamage::impact(owner))),
+                    frame_effects,
+                );
             }
         }
     }
@@ -304,7 +311,7 @@ pub(super) fn ares_launch(
             Some(owner),
             sim.interner.intern(&warhead_name),
         );
-        apply_area_damage(
+        apply_superweapon_area_damage(
             sim,
             rules,
             overlay_registry,
@@ -313,6 +320,7 @@ pub(super) fn ares_launch(
             warhead,
             false,
             origin,
+            Some(SuperweaponDamage::impact(owner)),
             frame_effects,
         );
         return;
@@ -368,7 +376,12 @@ pub(super) fn ares_launch(
             Some(owner),
             true,
         ) {
-            sim.commit_direct_damage_receiver(rules, overlay_registry, event, frame_effects);
+            sim.commit_direct_damage_receiver(
+                rules,
+                overlay_registry,
+                event.with_superweapon(Some(SuperweaponDamage::impact(owner))),
+                frame_effects,
+            );
         }
     }
 }

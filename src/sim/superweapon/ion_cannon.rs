@@ -51,6 +51,7 @@ pub(super) fn launch(
     owner: InternedId,
     sw_type: InternedId,
     (rx, ry): (u16, u16),
+    keep_superweapon_owner: bool,
 ) -> bool {
     if !super::is_charged(super_weapons, owner, sw_type) {
         return false;
@@ -62,7 +63,11 @@ pub(super) fn launch(
         y * 256 + 128,
         i32::from(level) * GROUND_LEVEL_HEIGHT_LEPTONS,
     ];
-    add_ion_cannon_blast(&mut *ion_blasts, coord);
+    add_ion_cannon_blast(
+        &mut *ion_blasts,
+        coord,
+        keep_superweapon_owner.then_some(owner),
+    );
     let world = crate::sim::components::DriveCoord::cell(rx, ry, 0).into();
     sounds.emit(SimSoundEvent::SuperWeaponLaunched {
         owner,

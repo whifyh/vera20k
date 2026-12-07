@@ -81,6 +81,7 @@ use crate::sim::world::FrameEffects;
 use crate::sim::world::ObjectSubstrate;
 use crate::sim::world::WorldMap;
 use crate::sim::world::ares_kill_cargo;
+use crate::sim::world::battlefield_superweapon_immunity::SuperweaponDamage;
 use crate::sim::world::gated::LifecycleTestEvents;
 use crate::sim::world::lifecycle::ObjectPlacementScope;
 use crate::sim::world::lifecycle::lose_projectile_targets;
@@ -516,7 +517,12 @@ fn warp_object(
                 arg6: false,
             },
         );
-        sim.commit_direct_damage_receiver(rules, overlay_registry, event, frame_effects);
+        sim.commit_direct_damage_receiver(
+            rules,
+            overlay_registry,
+            event.with_superweapon(Some(SuperweaponDamage::impact(warp.owner))),
+            frame_effects,
+        );
         return;
     }
     let frame = sim.session.binary_frame();
@@ -1136,7 +1142,12 @@ fn ares_chronoport(
                 arg6: false,
             },
         );
-        sim.commit_direct_damage_receiver(rules, overlay_registry, event, frame_effects);
+        sim.commit_direct_damage_receiver(
+            rules,
+            overlay_registry,
+            event.with_superweapon(Some(SuperweaponDamage::impact(warp.owner))),
+            frame_effects,
+        );
         return;
     }
     if naval
@@ -1612,7 +1623,12 @@ fn ares_chrono_warp_put_back(
                 arg6: true,
             },
         );
-        sim.commit_direct_damage_receiver(rules, overlay_registry, event, frame_effects);
+        sim.commit_direct_damage_receiver(
+            rules,
+            overlay_registry,
+            event.with_superweapon(Some(SuperweaponDamage::impact(owner))),
+            frame_effects,
+        );
     }
 }
 

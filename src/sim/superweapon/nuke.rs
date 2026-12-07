@@ -891,7 +891,10 @@ fn drop_payload(
         Some(interner.intern(&projectile.id)),
         weapon.bright,
     )
-    .with_installed_weapon(Some(interner.intern(&weapon.id)));
+    .with_installed_weapon(Some(interner.intern(&weapon.id)))
+    .with_superweapon_house(
+        crate::sim::world::battlefield_superweapon_immunity::assist_mode(session).then_some(owner),
+    );
     let bullet_id = substrate.allocate_stable_id();
     let native_id = next_native_runtime_id(&mut *native_unique_ids_slot);
     if let Some(psi_warning) = rules

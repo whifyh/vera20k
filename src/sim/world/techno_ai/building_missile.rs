@@ -167,7 +167,7 @@ pub(super) fn mission_missile(
                 &mut sim.native_unique_ids,
                 &sim.houses,
                 &sim.map,
-                sim.session.binary_frame(),
+                &sim.session,
                 rules,
                 id,
                 warning,
@@ -1118,7 +1118,7 @@ fn launch_missile(
     native_unique_ids_slot: &mut Option<NativeUniqueIdCursor>,
     houses: &Houses,
     map: &WorldMap,
-    binary_frame: u32,
+    session: &ScenarioSession,
     rules: &RuleSet,
     id: u64,
     warning: Option<crate::sim::anim_class::AnimId>,
@@ -1144,12 +1144,14 @@ fn launch_missile(
         return None;
     };
     let (rx, ry) = nuke_target(&substrate.entities, houses, id)?;
+    let superweapon_house = super::super::battlefield_assist::battlefield_assist_mode(session)
+        .then_some(entity.owner());
     let origin = fire_coordinate(
         &substrate.entities,
         &*interner,
         terrain_objects,
         map.resolved_terrain.as_ref(),
-        binary_frame,
+        session.binary_frame(),
         rules,
         &FireSource::of_entity(entity),
         object,
@@ -1195,6 +1197,7 @@ fn launch_missile(
     .with_installed_weapon(Some(interner.intern(&weapon.id)));
     // The hook also remembers the firing type on the missile (BulletExt
     // NukeSW), which the bullet carries into its Fire.
+    let payload = payload.with_superweapon_house(superweapon_house);
     let firing_type = if rules.ares() {
         usize::try_from(firing)
             .ok()

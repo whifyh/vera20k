@@ -47,6 +47,7 @@ use crate::sim::superweapon::two_stage::next_paid_super_weapon_selection;
 use crate::sim::world::FrameChannel;
 use crate::sim::world::FrameEffects;
 use crate::sim::world::ObjectSubstrate;
+use crate::sim::world::battlefield_superweapon_immunity::SuperweaponDamage;
 use crate::sim::world::{SimSoundEvent, Simulation};
 
 impl Simulation {
@@ -1411,6 +1412,7 @@ fn launch(
                 owner,
                 sw_type_id,
                 (rx, ry),
+                crate::sim::world::battlefield_superweapon_immunity::assist_mode(&sim.session),
             );
         }
         SuperWeaponKind::GenericWarhead => {
@@ -1431,7 +1433,7 @@ fn launch(
             ) else {
                 return None;
             };
-            let receipt = crate::sim::combat::world_receiver::apply_area_damage(
+            let receipt = crate::sim::combat::world_receiver::apply_superweapon_area_damage(
                 sim,
                 rules,
                 overlay_registry,
@@ -1440,6 +1442,7 @@ fn launch(
                 blast.warhead,
                 true,
                 (blast.source, Some(owner), blast.warhead_ref),
+                Some(SuperweaponDamage::impact(owner)),
                 frame_effects,
             );
             super::generic_warhead::detonate(

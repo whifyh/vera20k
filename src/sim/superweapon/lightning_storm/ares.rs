@@ -898,6 +898,7 @@ pub(super) fn ground_strike(
     overlay_registry: Option<&OverlayTypeRegistry>,
     (super_owner, _, launch): AresStorm<'_>,
     [x, y]: [i32; 2],
+    source: Option<super::SuperweaponDamage>,
     frame_effects: &mut FrameEffects<'_>,
 ) -> bool {
     let lightning = launch.lightning();
@@ -1017,7 +1018,7 @@ pub(super) fn ground_strike(
                     force_create: false,
                     flags: 0,
                 });
-            bridge_changed = crate::sim::combat::world_receiver::apply_area_damage(
+            bridge_changed = crate::sim::combat::world_receiver::apply_superweapon_area_damage(
                 sim,
                 rules,
                 overlay_registry,
@@ -1030,6 +1031,7 @@ pub(super) fn ground_strike(
                     Some(super_owner),
                     warhead_ref,
                 ),
+                source,
                 frame_effects,
             )
             .bridge_state_changed;

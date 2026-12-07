@@ -616,6 +616,7 @@ mod map_wall_owner_candidate_tests {
                 rad_type: None,
                 firing_house: None,
                 invoker: None,
+                superweapon_house: None,
             },
             &rules,
         );

@@ -311,6 +311,7 @@ fn radiation_in_a_sleeping_gis_cell_wakes_it() {
                 rad_type: None,
                 firing_house: None,
                 invoker: None,
+                superweapon_house: None,
             },
             now,
             &theater,

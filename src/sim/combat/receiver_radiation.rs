@@ -10,6 +10,9 @@ use crate::sim::entity_store::EntityStore;
 use crate::sim::radiation::RadiationState;
 use crate::sim::terrain_object::TerrainObjectStore;
 use crate::sim::voxel_anim::VoxelAnimStore;
+use crate::sim::world::battlefield_superweapon_immunity::{
+    SuperweaponDamage, superweapon_protected_house,
+};
 #[cfg(not(feature = "phobos"))]
 use crate::sim::world::gated::ReceiverFixture;
 
@@ -98,6 +101,18 @@ pub(crate) fn apply_foot_radiation(
         // Interned here, not at rules load: interned ids are saved and
         // hashed, and take the order of their first use.
         let warhead_id = world.interner.intern(&warhead.id);
+        let origin = world
+            .radiation
+            .superweapon_houses_at((cell.rx, cell.ry))
+            .find(|&house| {
+                superweapon_protected_house(
+                    &world.session,
+                    &world.houses,
+                    &world.house_alliances,
+                    &world.interner,
+                    house,
+                ) == Some(entity.owner())
+            });
         let receiver = EntityDamageEvent::direct_receiver(
             stable_id,
             scale_rad_level(level, rules.radiation.level_factor),
@@ -109,7 +124,12 @@ pub(crate) fn apply_foot_radiation(
                 ignore_defenses: false,
                 arg6: true,
             },
-        );
+        )
+        .with_superweapon(origin.map(|owner| SuperweaponDamage {
+            owner,
+            frames: rules.radiation.application_delay.max(1),
+            storm: None,
+        }));
         return Some(world.commit_direct_damage_receiver(
             rules,
             overlay_registry,
@@ -195,6 +215,20 @@ pub(crate) fn apply_foot_radiation(
                                 site.firing_house(),
                             )
                         });
+                let superweapon = radiation_superweapon_damage(
+                    &world.radiation,
+                    &world.session,
+                    &world.houses,
+                    &world.house_alliances,
+                    &world.interner,
+                    world.substrate.entities.owner_of(stable_id),
+                    site_center,
+                    if rules.radiation.use_global_rad_application_delay {
+                        rules.radiation.application_delay
+                    } else {
+                        effective.application_delay
+                    },
+                );
                 // Phobos `RadSiteWarhead.Detonate`: the site detonates its warhead
                 // at the target instead of calling the receiver directly.
                 // `.Detonate.Full` additionally runs the ordinary detonation tail
@@ -216,7 +250,7 @@ pub(crate) fn apply_foot_radiation(
                         continue;
                     };
                     let impact = ProjectileCoord::new(coord.x, coord.y, coord.z);
-                    let receipt = apply_area_damage(
+                    let receipt = apply_superweapon_area_damage(
                         world,
                         rules,
                         overlay_registry,
@@ -225,6 +259,7 @@ pub(crate) fn apply_foot_radiation(
                         warhead,
                         true,
                         (attacker, source_house, warhead_id),
+                        superweapon,
                         effects,
                     );
                     #[cfg(not(feature = "phobos"))]
@@ -361,7 +396,8 @@ pub(crate) fn apply_foot_radiation(
                             ignore_defenses: false,
                             arg6: true,
                         },
-                    );
+                    )
+                    .with_superweapon(superweapon);
                     // Native calls the concrete receiver directly: Apply_area_damage's
                     // marked/positive-health gates must not suppress this Foot call.
                     last_receipt = Some(world.commit_direct_damage_receiver(
@@ -504,13 +540,27 @@ pub(crate) fn apply_building_radiation(
                     .unwrap_or(std::cmp::Ordering::Equal)
             });
             let mut level_sum = 0_i32;
-            for (_, level) in sites {
+            for (site_center, level) in sites {
                 let remain = effective.level_max - level_sum;
                 let (level, damage) = rad_damage(level, remain, effective.level_factor);
                 let Some(warhead) = rules.warhead(effective.site_warhead) else {
                     continue;
                 };
                 let warhead_id = world.interner.intern(&warhead.id);
+                let superweapon = radiation_superweapon_damage(
+                    &world.radiation,
+                    &world.session,
+                    &world.houses,
+                    &world.house_alliances,
+                    &world.interner,
+                    world.substrate.entities.owner_of(stable_id),
+                    site_center,
+                    if rules.radiation.use_global_rad_application_delay {
+                        rules.radiation.application_delay_building
+                    } else {
+                        effective.application_delay_building
+                    },
+                );
                 let receiver = EntityDamageEvent::direct_receiver(
                     stable_id,
                     damage,
@@ -522,7 +572,8 @@ pub(crate) fn apply_building_radiation(
                         ignore_defenses: false,
                         arg6: true,
                     },
-                );
+                )
+                .with_superweapon(superweapon);
                 last_receipt = Some(world.commit_direct_damage_receiver(
                     rules,
                     overlay_registry,
@@ -545,6 +596,31 @@ pub(crate) fn apply_building_radiation(
         }
     }
     last_receipt
+}
+
+#[cfg(feature = "phobos")]
+fn radiation_superweapon_damage(
+    radiation: &crate::sim::radiation::RadiationState,
+    session: &ScenarioSession,
+    houses: &Houses,
+    alliances: &HouseAlliances,
+    interner: &crate::sim::intern::StringInterner,
+    victim_owner: Option<InternedId>,
+    center: (u16, u16),
+    delay: i32,
+) -> Option<SuperweaponDamage> {
+    let victim_owner = victim_owner?;
+    let owner = radiation
+        .superweapon_houses_for_site(center)
+        .find(|&house| {
+            superweapon_protected_house(session, houses, alliances, interner, house)
+                == Some(victim_owner)
+        })?;
+    Some(SuperweaponDamage {
+        owner,
+        frames: delay.max(1),
+        storm: None,
+    })
 }
 
 /// [`apply_foot_radiation`]'s shared application gate: the frame is a

@@ -372,13 +372,12 @@ impl Simulation {
         let mut cells_or_entities_retain_dummy = false;
         parallel::alongside(
             || {
-                entity_digests =
-                    self::entity_digests(
-                        &self.substrate.entities,
-                        &self.bombs,
-                        &self.session,
-                        &entities,
-                    );
+                entity_digests = self::entity_digests(
+                    &self.substrate.entities,
+                    &self.bombs,
+                    &self.session,
+                    &entities,
+                );
                 cells_or_entities_retain_dummy =
                     cells_anchor_dummy(self.map.resolved_terrain.as_ref())
                         || entities_target_dummy(self.map.resolved_terrain.as_ref(), &entities);
@@ -855,6 +854,10 @@ fn hash_projectiles(
             .map(|id| id.index())
             .hash(hasher);
         projectile.payload().bright().hash(hasher);
+        if let Some(source) = projectile.payload().superweapon_house() {
+            b"battlefield-superweapon-projectile-v1".hash(hasher);
+            source.hash(hasher);
+        }
         projectile
             .payload()
             .installed_weapon()
@@ -1423,6 +1426,11 @@ fn hash_radiation(radiation: &RadiationState, hasher: &mut impl Hasher) {
     }
     for site in radiation.sites_in_update_order() {
         site.hash_into(hasher);
+    }
+    let provenance = radiation.superweapon_provenance();
+    if !provenance.is_empty() {
+        b"battlefield-superweapon-radiation-v1".hash(hasher);
+        provenance.hash_into(hasher);
     }
 }
 

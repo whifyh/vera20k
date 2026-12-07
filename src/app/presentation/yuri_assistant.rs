@@ -67,7 +67,7 @@ const DROP_CATEGORIES: [(ObjectCategory, &str); 3] = [
     (ObjectCategory::Vehicle, "VERA:YuriDropVehicles"),
     (ObjectCategory::Aircraft, "VERA:YuriDropAircraft"),
 ];
-const PROTECTION_OPTIONS: [(ProtectionEffect, &str); 5] = [
+const PROTECTION_OPTIONS: [(ProtectionEffect, &str); 6] = [
     (ProtectionEffect::Berserk, "VERA:YuriProtectionBerserk"),
     (ProtectionEffect::Retreat, "VERA:YuriProtectionRetreat"),
     (
@@ -76,6 +76,10 @@ const PROTECTION_OPTIONS: [(ProtectionEffect, &str); 5] = [
     ),
     (ProtectionEffect::Poison, "VERA:YuriProtectionPoison"),
     (ProtectionEffect::Weaken, "VERA:YuriProtectionWeaken"),
+    (
+        ProtectionEffect::SuperweaponImmunity,
+        "VERA:YuriProtectionSuperweaponImmunity",
+    ),
 ];
 const STRIP_HEIGHT: i32 = 100;
 const STRIP_TEXT_SCALE: f32 = 0.75;
@@ -1123,7 +1127,10 @@ fn filter_button(y: i32) -> [i32; 4] {
 }
 
 fn protection_option(y: i32, index: usize) -> [i32; 4] {
-    let count = PROTECTION_OPTIONS.len() as i32;
+    if index + 1 == PROTECTION_OPTIONS.len() {
+        return column(RIGHT, y);
+    }
+    let count = PROTECTION_OPTIONS.len() as i32 - 1;
     let gap = 2;
     let width = (WIDTH - 2 * PAD - (count - 1) * gap) / count;
     [

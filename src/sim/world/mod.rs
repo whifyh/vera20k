@@ -26,6 +26,7 @@
 
 pub(crate) mod authored_load_host;
 mod battlefield_assist;
+pub(crate) mod battlefield_superweapon_immunity;
 pub(crate) use battlefield_assist::BattlefieldAssist;
 pub use battlefield_assist::{
     BattlefieldAssistAction, PlayerProtection, ProtectionEffect, ProtectionResponse,

@@ -598,6 +598,7 @@ fn custom_player_file_resumes_live_navigation_and_fallback_cell() {
             rad_type: None,
             firing_house: None,
             invoker: None,
+            superweapon_house: None,
         },
         live.session.binary_frame(),
         "TEMPERATE",

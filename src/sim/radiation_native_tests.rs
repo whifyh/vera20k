@@ -87,6 +87,7 @@ fn assert_light_lifecycle(map: &str, packet: &'static str) {
             rad_type: None,
             firing_house: None,
             invoker: None,
+            superweapon_house: None,
         };
         let mut state = RadiationState::default();
         let mut events = crate::sim::light_sources::LightingSources::default();
@@ -341,6 +342,7 @@ fn field_operations_match_native_overlap_controls() {
                             rad_type: None,
                             firing_house: None,
                             invoker: None,
+                            superweapon_house: None,
                         },
                         frame,
                         &scene.session.theater(),
@@ -438,6 +440,7 @@ fn restore_rejects_missing_or_duplicate_radiation_update_slots() {
             rad_type: None,
             firing_house: None,
             invoker: None,
+            superweapon_house: None,
         },
         0,
         &sim.session.theater(),
@@ -480,6 +483,7 @@ fn equal_current_fields_with_different_update_order_hash_differently() {
                     rad_type: None,
                     firing_house: None,
                     invoker: None,
+                    superweapon_house: None,
                 },
                 0,
                 &world.session.theater(),
@@ -515,6 +519,7 @@ fn serialized_radius_that_changes_future_decay_is_hash_relevant() {
             rad_type: None,
             firing_house: None,
             invoker: None,
+            superweapon_house: None,
         },
         0,
         &original.session.theater(),

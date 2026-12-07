@@ -83,6 +83,7 @@ fn irradiate_bound(
             rad_type: rad_type.map(str::to_owned),
             firing_house: None,
             invoker: None,
+            superweapon_house: None,
         },
         0,
         sim.session.theater(),

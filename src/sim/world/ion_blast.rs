@@ -57,11 +57,38 @@ pub(crate) struct IonBlast {
     /// 100523D0): the warhead whose applyRipples (10051AE0) raised the blast.
     #[serde(default)]
     ares_warhead: Option<crate::sim::intern::InternedId>,
+    #[serde(skip)]
+    superweapon_owner: Option<crate::sim::intern::InternedId>,
 }
 
 /// The live IonBlastClass vector, in constructor order.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct IonBlasts(Vec<IonBlast>);
+
+impl IonBlasts {
+    pub(super) fn superweapon_owners(&self) -> Vec<Option<crate::sim::intern::InternedId>> {
+        let saved = || self.0.iter().filter(|blast| !blast.skip_forces);
+        if saved().any(|blast| blast.superweapon_owner.is_some()) {
+            saved().map(|blast| blast.superweapon_owner).collect()
+        } else {
+            Vec::new()
+        }
+    }
+
+    pub(super) fn restore_superweapon_owners(
+        &mut self,
+        owners: Vec<Option<crate::sim::intern::InternedId>>,
+    ) {
+        for (blast, owner) in self
+            .0
+            .iter_mut()
+            .filter(|blast| !blast.skip_forces)
+            .zip(owners)
+        {
+            blast.superweapon_owner = owner;
+        }
+    }
+}
 
 /// Dominator ripples between installed worlds. A live world advances them
 /// in Logic (55B64B); the load dialog and shell never visit that pass.
@@ -93,6 +120,10 @@ impl Hash for IonBlast {
         self.coord.hash(state);
         self.frame.hash(state);
         self.skip_forces.hash(state);
+        if let Some(owner) = self.superweapon_owner {
+            b"battlefield-ion-cannon-v1".hash(state);
+            owner.hash(state);
+        }
         if let Some(warhead) = self.ares_warhead {
             b"ares-ion-blast-warhead-v1".hash(state);
             warhead.hash(state);
@@ -135,6 +166,7 @@ pub(crate) fn add_dominator_ion_blast(ion_blasts: &mut IonBlasts, coord: [i32; 3
         frame: 0,
         skip_forces: true,
         ares_warhead: None,
+        superweapon_owner: None,
     });
 }
 
@@ -162,7 +194,7 @@ pub(crate) fn trigger_ion_blast(
     let Some(coord) = trigger_waypoint_ground_coord(session, terrain, waypoint) else {
         return false;
     };
-    add_ion_cannon_blast(ion_blasts, coord);
+    add_ion_cannon_blast(ion_blasts, coord, None);
     true
 }
 
@@ -170,12 +202,17 @@ pub(crate) fn trigger_ion_blast(
 /// frame 0 with its forces on. TAction94 and the Tiberian Sun Ion Cannon
 /// (Firestorm 2.0 SuperClass::Place case 3, `new IonBlast` 0x60BEC6) build
 /// one this way.
-pub(crate) fn add_ion_cannon_blast(ion_blasts: &mut IonBlasts, coord: [i32; 3]) {
+pub(crate) fn add_ion_cannon_blast(
+    ion_blasts: &mut IonBlasts,
+    coord: [i32; 3],
+    superweapon_owner: Option<crate::sim::intern::InternedId>,
+) {
     ion_blasts.0.push(IonBlast {
         coord,
         frame: 0,
         skip_forces: false,
         ares_warhead: None,
+        superweapon_owner,
     });
 }
 
@@ -219,6 +256,7 @@ pub(crate) fn ares_apply_ripples(
         frame: 0,
         skip_forces,
         ares_warhead,
+        superweapon_owner: None,
     });
 }
 
@@ -415,8 +453,11 @@ impl Simulation {
         };
         let wh = self.interner.intern(&warhead.id);
         let mut bridge_changed = false;
+        let source = blast
+            .superweapon_owner
+            .map(super::battlefield_superweapon_immunity::SuperweaponDamage::impact);
         if let Some(deck_z) = deck_z {
-            bridge_changed |= world_receiver::apply_area_damage(
+            bridge_changed |= world_receiver::apply_superweapon_area_damage(
                 self,
                 rules,
                 overlays,
@@ -425,11 +466,12 @@ impl Simulation {
                 warhead,
                 true,
                 (RAD_NO_ATTACKER, None, wh),
+                source,
                 effects,
             )
             .bridge_state_changed;
         }
-        bridge_changed |= world_receiver::apply_area_damage(
+        bridge_changed |= world_receiver::apply_superweapon_area_damage(
             self,
             rules,
             overlays,
@@ -438,6 +480,7 @@ impl Simulation {
             warhead,
             true,
             (RAD_NO_ATTACKER, None, wh),
+            source,
             effects,
         )
         .bridge_state_changed;

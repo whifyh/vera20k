@@ -115,6 +115,13 @@ use crate::sim::world::lifecycle::ObjectPlacementScope;
 use crate::sim::world::remove_exploding_overlay;
 use crate::sim::world::roll_terrain_deformation;
 use crate::sim::world::submit_under_attack_warning;
+#[path = "receiver_area.rs"]
+mod receiver_area;
+pub(crate) use receiver_area::{
+    apply_area_damage, apply_area_damage_in_run, apply_area_damage_in_run_with_target,
+    apply_superweapon_area_damage,
+};
+use receiver_area::{tag_superweapon_receivers, would_take_superweapon_damage};
 pub(crate) use receiver_death::handle_death;
 #[cfg(feature = "phobos")]
 pub(crate) use receiver_radiation::apply_building_radiation;
@@ -454,176 +461,9 @@ pub(crate) fn collect_area(
     )
 }
 
-/// `Apply_area_damage @ 0x00489280` outside a damage transaction (an
-/// anim's landing at `0x00423EAB`, the Psychic Dominator at `0x0053B16B`, a
-/// bomb's fuse at `0x006FA712`):
-/// the area's receivers around `impact` committed in order, then area rocking
-/// (`0x00489B49`) and bridge damage (`0x00489E87`). `origin` is the source object, the source
-/// house and the warhead's id.
-/// `affects_tiberium` gates only the per-cell Reduce_Tiberium call at
-/// `0x00489648..0x00489665` (original gamemd.exe); all other area effects remain active.
-pub(crate) fn apply_area_damage(
-    world: &mut Simulation,
-    rules: &RuleSet,
-    overlay_registry: Option<&OverlayTypeRegistry>,
-    impact: ProjectileCoord,
-    damage: i32,
-    warhead: &WarheadType,
-    affects_tiberium: bool,
-    origin: (u64, Option<InternedId>, InternedId),
-    effects: &mut FrameEffects<'_>,
-) -> AreaDamageApply {
-    let mut run = ReceiverRun::default().with_effects(effects);
-    let mut pings = Vec::new();
-    let (death, crit_active, area_result) = apply_area_damage_in_run(
-        world,
-        &mut run,
-        rules,
-        overlay_registry,
-        impact,
-        damage,
-        warhead,
-        affects_tiberium,
-        origin,
-        &mut pings,
-    );
-    let navigation = run.finish();
-    let receipt = world.absorb_noncombat_damage_effects(rules, death, pings, navigation, effects);
-    AreaDamageApply {
-        bridge_state_changed: receipt.bridge_state_changed,
-        crit_active,
-        area_result,
-    }
-}
-
-/// What one [`apply_area_damage`] or [`apply_area_damage_in_run`] changed
-/// besides its receivers.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub(crate) struct AreaDamageApply {
-    pub(crate) bridge_state_changed: bool,
-    /// Phobos `WarheadTypeExt::Crit_Active`: a damage-animation selection that
-    /// follows the area damage reads it for the `Crit.AnimList` swap.
-    pub(crate) crit_active: bool,
-    /// The native `AreaDamage` receipt: the water-unit gate and the Iron
-    /// Curtain animation substitution read it.
-    pub(crate) area_result: AreaDamageResult,
-}
-
-/// [`apply_area_damage`] inside a damage transaction (a TerrainClass death's
-/// C4 at `0x0071BABF`, a dying carrier's bomb at `0x0070267F`): the receivers
-/// commit in `run`, then area rocking and bridge damage. Their effects go
-/// back to the receiver that set the area off, their pings onto `pings` in
-/// order.
-pub(crate) fn apply_area_damage_in_run(
-    world: &mut Simulation,
-    run: &mut ReceiverRun,
-    rules: &RuleSet,
-    overlay_registry: Option<&OverlayTypeRegistry>,
-    impact: ProjectileCoord,
-    damage: i32,
-    warhead: &WarheadType,
-    affects_tiberium: bool,
-    origin: (u64, Option<InternedId>, InternedId),
-    pings: &mut Vec<UnderAttackEvent>,
-) -> (DeathEffects, bool, AreaDamageResult) {
-    apply_area_damage_in_run_with_target(
-        world,
-        run,
-        rules,
-        overlay_registry,
-        impact,
-        damage,
-        warhead,
-        affects_tiberium,
-        origin,
-        None,
-        pings,
-    )
-}
-
-/// [`apply_area_damage_in_run`] with Phobos `WarheadTypeExt::DamageAreaWithTarget`'s
-/// `DamageAreaTarget` (`WarheadType/Body.cpp:137..146`): the target the
-/// per-target pass of a warhead without `CellSpread` visits. Stock never
-/// reads it.
-pub(crate) fn apply_area_damage_in_run_with_target(
-    world: &mut Simulation,
-    run: &mut ReceiverRun,
-    rules: &RuleSet,
-    overlay_registry: Option<&OverlayTypeRegistry>,
-    impact: ProjectileCoord,
-    damage: i32,
-    warhead: &WarheadType,
-    affects_tiberium: bool,
-    origin: (u64, Option<InternedId>, InternedId),
-    area_target: Option<u64>,
-    pings: &mut Vec<UnderAttackEvent>,
-) -> (DeathEffects, bool, AreaDamageResult) {
-    let area = collect_area_at(
-        world,
-        rules,
-        overlay_registry,
-        impact,
-        damage,
-        warhead,
-        affects_tiberium,
-        origin,
-        run.effects(),
-    );
-    let mut effects = DeathEffects::default();
-    #[cfg(test)]
-    append_fixture_tiberium(
-        &mut world.receiver_fixture,
-        &mut effects.tiberium_reduction_requests,
-    );
-    #[cfg(any(test, feature = "test-support"))]
-    effects.wall_mutations.extend(area.aoe.wall_mutations);
-    #[cfg(any(test, feature = "test-support"))]
-    effects
-        .cell_target_detaches
-        .extend(area.aoe.cell_target_detaches);
-    // Phobos `MapClass_DamageArea @ 0x489286`: a direct `DamageArea` caller's
-    // per-target pass runs before the native area damage, exactly like the
-    // bullet path.
-    #[cfg(feature = "phobos")]
-    let crit_active = super::crit::detonate(
-        world,
-        run,
-        rules,
-        overlay_registry,
-        warhead,
-        origin.2,
-        origin.0,
-        origin.1,
-        impact,
-        area_target,
-        &area.aoe.receivers,
-        &mut effects,
-    );
-    #[cfg(not(feature = "phobos"))]
-    let _ = area_target;
-    #[cfg(not(feature = "phobos"))]
-    let crit_active = false;
-    let (nested, area_result) = commit_area_with_dispatch(
-        world,
-        run,
-        &area.aoe.receivers,
-        rules,
-        overlay_registry,
-        pings,
-    );
-    effects.append(nested);
-    let tail = continue_area_damage(
-        world,
-        run,
-        rules,
-        overlay_registry,
-        area.continuation,
-        area_result,
-        pings,
-    );
-    effects.append(tail);
-    (effects, crit_active, area_result)
-}
+use crate::sim::world::battlefield_superweapon_immunity::{
+    SuperweaponDamage, protect_from_superweapon, superweapon_protected_house,
+};
 
 /// Original AreaDamage call arguments and the layer selected at489357..48958D,
 /// retained across synchronous receiver callbacks. The source is the original
@@ -856,8 +696,19 @@ pub(crate) fn commit_area_with_dispatch(
 ) -> (DeathEffects, AreaDamageResult) {
     let current_tick = receiver_tick(&world.receiver_fixture, world.session.binary_frame());
 
-    let isolation_armed =
-        area_near_center_ic_isolation_armed(receivers, &world.substrate.entities, current_tick);
+    let isolation_armed = area_near_center_ic_isolation_armed(
+        receivers,
+        &world.substrate.entities,
+        current_tick,
+        |victim| {
+            world.substrate.entities.get(victim).is_some_and(|entity| {
+                world
+                    .session
+                    .battlefield_assist
+                    .has_superweapon_curtain(entity)
+            })
+        },
+    );
     let mut effects = DeathEffects::default();
     let mut dispatched = false;
 
@@ -1285,6 +1136,45 @@ fn commit_entity(
         let event = &debug_event;
         let target_id = event.target_id;
         let attacker_id = event.attacker_id;
+        if event.damage > 0
+            && !scenario_no_damage
+            && let Some(source) = event.superweapon
+            && let Some(house) = superweapon_protected_house(
+                &world.session,
+                &world.houses,
+                &world.house_alliances,
+                &world.interner,
+                source.owner,
+            )
+            && let Some(target) = world.substrate.entities.get(target_id)
+            && target.owner() == house
+            && target.lifecycle.object_alive()
+            && target.health.current() > 0
+            && (world
+                .session
+                .battlefield_assist
+                .has_superweapon_curtain(target)
+                || would_take_superweapon_damage(
+                    &world.substrate.entities,
+                    &world.interner,
+                    &world.houses,
+                    &world.house_alliances,
+                    world.map.resolved_terrain.as_ref(),
+                    rules,
+                    event,
+                    current_tick,
+                ))
+            && let Some(target) = world.substrate.entities.get_mut(target_id)
+        {
+            protect_from_superweapon(
+                &mut world.session.battlefield_assist,
+                target,
+                current_tick as i32,
+                source,
+            );
+            caller_damage.write(&mut world.voxel_type_damage, rules, 0);
+            break 'receiver;
+        }
         run.selected_units.retain(|&id| id != target_id);
         if world
             .substrate
@@ -3115,7 +3005,8 @@ fn nuke_maker(
             .map(|name| interner.intern(name)),
         true,
     )
-    .with_installed_weapon(Some(interner.intern(&weapon.id)));
+    .with_installed_weapon(Some(interner.intern(&weapon.id)))
+    .with_superweapon_house(detonation.payload.superweapon_house());
     if let Some(bullet) = super::FiredBullet::launched(
         &substrate.entities,
         &*interner,
@@ -3765,6 +3656,9 @@ fn emit_detonation_receivers<'r>(
                     .get(detonation.source_id)
                     .map(|entity| entity.owner()),
                 invoker: (detonation.source_id != 0).then_some(detonation.source_id),
+                superweapon_house: detonation.payload.superweapon_house().filter(|_| {
+                    crate::sim::world::battlefield_superweapon_immunity::assist_mode(&world.session)
+                }),
             });
     }
 
@@ -3974,7 +3868,7 @@ fn emit_detonation_receivers<'r>(
             // Phobos keeps `BulletExt::FirerHouse` once the owner is gone.
             let source_house =
                 detonation_source_house(&world.substrate.entities, &world.projectiles, detonation);
-            let area = collect_area_at(
+            let mut area = collect_area_at(
                 world,
                 rules,
                 overlay_registry,
@@ -3989,6 +3883,19 @@ fn emit_detonation_receivers<'r>(
                 ),
                 run.effects(),
             );
+            let superweapon = detonation.payload.superweapon_house().map(|owner| {
+                let mut source = SuperweaponDamage::impact(owner);
+                if detonation
+                    .payload
+                    .installed_weapon()
+                    .and_then(|weapon| world.interner.weapon_type(weapon, rules))
+                    .is_some_and(|weapon| weapon.rad_level > 0)
+                {
+                    source.frames = source.frames.max(rules.radiation.application_delay);
+                }
+                source
+            });
+            tag_superweapon_receivers(&mut area.aoe.receivers, superweapon);
             #[cfg(test)]
             append_fixture_tiberium(
                 &mut world.receiver_fixture,

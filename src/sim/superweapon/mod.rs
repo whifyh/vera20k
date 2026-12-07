@@ -2380,6 +2380,7 @@ pub(crate) fn tick_active_superweapon_effects(
     );
     sim.publish_trigger_effects(chrono);
     let storm = lightning_storm::process(sim, rules, overlay_registry, frame_effects);
+    sim.tick_battlefield_superweapon_curtains();
     if rules.ares_form() {
         unit_delivery::tick(sim, rules, overlay_registry, frame_effects);
         chronosphere::ares_tick_chrono_warps(sim, rules, overlay_registry, frame_effects);

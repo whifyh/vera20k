@@ -431,6 +431,7 @@ fn a_bound_radiation_type_tints_the_field_with_its_own_color() {
                 rad_type: bound.map(str::to_owned),
                 firing_house: None,
                 invoker: None,
+                superweapon_house: None,
             },
             0,
             "TEMPERATE",
@@ -465,5 +466,8 @@ fn the_module_tint_folds_into_the_custom_tint() {
         with_module_tint((0x001F, 250), Some(([0xFF, 0x00, 0x00], 0.5))),
         (0xF81F, 750)
     );
-    assert_eq!(with_module_tint((0, 0), Some(([0, 0, 0], -0.25))), (0, -250));
+    assert_eq!(
+        with_module_tint((0, 0), Some(([0, 0, 0], -0.25))),
+        (0, -250)
+    );
 }

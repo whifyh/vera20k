@@ -1033,6 +1033,9 @@ pub struct ProjectilePayload {
     /// out. Not part of the world hash.
     #[serde(default)]
     ares_range: Option<i32>,
+    // Offline assist saves attribution in its trailer alongside radiation.
+    #[serde(skip)]
+    superweapon_house: Option<InternedId>,
 }
 
 #[cfg(feature = "phobos")]
@@ -1063,6 +1066,18 @@ impl ProjectilePayload {
             #[cfg(feature = "phobos")]
             source_house: None,
             ares_range: None,
+            superweapon_house: None,
+        }
+    }
+
+    pub(crate) fn superweapon_house(&self) -> Option<InternedId> {
+        self.superweapon_house
+    }
+
+    pub(crate) fn with_superweapon_house(self, superweapon_house: Option<InternedId>) -> Self {
+        Self {
+            superweapon_house,
+            ..self
         }
     }
 
@@ -1511,6 +1526,10 @@ impl Projectile {
     #[cfg(feature = "phobos")]
     pub fn phobos_firer_house(&self) -> Option<InternedId> {
         self.phobos_firer_house
+    }
+
+    pub(crate) fn set_superweapon_house(&mut self, owner: InternedId) {
+        self.payload.superweapon_house = Some(owner);
     }
 
     /// Ares BulletExt NukeSW.

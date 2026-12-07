@@ -191,9 +191,19 @@ pub(crate) struct EntityDamageEvent {
     /// `DeathWeapon`. False keeps native `CurrentWeaponNumber`.
     pub(crate) suicide_self: bool,
     pub(crate) damage_writeback: Option<DamageWriteback>,
+    pub(crate) superweapon:
+        Option<crate::sim::world::battlefield_superweapon_immunity::SuperweaponDamage>,
 }
 
 impl EntityDamageEvent {
+    pub(crate) fn with_superweapon(
+        mut self,
+        source: Option<crate::sim::world::battlefield_superweapon_immunity::SuperweaponDamage>,
+    ) -> Self {
+        self.superweapon = source;
+        self
+    }
+
     pub(crate) fn with_damage_writeback(mut self, writeback: Option<DamageWriteback>) -> Self {
         self.damage_writeback = writeback;
         self
@@ -228,6 +238,7 @@ impl EntityDamageEvent {
             adjacent_ground_cell_record: false,
             suicide_self: false,
             damage_writeback: None,
+            superweapon: None,
         }
     }
 
@@ -253,6 +264,7 @@ impl EntityDamageEvent {
             adjacent_ground_cell_record: false,
             suicide_self: false,
             damage_writeback: None,
+            superweapon: None,
         }
     }
 }
@@ -837,10 +849,11 @@ pub(super) fn area_near_center_ic_isolation_armed(
     receivers: &[combat_aoe::AreaDamageReceiver],
     entities: &EntityStore,
     current_tick: u64,
+    assisted: impl Fn(u64) -> bool,
 ) -> bool {
     receivers.iter().any(|receiver| {
         matches!(receiver, combat_aoe::AreaDamageReceiver::Entity(event)
-            if event_arms_ic_isolation(event, entities, current_tick))
+            if !assisted(event.target_id) && event_arms_ic_isolation(event, entities, current_tick))
     })
 }
 

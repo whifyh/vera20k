@@ -332,7 +332,7 @@ fn world_replacement_leaves_damaging_and_warhead_mapped_blasts_with_their_world(
     .unwrap();
     let mut outgoing = Simulation::new();
     add_dominator_ion_blast(&mut outgoing.ion_blasts, [10, 20, 0]);
-    add_ion_cannon_blast(&mut outgoing.ion_blasts, [30, 40, 0]);
+    add_ion_cannon_blast(&mut outgoing.ion_blasts, [30, 40, 0], None);
     ares_apply_ripples(
         &mut outgoing.interner,
         &mut outgoing.ion_blasts,
@@ -340,7 +340,7 @@ fn world_replacement_leaves_damaging_and_warhead_mapped_blasts_with_their_world(
         rules.warhead("RIPPLE").unwrap(),
     );
     let mut incoming = Simulation::new();
-    add_ion_cannon_blast(&mut incoming.ion_blasts, [70, 80, 0]);
+    add_ion_cannon_blast(&mut incoming.ion_blasts, [70, 80, 0], None);
     let incoming_hash = incoming.state_hash();
 
     let mut ripples = RetainedDominatorRipples::default();

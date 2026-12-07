@@ -166,6 +166,8 @@ const DEBRIS_LANDS: [i32; 4] = [1, 3, 4, 11];
 /// The debris count's bounds (`0x0053A622 PUSH 4 ; PUSH 2`).
 const DEBRIS_COUNT: (i32, i32) = (2, 4);
 
+use crate::sim::world::battlefield_superweapon_immunity::{StormSource, SuperweaponDamage};
+
 /// The storm's globals. Owned here; the world hash folds the fields in
 /// declaration order, the Ares ones only once set (the `Hash` impl below).
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -206,6 +208,25 @@ pub struct LightningStorm {
     /// processed in this order. Empty under the default 1.
     #[serde(default)]
     more: Vec<LightningStorm>,
+}
+
+impl LightningStorm {
+    fn damage_source(&self) -> Option<SuperweaponDamage> {
+        let owner = self.owner?;
+        Some(SuperweaponDamage {
+            owner,
+            frames: 2,
+            storm: Some(StormSource(owner, self.start_frame, self.cell)),
+        })
+    }
+
+    pub(crate) fn has_pending_damage(&self, source: StormSource) -> bool {
+        std::iter::once(self).chain(self.more.iter()).any(|storm| {
+            storm.active
+                && storm.damage_source().and_then(|damage| damage.storm) == Some(source)
+                && (!storm.time_to_end || !storm.clouds_manifesting.is_empty())
+        })
+    }
 }
 
 /// The stock globals hash as the derived hash did, in declaration order; an
@@ -1312,10 +1333,19 @@ pub(super) fn ground_strike(
     [x, y, _]: [i32; 3],
     frame_effects: &mut FrameEffects<'_>,
 ) -> bool {
+    let source = sim.lightning_storm.instance(slot).damage_source();
     if rules.ares_form()
         && let Some(storm) = ares::storm_at(&sim.interner, &sim.lightning_storm, rules, slot)
     {
-        return ares::ground_strike(sim, rules, overlay_registry, storm, [x, y], frame_effects);
+        return ares::ground_strike(
+            sim,
+            rules,
+            overlay_registry,
+            storm,
+            [x, y],
+            source,
+            frame_effects,
+        );
     }
     let general = &rules.general;
     let (target, centre) = {
@@ -1456,7 +1486,7 @@ pub(super) fn ground_strike(
             });
         // The striking instance's house.
         let house = sim.lightning_storm.instance(slot).owner;
-        bridge_changed = crate::sim::combat::world_receiver::apply_area_damage(
+        bridge_changed = crate::sim::combat::world_receiver::apply_superweapon_area_damage(
             sim,
             rules,
             overlay_registry,
@@ -1465,6 +1495,7 @@ pub(super) fn ground_strike(
             warhead,
             true,
             (crate::sim::combat::RAD_NO_ATTACKER, house, warhead_ref),
+            source,
             frame_effects,
         )
         .bridge_state_changed;

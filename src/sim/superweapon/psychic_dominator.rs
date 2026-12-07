@@ -84,6 +84,7 @@ use crate::sim::world::FrameChannel;
 use crate::sim::world::FrameEffects;
 use crate::sim::world::ObjectSubstrate;
 use crate::sim::world::WorldMap;
+use crate::sim::world::battlefield_superweapon_immunity::SuperweaponDamage;
 use crate::sim::world::gated::LifecycleTestEvents;
 use crate::sim::world::lifecycle::ObjectPlacementScope;
 use crate::sim::world::next_cell_object;
@@ -578,7 +579,7 @@ fn mind_control_area(
             sim.lightning_storm.first_owner()
         };
         let [x, y, z] = coords;
-        bridge_changed = crate::sim::combat::world_receiver::apply_area_damage(
+        bridge_changed = crate::sim::combat::world_receiver::apply_superweapon_area_damage(
             sim,
             rules,
             overlay_registry,
@@ -587,6 +588,7 @@ fn mind_control_area(
             warhead,
             true,
             (crate::sim::combat::RAD_NO_ATTACKER, storm_house, warhead_id),
+            sim.psychic_dominator.owner.map(SuperweaponDamage::impact),
             frame_effects,
         )
         .bridge_state_changed;
@@ -1065,7 +1067,7 @@ fn ares_fire(
     {
         let [x, y, z] = coords;
         let warhead_id = sim.interner.intern(&name);
-        bridge_changed = crate::sim::combat::world_receiver::apply_area_damage(
+        bridge_changed = crate::sim::combat::world_receiver::apply_superweapon_area_damage(
             sim,
             rules,
             overlay_registry,
@@ -1074,6 +1076,7 @@ fn ares_fire(
             warhead,
             true,
             (crate::sim::combat::RAD_NO_ATTACKER, owner, warhead_id),
+            owner.map(SuperweaponDamage::impact),
             frame_effects,
         )
         .bridge_state_changed;

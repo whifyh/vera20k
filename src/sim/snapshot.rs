@@ -121,6 +121,7 @@ const BATTLEFIELD_STRIKE_AIRCRAFT_TRAILER: &[u8] = b"VERA20K Battlefield Strike 
 const BATTLEFIELD_ASSIST_ATTACK_TRAILER: &[u8] = b"VERA20K Battlefield Assist Attack\x01";
 const LEGACY_BATTLEFIELD_DEBUFFS_TRAILER: &[u8] = b"VERA20K Battlefield Debuffs\x01";
 const BATTLEFIELD_DEBUFFS_TRAILER: &[u8] = b"VERA20K Battlefield Debuffs\x02";
+const SUPERWEAPON_IMMUNITY_TRAILER: &[u8] = b"VERA20K Superweapon Immunity\x01";
 const SNAPSHOT_ENVELOPE_VERSION: u32 = 2;
 
 /// Neutral type identity shared by the retained sidebar and its save envelope.
@@ -909,6 +910,10 @@ impl GameSnapshot {
             bytes.extend_from_slice(BATTLEFIELD_DEBUFFS_TRAILER);
             bytes.extend(save_codec::serialize(debuffs)?);
         }
+        if let Some(immunity) = sim.battlefield_superweapon_immunity_for_save() {
+            bytes.extend_from_slice(SUPERWEAPON_IMMUNITY_TRAILER);
+            bytes.extend(save_codec::serialize(&immunity)?);
+        }
         Ok(bytes)
     }
 
@@ -1353,11 +1358,16 @@ impl GameSnapshot {
             trailing = remainder;
         }
         if let Some(data) = trailing.strip_prefix(BATTLEFIELD_DEBUFFS_TRAILER) {
-            snapshot
-                .sim
-                .restore_battlefield_debuffs(save_codec::deserialize(data)?);
+            let (debuffs, remainder) = save_codec::deserialize_with_remainder(data)?;
+            snapshot.sim.restore_battlefield_debuffs(debuffs);
+            trailing = remainder;
         } else if let Some(data) = trailing.strip_prefix(LEGACY_BATTLEFIELD_DEBUFFS_TRAILER) {
             snapshot.sim.restore_legacy_battlefield_debuffs(data)?;
+        }
+        if let Some(data) = trailing.strip_prefix(SUPERWEAPON_IMMUNITY_TRAILER) {
+            snapshot
+                .sim
+                .restore_battlefield_superweapon_immunity(save_codec::deserialize(data)?);
         }
         Ok(snapshot)
     }

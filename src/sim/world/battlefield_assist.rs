@@ -94,6 +94,7 @@ pub enum ProtectionEffect {
     // Bit 3 remains reserved for the legacy Stop command.
     Poison = 4,
     Weaken = 5,
+    SuperweaponImmunity = 6,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
@@ -101,6 +102,8 @@ pub struct ProtectionEffects(u8);
 
 impl ProtectionEffects {
     const LEGACY_STOP: u8 = 1 << 3;
+    const SUPPORTED: u8 =
+        ((1 << (ProtectionEffect::SuperweaponImmunity as u8 + 1)) - 1) & !Self::LEGACY_STOP;
 
     pub fn contains(self, effect: ProtectionEffect) -> bool {
         self.0 & (1 << effect as u8) != 0
@@ -193,6 +196,8 @@ pub(crate) struct BattlefieldAssist {
     protection: BattlefieldProtection,
     #[serde(skip)]
     debuffs: BTreeMap<u64, ProtectionDebuffs>,
+    #[serde(skip)]
+    pub(super) superweapon_curtains: super::battlefield_superweapon_immunity::SuperweaponCurtains,
     /// Open-topped riders take separate Logic turns during one volley. Only
     /// the first interception in the frame retasks their shared carrier.
     #[serde(skip)]
@@ -230,12 +235,29 @@ impl BattlefieldAssist {
     }
 }
 
-pub(super) fn battlefield_assist_mode(
+pub(crate) fn battlefield_assist_mode(
     session: &crate::sim::scenario_session::ScenarioSession,
 ) -> bool {
     use crate::sim::scenario_session::ScenarioGameMode::{Campaign, Skirmish};
     !session.execution_topology().is_lockstep()
         && matches!(session.game_mode(), Campaign | Skirmish)
+}
+
+/// The currently played house owns protection in an offline match.
+pub(super) fn active_protection(
+    session: &crate::sim::scenario_session::ScenarioSession,
+    houses: &crate::sim::houses::Houses,
+) -> Option<(InternedId, ProtectionEffects)> {
+    let settings = &session.battlefield_assist.protection.settings;
+    if settings.is_empty() || !battlefield_assist_mode(session) {
+        return None;
+    }
+    let house = session.current_house()?;
+    let settings = settings.get(&house)?;
+    (settings.enabled
+        && !settings.effects.is_empty()
+        && houses.get(&house).is_some_and(|house| !house.is_defeated()))
+    .then_some((house, settings.effects))
 }
 
 impl Simulation {
@@ -285,7 +307,7 @@ impl Simulation {
         }
         protection.settings.retain(|house, settings| {
             let legacy_stop = settings.effects.0 & ProtectionEffects::LEGACY_STOP != 0;
-            settings.effects.0 &= 0x37;
+            settings.effects.0 &= ProtectionEffects::SUPPORTED;
             if legacy_stop && settings.effects.is_empty() {
                 settings.effects = ProtectionEffects::default();
             }
@@ -317,27 +339,8 @@ impl Simulation {
         self.session.battlefield_assist.protection = protection;
     }
 
-    /// The currently played house owns protection in an offline match.
     fn active_protection(&self) -> Option<(InternedId, ProtectionEffects)> {
-        if self
-            .session
-            .battlefield_assist
-            .protection
-            .settings
-            .is_empty()
-            || !self.battlefield_assist_mode()
-        {
-            return None;
-        }
-        let house = self.session.current_house()?;
-        let settings = self.battlefield_assist_protection(house);
-        (settings.enabled
-            && !settings.effects.is_empty()
-            && self
-                .houses
-                .get(&house)
-                .is_some_and(|house| !house.is_defeated()))
-        .then_some((house, settings.effects))
+        active_protection(&self.session, &self.houses)
     }
 
     /// Team scripts install their attack missions directly. Catch those orders
@@ -521,6 +524,9 @@ impl Simulation {
         let Some((house, response)) = self.active_protection() else {
             return false;
         };
+        if response.0 & !(1 << ProtectionEffect::SuperweaponImmunity as u8) == 0 {
+            return false;
+        }
         let Some(TargetKind::Entity(target)) = target else {
             return false;
         };
@@ -1468,12 +1474,14 @@ impl Simulation {
         let protection = self.battlefield_protection_for_save();
         let debuffs = self.battlefield_debuffs_for_save();
         let unlimited_supers = self.battlefield_unlimited_supers_for_save();
+        let superweapon_curtains = self.battlefield_superweapon_curtains();
         let air_support = self.battlefield_air_support_for_save();
         let strike_aircraft = self.battlefield_strike_aircraft();
         if controls.is_none()
             && protection.is_none()
             && debuffs.is_none()
             && unlimited_supers.is_none()
+            && superweapon_curtains.is_empty()
             && air_support.is_none()
             && strike_aircraft.is_none()
         {
@@ -1496,6 +1504,10 @@ impl Simulation {
         if let Some(house) = unlimited_supers {
             b"battlefield-assist-unlimited-supers-v1".hash(&mut hasher);
             house.hash(&mut hasher);
+        }
+        if !superweapon_curtains.is_empty() {
+            b"battlefield-superweapon-curtains-v1".hash(&mut hasher);
+            superweapon_curtains.hash(&mut hasher);
         }
         if let Some(air_support) = air_support {
             b"battlefield-assist-air-support-v1".hash(&mut hasher);
@@ -2565,7 +2577,7 @@ mod tests {
                                 .is_weakened()
                         );
                     }
-                    Retreat => unreachable!(),
+                    Retreat | ProtectionEffect::SuperweaponImmunity => unreachable!(),
                 }
                 let damages: Vec<_> = sim
                     .projectiles
@@ -2750,6 +2762,328 @@ mod tests {
         let restored = restored.battlefield_assist_protection(local);
         assert!(restored.effects.is_empty());
         assert!(!restored.enabled);
+    }
+
+    fn enable_superweapon_immunity(sim: &mut Simulation, rules: &RuleSet) {
+        for action in [
+            BattlefieldAssistAction::SetProtectionEnabled(true),
+            BattlefieldAssistAction::SetProtectionEffect {
+                effect: ProtectionEffect::SuperweaponImmunity,
+                enabled: true,
+            },
+        ] {
+            assert!(apply(sim, rules, action));
+        }
+    }
+
+    #[test]
+    fn superweapon_immunity_curtains_infantry_and_buildings_before_damage() {
+        use crate::sim::combat::{EntityDamageEvent, RAD_NO_ATTACKER, ReceiverCallFlags};
+        use crate::sim::superweapon::invulnerability::{InvulnKind, is_invulnerable};
+        use crate::sim::world::battlefield_superweapon_immunity::SuperweaponDamage;
+
+        let (mut sim, rules, local) = protection_scene();
+        let enemy = sim.interner.get("Enemy").unwrap();
+        let infantry = sim
+            .spawn_object("RIDER", "Local", 10, 10, 0, &rules)
+            .unwrap();
+        let building = sim
+            .spawn_object("PLANT", "Local", 11, 10, 0, &rules)
+            .unwrap();
+        let enemy_unit = sim
+            .spawn_object("RIDER", "Enemy", 12, 10, 0, &rules)
+            .unwrap();
+        let wh = sim.intern("");
+        let hit = |target, source| {
+            EntityDamageEvent::direct_receiver(
+                target,
+                80,
+                0,
+                RAD_NO_ATTACKER,
+                Some(source),
+                wh,
+                ReceiverCallFlags {
+                    ignore_defenses: true,
+                    arg6: false,
+                },
+            )
+            .with_superweapon(Some(SuperweaponDamage::impact(source)))
+        };
+
+        sim.commit_direct_damage_receiver(
+            &rules,
+            None,
+            hit(infantry, enemy),
+            &mut FrameEffects::default(),
+        );
+        assert_eq!(sim.entities().get(infantry).unwrap().health.current(), 20);
+        enable_superweapon_immunity(&mut sim, &rules);
+        for (target, hp) in [(infantry, 20), (building, 200)] {
+            sim.commit_direct_damage_receiver(
+                &rules,
+                None,
+                hit(target, enemy),
+                &mut FrameEffects::default(),
+            );
+            let entity = sim.entities().get(target).unwrap();
+            assert_eq!(entity.health.current(), hp);
+            let state = entity.invulnerability.as_ref().unwrap();
+            assert_eq!(state.kind(), InvulnKind::IronCurtain);
+            assert!(is_invulnerable(Some(state), sim.session.binary_frame()));
+        }
+        sim.commit_direct_damage_receiver(
+            &rules,
+            None,
+            hit(enemy_unit, local),
+            &mut FrameEffects::default(),
+        );
+        assert_eq!(sim.entities().get(enemy_unit).unwrap().health.current(), 20);
+        let expiry = sim.session.binary_frame().wrapping_add(15);
+        sim.session.set_binary_frame_for_test(expiry);
+        sim.tick_battlefield_superweapon_curtains();
+        assert!(!is_invulnerable(
+            sim.entities()
+                .get(infantry)
+                .unwrap()
+                .invulnerability
+                .as_ref(),
+            sim.session.binary_frame()
+        ));
+    }
+
+    #[test]
+    fn superweapon_immunity_lasts_until_the_striking_storm_ends() {
+        use crate::sim::combat::{EntityDamageEvent, RAD_NO_ATTACKER, ReceiverCallFlags};
+        use crate::sim::superweapon::invulnerability::is_invulnerable;
+        use crate::sim::superweapon::lightning_storm::{LightningStorm, request_end};
+        use crate::sim::world::battlefield_superweapon_immunity::{StormSource, SuperweaponDamage};
+
+        let (mut sim, rules, [_, enemy, _]) = scenario();
+        enable_superweapon_immunity(&mut sim, &rules);
+        let victim = sim
+            .spawn_object("YURI", "Local", 10, 10, 0, &rules)
+            .unwrap();
+        let cell = (10, 10);
+        *sim.lightning_storm = LightningStorm::raging_for_test(enemy, cell);
+        let warhead = sim.intern("");
+        let hit = EntityDamageEvent::direct_receiver(
+            victim,
+            80,
+            0,
+            RAD_NO_ATTACKER,
+            Some(enemy),
+            warhead,
+            ReceiverCallFlags {
+                ignore_defenses: true,
+                arg6: false,
+            },
+        )
+        .with_superweapon(Some(SuperweaponDamage {
+            owner: enemy,
+            frames: 2,
+            storm: Some(StormSource(enemy, -1, cell)),
+        }));
+        sim.commit_direct_damage_receiver(&rules, None, hit, &mut FrameEffects::default());
+        for frame in 1..=30 {
+            sim.session.set_binary_frame_for_test(frame);
+            sim.tick_battlefield_superweapon_curtains();
+            let entity = sim.entities().get(victim).unwrap();
+            assert_eq!(entity.health.current(), 100);
+            assert!(is_invulnerable(entity.invulnerability.as_ref(), frame));
+        }
+        request_end(&mut sim.lightning_storm);
+        for frame in 31..=32 {
+            sim.session.set_binary_frame_for_test(frame);
+            sim.tick_battlefield_superweapon_curtains();
+        }
+        assert!(!is_invulnerable(
+            sim.entities().get(victim).unwrap().invulnerability.as_ref(),
+            32
+        ));
+    }
+
+    #[test]
+    fn superweapon_immunity_blocks_a_launched_nuke_after_loading_its_flight() {
+        use crate::sim::projectile::{
+            ProjectileDetonation, ProjectileDetonationReason, cell_ground_coord,
+        };
+        use crate::sim::superweapon::construct_house_supers;
+        use crate::sim::superweapon::invulnerability::is_invulnerable;
+
+        let (mut sim, _, [_, enemy, _]) = scenario();
+        let rules = RuleSet::from_ini(&crate::sim::arena_fixture::clear_ground_ini(
+            "[InfantryTypes]\n0=E2\n[E2]\nStrength=100\nSpeed=4\nArmor=none\n\
+             [SuperWeaponTypes]\n0=NukeSpecial\n[NukeSpecial]\nType=MultiMissile\n\
+             [VehicleTypes]\n0=CARRIER\n[CARRIER]\nStrength=100\nPrimary=NukePayload\n\
+             [NukePayload]\nDamage=300\nSpeed=100\nProjectile=DOWN\nWarhead=BLAST\nRadLevel=120\n\
+             [DOWN]\nVertical=yes\nArm=2\nAcceleration=1\nDetonationAltitude=30000\n\
+             [Warheads]\n0=BLAST\n1=RadSite\n[BLAST]\nCellSpread=3\nPercentAtMax=1\n\
+             Verses=100%,100%,100%,100%,100%,100%,100%,100%,100%,100%,100%\n\
+             [RadSite]\nRadiation=yes\n\
+             Verses=100%,100%,100%,100%,100%,100%,100%,100%,100%,100%,100%\n\
+             [Radiation]\nRadDurationMultiple=1\nRadApplicationDelay=16\n\
+             RadLevelDelay=16\nRadLevelFactor=.2\nRadSiteWarhead=RadSite\n",
+        ))
+        .unwrap();
+        crate::sim::arena_fixture::flat_ground(&mut sim, &rules);
+        enable_superweapon_immunity(&mut sim, &rules);
+        let cell = (10, 10);
+        let infantry = sim
+            .spawn_object("E2", "Local", cell.0, cell.1, 0, &rules)
+            .unwrap();
+        let control = sim
+            .spawn_object("E2", "Rival", cell.0 + 1, cell.1, 0, &rules)
+            .unwrap();
+        construct_house_supers(
+            &mut sim.interner,
+            &mut sim.native_unique_ids,
+            &mut sim.super_weapons,
+            0,
+            &rules,
+            enemy,
+            false,
+        );
+        sim.super_weapons.set_unlimited_house(Some(enemy));
+        let nuke = sim.interner.get("NukeSpecial").unwrap();
+        assert!(rules.weapon("NukePayload").is_some());
+        assert!(sim.place_super_weapon(
+            &rules,
+            enemy,
+            nuke,
+            cell,
+            None,
+            &mut FrameEffects::default()
+        ));
+        sim.super_weapons.set_unlimited_house(None);
+        assert!(
+            sim.projectiles
+                .iter()
+                .any(|(_, shot)| shot.payload().superweapon_house() == Some(enemy))
+        );
+
+        let save = GameSnapshot::save(&sim, 0, 0, "Nuke in flight", 0);
+        let mut sim = GameSnapshot::load(&save)
+            .unwrap()
+            .restore_references_for_test()
+            .unwrap();
+        crate::sim::arena_fixture::flat_ground(&mut sim, &rules);
+        sim.resolve_type_handles(&rules);
+        let (&id, shot) = sim.projectiles.iter().next().unwrap();
+        assert_eq!(shot.payload().superweapon_house(), Some(enemy));
+        // Deliver the impact the projectile AI hands to combat. The fixture
+        // exercises launch, save/restore and damage without depending on
+        // unrelated flight speed or the optional NUKEBALL animation.
+        let impact = ProjectileDetonation {
+            projectile_id: id,
+            source_id: shot.source_id(),
+            target: shot.target(),
+            impact: cell_ground_coord(sim.map.resolved_terrain.as_ref(), cell.0, cell.1),
+            payload: shot.payload(),
+            reason: ProjectileDetonationReason::ReachedTarget,
+        };
+        sim.commit_logic_projectile_detonations(
+            &rules,
+            None,
+            &[impact],
+            &mut FrameEffects::default(),
+        );
+        assert!(sim.radiation.site_at(cell).is_some());
+        let entity = sim.entities().get(infantry).unwrap();
+        assert_eq!(entity.health.current(), 100);
+        assert!(is_invulnerable(
+            entity.invulnerability.as_ref(),
+            sim.session.binary_frame()
+        ));
+        assert!(
+            sim.entities()
+                .get(control)
+                .is_none_or(|entity| entity.health.current() < 100)
+        );
+    }
+
+    #[test]
+    fn superweapon_immunity_tracks_nuclear_radiation_through_a_save() {
+        use crate::sim::combat::world_receiver::apply_foot_radiation;
+        use crate::sim::radiation::RadDetonation;
+        use crate::sim::superweapon::invulnerability::is_invulnerable;
+
+        let (mut sim, _, [local, enemy, _]) = scenario();
+        let rules = RuleSet::from_ini(&crate::sim::arena_fixture::clear_ground_ini(
+            "[InfantryTypes]\n0=E2\n[E2]\nStrength=100\nSpeed=4\nArmor=none\n\
+             [Warheads]\n0=RadSite\n[RadSite]\nRadiation=yes\n\
+             Verses=100%,100%,100%,100%,100%,100%,100%,100%,100%,100%,100%\n\
+             [Radiation]\nRadDurationMultiple=1\nRadApplicationDelay=16\n\
+             RadLevelDelay=16\nRadLevelFactor=.2\nRadSiteWarhead=RadSite\n",
+        ))
+        .unwrap();
+        crate::sim::arena_fixture::flat_ground(&mut sim, &rules);
+        enable_superweapon_immunity(&mut sim, &rules);
+        let irradiated = sim.spawn_object("E2", "Local", 10, 10, 0, &rules).unwrap();
+        let ordinary = sim.spawn_object("E2", "Local", 15, 15, 0, &rules).unwrap();
+        for (cell, source) in [(10, Some(enemy)), (15, None)] {
+            sim.radiation.apply_detonation(
+                RadDetonation {
+                    rx: cell,
+                    ry: cell,
+                    rad_level: 120,
+                    spread: 1,
+                    rad_type: None,
+                    firing_house: None,
+                    invoker: None,
+                    superweapon_house: source,
+                },
+                0,
+                sim.session.theater(),
+                &rules,
+                sim.map.resolved_terrain.as_ref(),
+                &mut sim.lighting_sources,
+            );
+        }
+        let save = GameSnapshot::save(&sim, 0, 0, "Nuclear radiation", 0);
+        let mut sim = GameSnapshot::load(&save)
+            .unwrap()
+            .into_simulation_for_test();
+        crate::sim::arena_fixture::flat_ground(&mut sim, &rules);
+        assert!(
+            sim.battlefield_assist_protection(local)
+                .effects
+                .contains(ProtectionEffect::SuperweaponImmunity)
+        );
+        for frame in [16, 32, 48] {
+            sim.session.set_binary_frame_for_test(frame);
+            assert!(
+                apply_foot_radiation(
+                    &mut sim,
+                    &rules,
+                    irradiated,
+                    None,
+                    &mut FrameEffects::default()
+                )
+                .is_some()
+            );
+            let entity = sim.entities().get(irradiated).unwrap();
+            assert_eq!(entity.health.current(), 100);
+            assert!(is_invulnerable(entity.invulnerability.as_ref(), frame));
+        }
+        assert!(
+            apply_foot_radiation(
+                &mut sim,
+                &rules,
+                ordinary,
+                None,
+                &mut FrameEffects::default()
+            )
+            .is_some()
+        );
+        assert!(sim.entities().get(ordinary).unwrap().health.current() < 100);
+        assert!(!is_invulnerable(
+            sim.entities()
+                .get(irradiated)
+                .unwrap()
+                .invulnerability
+                .as_ref(),
+            64
+        ));
     }
 
     #[test]

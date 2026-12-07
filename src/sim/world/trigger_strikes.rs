@@ -238,7 +238,10 @@ pub(crate) fn launch_nuke_payload_at_cell(
         weapon.projectile.as_deref().map(|id| interner.intern(id)),
         false,
     )
-    .with_installed_weapon(Some(interner.intern(&weapon.id)));
+    .with_installed_weapon(Some(interner.intern(&weapon.id)))
+    .with_superweapon_house(
+        warning_house.filter(|_| super::battlefield_assist::battlefield_assist_mode(session)),
+    );
     let stable_id = substrate.allocate_stable_id();
     let native_id = next_native_runtime_id(&mut *native_unique_ids_slot);
     if let Some(owner) = warning_house {
