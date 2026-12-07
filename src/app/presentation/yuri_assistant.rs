@@ -45,7 +45,7 @@ const DISPLAY_ROW: i32 = 46;
 const FILTER_TOP: i32 = 95;
 const DISPLAY_HEIGHT: i32 = 102;
 const ACTION_ROW: i32 = 113;
-const ACTION_HEIGHT: i32 = 222 + 2 * ROW;
+const ACTION_HEIGHT: i32 = 222 + (1 + PROTECTION_ROWS) * ROW;
 const STRIKE_ROW: i32 = 24;
 const STRIKE_VISIBLE_ROWS: usize = 6;
 const HOUSE_ROW: i32 = 32;
@@ -81,6 +81,8 @@ const PROTECTION_OPTIONS: [(ProtectionEffect, &str); 6] = [
         "VERA:YuriProtectionSuperweaponImmunity",
     ),
 ];
+const PROTECTION_COLUMNS: usize = 3;
+const PROTECTION_ROWS: i32 = PROTECTION_OPTIONS.len().div_ceil(PROTECTION_COLUMNS) as i32;
 const STRIP_HEIGHT: i32 = 100;
 const STRIP_TEXT_SCALE: f32 = 0.75;
 const STRIP_PLAYERS: usize = 8;
@@ -974,13 +976,16 @@ impl Layout {
         ACTION_ROW + self.filters_height()
     }
 
+    fn protection_y(self, actions: ActionState) -> i32 {
+        self.actions_y() + ROW + loan_height(actions)
+    }
+
+    fn air_strikes_y(self, actions: ActionState) -> i32 {
+        self.protection_y(actions) + (1 + PROTECTION_ROWS) * ROW
+    }
+
     fn strike_selector(self, actions: ActionState) -> [i32; 4] {
-        [
-            PAD,
-            self.actions_y() + 4 * ROW + loan_height(actions),
-            WIDTH - 2 * PAD,
-            CONTROL_HEIGHT,
-        ]
+        wide_control(self.air_strikes_y(actions) + ROW)
     }
 
     fn strike_option(self, row: usize) -> [i32; 4] {
@@ -1052,21 +1057,14 @@ impl Layout {
         }
         if let Some(actions) = self.actions {
             let y = self.actions_y();
+            let protection_y = self.protection_y(actions);
+            let air_strikes_y = self.air_strikes_y(actions);
             for (bounds, control) in [
                 (column(LEFT, y), Control::ForceOrders),
                 (column(RIGHT, y), Control::BorrowUnits),
-                (
-                    column(LEFT, y + ROW + loan_height(actions)),
-                    Control::Protection,
-                ),
-                (
-                    column(LEFT, y + 3 * ROW + loan_height(actions)),
-                    Control::AirStrikes,
-                ),
-                (
-                    column(RIGHT, y + 3 * ROW + loan_height(actions)),
-                    Control::UnlimitedSupers,
-                ),
+                (wide_control(protection_y), Control::Protection),
+                (column(LEFT, air_strikes_y), Control::AirStrikes),
+                (column(RIGHT, air_strikes_y), Control::UnlimitedSupers),
             ] {
                 if inside(bounds, point) {
                     return Some(control);
@@ -1076,10 +1074,7 @@ impl Layout {
                 return Some(Control::ReturnAll);
             }
             for (index, (mode, _)) in PROTECTION_OPTIONS.into_iter().enumerate() {
-                if inside(
-                    protection_option(y + ROW + loan_height(actions), index),
-                    point,
-                ) {
+                if inside(protection_option(protection_y, index), point) {
                     return Some(Control::ProtectionOption(mode));
                 }
             }
@@ -1113,6 +1108,10 @@ fn column(x: i32, y: i32) -> [i32; 4] {
     [x, y, COLUMN, CONTROL_HEIGHT]
 }
 
+fn wide_control(y: i32) -> [i32; 4] {
+    [PAD, y, WIDTH - 2 * PAD, CONTROL_HEIGHT]
+}
+
 fn loan_height(actions: ActionState) -> i32 {
     if actions.borrowed > 0 { ROW } else { 0 }
 }
@@ -1127,18 +1126,18 @@ fn filter_button(y: i32) -> [i32; 4] {
 }
 
 fn protection_option(y: i32, index: usize) -> [i32; 4] {
-    if index + 1 == PROTECTION_OPTIONS.len() {
-        return column(RIGHT, y);
-    }
-    let count = PROTECTION_OPTIONS.len() as i32 - 1;
-    let gap = 2;
-    let width = (WIDTH - 2 * PAD - (count - 1) * gap) / count;
-    [
-        PAD + index as i32 * (width + gap),
-        y + ROW,
-        width,
-        CONTROL_HEIGHT,
-    ]
+    let column = index % PROTECTION_COLUMNS;
+    let row = index / PROTECTION_COLUMNS;
+    let gap = RIGHT - LEFT - COLUMN;
+    let width = 96;
+    let x = PAD + column as i32 * (width + gap);
+    // The last column has room for the full Superweapon Immunity label.
+    let width = if column + 1 == PROTECTION_COLUMNS {
+        WIDTH - PAD - x
+    } else {
+        width
+    };
+    [x, y + (row as i32 + 1) * ROW, width, CONTROL_HEIGHT]
 }
 
 fn drop_tab(y: i32, width: i32, index: usize) -> [i32; 4] {
@@ -2371,8 +2370,8 @@ fn panel_instances(
                 SUBTLE,
                 false,
             );
-            let protection_y = y + ROW + loan_height(actions);
-            let strikes_y = protection_y + 2 * ROW;
+            let protection_y = layout.protection_y(actions);
+            let strikes_y = layout.air_strikes_y(actions);
             for (bounds, active, key) in [
                 (
                     column(LEFT, y),
@@ -2385,7 +2384,7 @@ fn panel_instances(
                     "VERA:YuriBorrowUnits",
                 ),
                 (
-                    column(LEFT, protection_y),
+                    wide_control(protection_y),
                     actions.protection.enabled,
                     "VERA:YuriProtection",
                 ),
@@ -2970,8 +2969,15 @@ mod tests {
         layout.actions = Some(player_actions(0));
         assert_eq!(hit_at(layout, 243.0, 123.0), Some(Control::BorrowUnits));
         assert_eq!(hit_at(layout, 56.0, 149.0), Some(Control::Protection));
-        assert_eq!(hit_at(layout, 56.0, 197.0), Some(Control::AirStrikes));
-        assert_eq!(hit_at(layout, 244.0, 197.0), Some(Control::UnlimitedSupers));
+        assert_eq!(hit_at(layout, 290.0, 149.0), Some(Control::Protection));
+        assert_eq!(
+            hit_at(layout, 290.0, 197.0),
+            Some(Control::ProtectionOption(
+                ProtectionEffect::SuperweaponImmunity
+            ))
+        );
+        assert_eq!(hit_at(layout, 56.0, 221.0), Some(Control::AirStrikes));
+        assert_eq!(hit_at(layout, 244.0, 221.0), Some(Control::UnlimitedSupers));
 
         layout.actions = Some(player_actions(1));
         assert_eq!(hit_at(layout, 243.0, 149.0), Some(Control::ReturnAll));
@@ -2984,15 +2990,15 @@ mod tests {
                 Some(Control::ProtectionOption(mode))
             );
         }
-        assert_eq!(hit_at(layout, 56.0, 245.0), Some(Control::StrikeMenu));
-        assert_eq!(hit_at(layout, 56.0, 272.0), Some(Control::OpenDropPicker));
+        assert_eq!(hit_at(layout, 56.0, 269.0), Some(Control::StrikeMenu));
+        assert_eq!(hit_at(layout, 56.0, 296.0), Some(Control::OpenDropPicker));
         layout.strike_menu = Some(StrikeRows {
             total: 8,
             first: 2,
             count: 3,
         });
-        assert_eq!(hit_at(layout, 56.0, 272.0), Some(Control::StrikeChoice(2)));
-        assert_eq!(hit_at(layout, 56.0, 296.0), Some(Control::StrikeChoice(3)));
+        assert_eq!(hit_at(layout, 56.0, 296.0), Some(Control::StrikeChoice(2)));
+        assert_eq!(hit_at(layout, 56.0, 320.0), Some(Control::StrikeChoice(3)));
     }
 
     #[test]
