@@ -882,6 +882,18 @@ impl FireQuery for WorldQuery<'_, '_> {
         combat_weapon::select_naval_targeting_weapon(subject.obj, facts.as_ref())
     }
 
+    fn ignores_land_and_naval_targeting(&self) -> bool {
+        let subject = self.subject;
+        let Some(TargetKind::Entity(target)) = subject.target else {
+            return false;
+        };
+        subject.session.battlefield_assist.is_osprey_strike_target(
+            subject.obj,
+            subject.firer.stable_id(),
+            target,
+        )
+    }
+
     /// T17 calls the shared703860 owner with `(1, firerHouse)` at6FC25B.
     /// This explicit sensor query deliberately has no alliance/owned shortcut.
     fn visual_state(&mut self) -> i32 {

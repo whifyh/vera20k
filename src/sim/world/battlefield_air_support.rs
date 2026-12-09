@@ -45,6 +45,20 @@ impl BattlefieldAssist {
     pub(in crate::sim::world) fn strikes_enabled(&self) -> bool {
         self.air_support.strikes_enabled
     }
+
+    pub(crate) fn is_osprey_strike_target(
+        &self,
+        aircraft: &ObjectType,
+        plane: u64,
+        target: u64,
+    ) -> bool {
+        is_osprey(aircraft)
+            && self
+                .air_support
+                .strikes
+                .get(&target)
+                .is_some_and(|strike| strike.aircraft.contains(&plane))
+    }
 }
 
 impl Simulation {
@@ -273,14 +287,13 @@ impl Simulation {
             return true;
         };
         let terrain = self.map.resolved_terrain.as_ref();
-        if aircraft.locomotor == LocomotorKind::Rocket {
+        if aircraft.locomotor == LocomotorKind::Rocket || is_osprey(aircraft) {
             return !air_movement::is_high_flying(target, terrain, Some((rules, &self.interner)));
         }
         if aircraft.land_targeting != 1 {
             return true;
         }
-        // Match the weapon's native water-target gate. In particular the
-        // Osprey's depth charge selects submarines rather than surface ships.
+        // Other naval strike choices use their native water-target gate.
         let Some(target_type) = self.interner.object_type(target.type_ref(), rules) else {
             return false;
         };
@@ -555,6 +568,10 @@ impl Simulation {
             );
         }
     }
+}
+
+fn is_osprey(aircraft: &ObjectType) -> bool {
+    aircraft.locomotor == LocomotorKind::Fly && aircraft.id.eq_ignore_ascii_case("ASW")
 }
 
 fn boris_mig_type(rules: &RuleSet) -> &str {

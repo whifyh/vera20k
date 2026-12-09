@@ -624,6 +624,10 @@ pub(crate) trait FireQuery {
     fn in_range(&mut self) -> bool;
     /// vt+0x2E8, the naval target selector; -1 refuses (T40).
     fn naval_selector(&mut self) -> i32;
+    /// Battlefield Assist Ospreys may engage their marked land and surface targets.
+    fn ignores_land_and_naval_targeting(&self) -> bool {
+        false
+    }
     /// The target's vt+0x68 GetVisualState(1, firer's house) (T17).
     fn visual_state(&mut self) -> i32;
     /// The target's vt+0x54 IsHighFlying and vt+0x50 (below two levels).
@@ -1198,13 +1202,15 @@ fn techno(facts: &FireFacts, query: &mut impl FireQuery, check_range: bool) -> F
         if query.high_flying() {
             water = false;
         }
-        if target.on_bridge {
-            water = false;
-        } else if water && query.naval_selector() == -1 {
-            return Illegal;
-        }
-        if query.low_flying() && !water && firer_type.land_targeting == 1 {
-            return Illegal;
+        if !query.ignores_land_and_naval_targeting() {
+            if target.on_bridge {
+                water = false;
+            } else if water && query.naval_selector() == -1 {
+                return Illegal;
+            }
+            if query.low_flying() && !water && firer_type.land_targeting == 1 {
+                return Illegal;
+            }
         }
     } else {
         // T41 `0x006FC7EB..0x006FC868`.

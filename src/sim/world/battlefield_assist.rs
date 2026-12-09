@@ -2231,7 +2231,18 @@ mod tests {
     }
 
     #[test]
-    fn battlefield_osprey_strike_reaches_a_submarine() {
+    fn battlefield_osprey_strikes_land_and_naval_targets() {
+        for (name, x) in [("TANK", 11), ("BOAT", 14), ("SUB", 16)] {
+            assert_battlefield_osprey_strike(name, x, false);
+        }
+    }
+
+    #[test]
+    fn battlefield_osprey_strike_reuses_a_mig_mark() {
+        assert_battlefield_osprey_strike("TANK", 11, true);
+    }
+
+    fn assert_battlefield_osprey_strike(name: &str, x: u16, switch_from_mig: bool) {
         use BattlefieldAssistAction::{SetMigStrikes, SetMigTarget, SetStrikeAircraft};
         let (mut sim, rules, _) = battlefield_air_support_scene();
         crate::sim::arena_fixture::flood(
@@ -2243,65 +2254,44 @@ mod tests {
         let osprey = Simulation::battlefield_strike_choices(&rules)
             .find_map(|(index, unit)| (unit.id == "ASW").then_some(index))
             .unwrap();
-        let tank = sim
-            .spawn_object("TANK", "Enemy", 11, 16, 0, &rules)
-            .unwrap();
-        let boat = sim
-            .spawn_object("BOAT", "Enemy", 14, 16, 0, &rules)
-            .unwrap();
-        let sub = sim.spawn_object("SUB", "Enemy", 16, 16, 0, &rules).unwrap();
-        assert!(apply(&mut sim, &rules, SetStrikeAircraft(Some(osprey))));
+        let target = sim.spawn_object(name, "Enemy", x, 16, 0, &rules).unwrap();
         assert!(apply(&mut sim, &rules, SetMigStrikes(true)));
-        assert_eq!(
-            sim.battlefield_strike_actions([tank, boat, sub], &rules),
-            [SetMigTarget {
-                id: sub,
-                marked: true
-            }]
-        );
-        for id in [tank, boat] {
-            assert!(!apply(&mut sim, &rules, SetMigTarget { id, marked: true }));
+        if !switch_from_mig {
+            assert!(apply(&mut sim, &rules, SetStrikeAircraft(Some(osprey))));
         }
-        assert!(apply(
-            &mut sim,
-            &rules,
-            SetMigTarget {
-                id: sub,
-                marked: true
-            }
-        ));
-        sim.tick_battlefield_strikes(&rules, &mut FrameEffects::default());
-        let plane = sim
-            .entities()
-            .values()
-            .find(|plane| sim.interner.resolve(plane.type_ref()) == "ASW")
-            .expect("an Osprey takes off for the submarine");
-        assert_eq!(plane.attack_target.target(), Some(TargetKind::Entity(sub)));
-        let mut flight = Vec::new();
-        for frame in 0..300 {
+        let mark = SetMigTarget {
+            id: target,
+            marked: true,
+        };
+        assert_eq!(sim.battlefield_strike_actions([target], &rules), [mark]);
+        assert!(apply(&mut sim, &rules, mark));
+        if switch_from_mig {
+            sim.tick_battlefield_strikes(&rules, &mut FrameEffects::default());
+            assert!(sim.entities().values().any(|plane| {
+                sim.interner.resolve(plane.type_ref()) == "BPLN"
+                    && plane.attack_target.target() == Some(TargetKind::Entity(target))
+            }));
+            assert!(apply(&mut sim, &rules, SetStrikeAircraft(Some(osprey))));
+            assert!(sim.battlefield_strike_is_target(target));
+        }
+
+        let mut launched = false;
+        for _ in 0..600 {
             crate::sim::superweapon::chronosphere_tests::step(&mut sim, &rules);
-            if frame % 30 == 0 {
-                flight.extend(sim.entities().values().filter_map(|plane| {
-                    (sim.interner.resolve(plane.type_ref()) == "ASW").then(|| {
-                        (
-                            frame,
-                            plane.position,
-                            plane.mission.current().known(),
-                            plane.mission.handler_state(),
-                            plane.navigation.nav_com(),
-                        )
-                    })
-                }));
-            }
+            launched |= sim.entities().values().any(|plane| {
+                sim.interner.resolve(plane.type_ref()) == "ASW"
+                    && plane.attack_target.target() == Some(TargetKind::Entity(target))
+            });
             if sim
                 .entities()
-                .get(sub)
+                .get(target)
                 .is_none_or(|entity| entity.health.current() < 200)
             {
+                assert!(launched, "an Osprey must launch for {name}");
                 return;
             }
         }
-        panic!("the Osprey did not damage the submarine: {flight:?}");
+        panic!("an Osprey did not damage {name} (launched: {launched})");
     }
 
     #[test]

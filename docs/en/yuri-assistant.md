@@ -114,7 +114,7 @@ type and show as many entries as fit. Scroll over a card to see more players.
   MiGs are selected by default. Other choices come from the active rules and
   can include Harriers, Black Eagles, Ospreys and V3 rockets. Aircraft track the
   marked object. Missiles enter from outside the playable area and fly toward
-  the target's position at launch. Ospreys target submarines under the stock rules.
+  the target's position at launch. Air Strike Ospreys can attack land and naval targets.
   The target carries an amber marker. Press **J** again to clear a fully marked
   selection. Switching strike types preserves the marks. Clearing a mark,
   switching types or turning the feature off recalls active planes. Missiles
