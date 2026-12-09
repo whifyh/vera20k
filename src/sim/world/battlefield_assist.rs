@@ -1906,13 +1906,19 @@ mod tests {
     fn battlefield_air_support_scene() -> (Simulation, RuleSet, InternedId) {
         let (mut sim, _, [local, _, _]) = scenario();
         let rules = RuleSet::from_ini(&crate::sim::arena_fixture::clear_ground_ini(
-            "[General]\nParadropRadius=1024\n\
+            "[Water]\nFloat=100%\nTrack=0%\nFoot=0%\n\
+             [General]\nParadropRadius=1024\n\
              V3RocketType=V3ROCKET\nV3RocketTiltFrames=60\nV3RocketPitchInitial=0.21\n\
              V3RocketPitchFinal=0.5\nV3RocketTurnRate=0.05\nV3RocketAcceleration=0.4\n\
              V3RocketAltitude=768\nV3RocketDamage=200\nV3RocketBodyLength=256\n\
-             V3RocketLazyCurve=yes\n[CombatDamage]\nV3Warhead=ROCKETWH\n\
+             V3RocketLazyCurve=yes\n\
+             DMislType=DMISL\nDMislTiltFrames=60\nDMislAltitude=768\nDMislTurnRate=0.08\n\
+             DMislDamage=300\nDMislBodyLength=128\n\
+             CMislType=CMISL\nCMislTiltFrames=100\nCMislAltitude=768\nCMislTurnRate=0.10\n\
+             CMislDamage=200\nCMislBodyLength=128\n\
+             [CombatDamage]\nV3Warhead=ROCKETWH\nDMislWarhead=ROCKETWH\nCMislWarhead=ROCKETWH\n\
              [InfantryTypes]\n0=RIDER\n[RIDER]\nStrength=100\nSpeed=4\n\
-             [AircraftTypes]\n0=PDPLANE\n1=BPLN\n2=ORCA\n3=V3ROCKET\n4=SPYP\n\
+             [AircraftTypes]\n0=PDPLANE\n1=BPLN\n2=ORCA\n3=V3ROCKET\n4=SPYP\n5=ASW\n6=DMISL\n7=CMISL\n\
              [PDPLANE]\nStrength=400\nSpeed=15\nAmmo=100\nLandable=no\nSelectable=no\n\
              Primary=ParaDropWeapon\nMoveToShroud=yes\nPitchAngle=0\nROT=2\nSpawned=yes\n\
              Locomotor={4A582746-9839-11D1-B709-00A024DDAFD1}\nMovementZone=Fly\n\
@@ -1924,17 +1930,32 @@ mod tests {
              Locomotor={4A582746-9839-11D1-B709-00A024DDAFD1}\nMovementZone=Fly\n\
              [V3ROCKET]\nStrength=50\nSpeed=15\nSpawned=yes\nMissileSpawn=yes\nAmmo=1\n\
              Locomotor={B7B49766-E576-11d3-9BD9-00104B972FE8}\nMovementZone=Fly\n\
+             [DMISL]\nStrength=50\nSpeed=18\nSpawned=yes\nMissileSpawn=yes\nAmmo=1\n\
+             Locomotor={B7B49766-E576-11d3-9BD9-00104B972FE8}\nMovementZone=Fly\n\
+             [CMISL]\nStrength=50\nSpeed=20\nSpawned=yes\nMissileSpawn=yes\nAmmo=1\n\
+             Locomotor={B7B49766-E576-11d3-9BD9-00104B972FE8}\nMovementZone=Fly\n\
              [SPYP]\nCategory=AirLift\nStrength=200\nSpeed=15\nAmmo=100\nPrimary=TestMissile\n\
              Locomotor={4A582746-9839-11D1-B709-00A024DDAFD1}\nMovementZone=Fly\n\
+             [ASW]\nStrength=30\nSpeed=12\nAmmo=1\nLandable=yes\nSpawned=yes\nROT=5\n\
+             NavalTargeting=2\nLandTargeting=1\nPrimary=ASWBomb\nMovementRestrictedTo=Water\nFlightLevel=1500\n\
+             Locomotor={4A582746-9839-11D1-B709-00A024DDAFD1}\nMovementZone=Fly\n\
+             [ASWBomb]\nDamage=50\nROF=3\nRange=3\nSpeed=30\nProjectile=DepthCharge\nWarhead=APSPLASH\n\
+             [DepthCharge]\nArm=2\nProximity=yes\nRanged=yes\nROT=1\nImage=none\n\
              [ParaDropWeapon]\nDamage=1\nROF=100\nRange=4\nSpeed=30\nProjectile=TestRocket\nWarhead=AP\n\
              [TestMissile]\nDamage=20\nROF=10\nRange=4\nSpeed=70\nProjectile=TestRocket\nWarhead=AP\n\
              [TestRocket]\nAG=yes\nAA=yes\nROT=5\nImage=none\n\
-             [Warheads]\n0=AP\n1=ROCKETWH\n\
+             [Warheads]\n0=AP\n1=ROCKETWH\n2=APSPLASH\n\
+             [APSPLASH]\nCellSpread=0.5\nPercentAtMax=0.8\n\
+             Verses=25%,25%,25%,75%,100%,100%,65%,65%,60%,25%,100%\n\
              [ROCKETWH]\nCellSpread=1.5\nPercentAtMax=1\n\
              Verses=100%,100%,100%,100%,100%,100%,100%,100%,100%,100%,100%\n\
              [AP]\nVerses=100%,100%,100%,100%,100%,100%,100%,100%,100%,100%,100%\n\
-             [VehicleTypes]\n0=TANK\n[TANK]\nStrength=200\nSpeed=6\n\
-             Locomotor={4A582741-9839-11D1-B709-00A024DDAFD1}\n",
+             [VehicleTypes]\n0=TANK\n1=BOAT\n2=SUB\n[TANK]\nStrength=200\nSpeed=6\n\
+             Locomotor={4A582741-9839-11D1-B709-00A024DDAFD1}\n\
+             [BOAT]\nStrength=200\nSpeed=6\nNaval=yes\nSpeedType=Float\nMovementZone=Water\n\
+             Locomotor={2BEA74E1-7CCA-11D3-BE14-00104B62A16C}\n\
+             [SUB]\nStrength=200\nSpeed=4\nNaval=yes\nSpeedType=Float\nMovementZone=Water\nUnderwater=yes\n\
+             Locomotor={2BEA74E1-7CCA-11D3-BE14-00104B62A16C}\n",
         ))
         .unwrap();
         crate::sim::arena_fixture::flat_ground(&mut sim, &rules);
@@ -2140,7 +2161,7 @@ mod tests {
                 .iter()
                 .map(|(_, unit)| unit.id.as_str())
                 .collect::<Vec<_>>(),
-            ["ORCA", "V3ROCKET"]
+            ["ORCA", "V3ROCKET", "ASW", "DMISL", "CMISL"]
         );
         let harrier = choices[0].0;
         let target = sim
@@ -2210,11 +2231,95 @@ mod tests {
     }
 
     #[test]
-    fn battlefield_air_strikes_launch_a_v3_rocket_that_finishes_after_unmarking() {
+    fn battlefield_osprey_strike_reaches_a_submarine() {
+        use BattlefieldAssistAction::{SetMigStrikes, SetMigTarget, SetStrikeAircraft};
+        let (mut sim, rules, _) = battlefield_air_support_scene();
+        crate::sim::arena_fixture::flood(
+            &mut sim,
+            &rules,
+            32,
+            (12..=19).flat_map(|x| (12..=19).map(move |y| (x, y))),
+        );
+        let osprey = Simulation::battlefield_strike_choices(&rules)
+            .find_map(|(index, unit)| (unit.id == "ASW").then_some(index))
+            .unwrap();
+        let tank = sim
+            .spawn_object("TANK", "Enemy", 11, 16, 0, &rules)
+            .unwrap();
+        let boat = sim
+            .spawn_object("BOAT", "Enemy", 14, 16, 0, &rules)
+            .unwrap();
+        let sub = sim.spawn_object("SUB", "Enemy", 16, 16, 0, &rules).unwrap();
+        assert!(apply(&mut sim, &rules, SetStrikeAircraft(Some(osprey))));
+        assert!(apply(&mut sim, &rules, SetMigStrikes(true)));
+        assert_eq!(
+            sim.battlefield_strike_actions([tank, boat, sub], &rules),
+            [SetMigTarget {
+                id: sub,
+                marked: true
+            }]
+        );
+        for id in [tank, boat] {
+            assert!(!apply(&mut sim, &rules, SetMigTarget { id, marked: true }));
+        }
+        assert!(apply(
+            &mut sim,
+            &rules,
+            SetMigTarget {
+                id: sub,
+                marked: true
+            }
+        ));
+        sim.tick_battlefield_strikes(&rules, &mut FrameEffects::default());
+        let plane = sim
+            .entities()
+            .values()
+            .find(|plane| sim.interner.resolve(plane.type_ref()) == "ASW")
+            .expect("an Osprey takes off for the submarine");
+        assert_eq!(plane.attack_target.target(), Some(TargetKind::Entity(sub)));
+        let mut flight = Vec::new();
+        for frame in 0..300 {
+            crate::sim::superweapon::chronosphere_tests::step(&mut sim, &rules);
+            if frame % 30 == 0 {
+                flight.extend(sim.entities().values().filter_map(|plane| {
+                    (sim.interner.resolve(plane.type_ref()) == "ASW").then(|| {
+                        (
+                            frame,
+                            plane.position,
+                            plane.mission.current().known(),
+                            plane.mission.handler_state(),
+                            plane.navigation.nav_com(),
+                        )
+                    })
+                }));
+            }
+            if sim
+                .entities()
+                .get(sub)
+                .is_none_or(|entity| entity.health.current() < 200)
+            {
+                return;
+            }
+        }
+        panic!("the Osprey did not damage the submarine: {flight:?}");
+    }
+
+    #[test]
+    fn battlefield_strike_rockets_enter_from_the_edge_and_finish_after_unmarking() {
+        for (name, edge) in [("V3ROCKET", 0), ("DMISL", 1), ("CMISL", 2), ("V3ROCKET", 3)] {
+            assert_battlefield_strike_rocket_flight(name, edge);
+        }
+    }
+
+    fn assert_battlefield_strike_rocket_flight(name: &str, edge: u8) {
         use BattlefieldAssistAction::{SetMigStrikes, SetMigTarget, SetStrikeAircraft};
         let (mut sim, rules, local) = battlefield_air_support_scene();
+        sim.houses
+            .get_mut(&local)
+            .unwrap()
+            .set_waypoint_edge_for_test(edge);
         let rocket = Simulation::battlefield_strike_choices(&rules)
-            .find_map(|(index, unit)| (unit.id == "V3ROCKET").then_some(index))
+            .find_map(|(index, unit)| (unit.id == name).then_some(index))
             .unwrap();
         let target = sim
             .spawn_object("TANK", "Enemy", 16, 16, 0, &rules)
@@ -2233,10 +2338,20 @@ mod tests {
         let missile = sim
             .entities()
             .values()
-            .find(|entity| sim.interner.resolve(entity.type_ref()) == "V3ROCKET")
-            .expect("a V3 rocket launches without a ground unit");
+            .find(|entity| sim.interner.resolve(entity.type_ref()) == name)
+            .unwrap_or_else(|| panic!("{name} could not enter at edge {edge}"));
         let id = missile.stable_id();
-        let location = crate::sim::movement::ground_pose::position_world_coord(&missile.position);
+        let cell = |missile: &GameEntity| {
+            let coord = crate::sim::movement::ground_pose::position_world_coord(&missile.position);
+            (
+                crate::util::lepton::lepton_to_cell_packed(coord.x) as u16,
+                crate::util::lepton::lepton_to_cell_packed(coord.y) as u16,
+            )
+        };
+        assert!(
+            !sim.battlefield_airdrop_contains(cell(missile)),
+            "{name} starts outside edge {edge}"
+        );
         assert_eq!(missile.owner(), local);
         assert!(apply(
             &mut sim,
@@ -2247,19 +2362,21 @@ mod tests {
             }
         ));
         let mut sim = restore_battlefield_air_support_scene(&sim, &rules);
-        let mut flew = false;
+        let mut entered = false;
         for _ in 0..700 {
             crate::sim::superweapon::chronosphere_tests::step(&mut sim, &rules);
             let Some(missile) = sim.entities().get(id) else {
                 break;
             };
-            flew |= crate::sim::movement::ground_pose::position_world_coord(&missile.position)
-                != location;
+            entered |= sim.battlefield_airdrop_contains(cell(missile));
         }
-        assert!(flew);
+        assert!(
+            entered,
+            "{name} must enter the playable map from edge {edge}"
+        );
         assert!(
             !sim.entities().contains(id),
-            "the V3 rocket must finish its flight"
+            "{name} must finish its flight from edge {edge}"
         );
         assert!(
             sim.entities()

@@ -6,7 +6,8 @@ use crate::map::entities::EntityCategory;
 use crate::rules::locomotor_type::LocomotorKind;
 use crate::rules::object_type::{ObjectCategory, ObjectType, TechnoTypeCategory};
 use crate::rules::ruleset::RuleSet;
-use crate::sim::combat::TargetKind;
+use crate::rules::terrain_rules::LandType;
+use crate::sim::combat::{TargetKind, combat_weapon};
 use crate::sim::components::DriveCoord;
 use crate::sim::intern::InternedId;
 use crate::sim::mission::MissionType;
@@ -16,7 +17,7 @@ use crate::sim::superweapon::paradrop::{self, Payload};
 use crate::sim::world::PlacementEvidence;
 use crate::sim::world::world_spawn::construct_object_limbo_at_height;
 use crate::util::direction_tables::facing16_between;
-use crate::util::lepton::lepton_to_cell;
+use crate::util::fixed_math::ra2_speed_to_leptons_per_frame;
 
 use super::{
     BattlefieldAssist, BattlefieldAssistAction, FrameEffects, Simulation, live_assist_subject,
@@ -184,11 +185,14 @@ impl Simulation {
     pub fn battlefield_strike_actions(
         &self,
         ids: impl IntoIterator<Item = u64>,
+        rules: &RuleSet,
     ) -> Vec<BattlefieldAssistAction> {
+        let aircraft = self.battlefield_strike_aircraft_type(rules);
         let targets: Vec<_> = ids
             .into_iter()
             .filter(|&id| {
-                self.battlefield_strike_is_target(id) || self.battlefield_can_mark_strike_target(id)
+                self.battlefield_strike_is_target(id)
+                    || self.battlefield_can_mark_strike_target(id, aircraft, rules)
             })
             .collect();
         let marked = !targets
@@ -247,11 +251,52 @@ impl Simulation {
         true
     }
 
-    fn battlefield_can_mark_strike_target(&self, id: u64) -> bool {
-        self.substrate
-            .entities
-            .get(id)
-            .is_some_and(|entity| live_assist_subject(entity) && !entity.in_limbo())
+    fn battlefield_strike_aircraft_type<'r>(&self, rules: &'r RuleSet) -> Option<&'r ObjectType> {
+        self.battlefield_strike_aircraft()
+            .and_then(|index| strike_aircraft(rules, index))
+            .or_else(|| rules.object_in_category(ObjectCategory::Aircraft, boris_mig_type(rules)))
+    }
+
+    fn battlefield_can_mark_strike_target(
+        &self,
+        id: u64,
+        aircraft: Option<&ObjectType>,
+        rules: &RuleSet,
+    ) -> bool {
+        let Some(target) = self.substrate.entities.get(id) else {
+            return false;
+        };
+        if !live_assist_subject(target) || target.in_limbo() {
+            return false;
+        }
+        let Some(aircraft) = aircraft else {
+            return true;
+        };
+        let terrain = self.map.resolved_terrain.as_ref();
+        if aircraft.locomotor == LocomotorKind::Rocket {
+            return !air_movement::is_high_flying(target, terrain, Some((rules, &self.interner)));
+        }
+        if aircraft.land_targeting != 1 {
+            return true;
+        }
+        // Match the weapon's native water-target gate. In particular the
+        // Osprey's depth charge selects submarines rather than surface ships.
+        let Some(target_type) = self.interner.object_type(target.type_ref(), rules) else {
+            return false;
+        };
+        let facts = combat_weapon::techno_target_facts(
+            target,
+            target_type,
+            terrain,
+            false,
+            self.session.binary_frame() as i32,
+            rules,
+            &self.interner,
+        );
+        matches!(facts, combat_weapon::TargetFacts::Techno { cell_land_type, on_bridge: false, .. }
+            if cell_land_type == LandType::Water.as_index() || cell_land_type == LandType::Beach.as_index())
+            && !air_movement::is_high_flying(target, terrain, Some((rules, &self.interner)))
+            && combat_weapon::select_naval_targeting_weapon(aircraft, Some(&facts)) >= 0
     }
 
     pub(super) fn set_battlefield_strikes(
@@ -283,7 +328,13 @@ impl Simulation {
         if !self.battlefield_strikes_enabled() {
             return false;
         }
-        if marked && self.battlefield_can_mark_strike_target(id) {
+        if marked
+            && self.battlefield_can_mark_strike_target(
+                id,
+                self.battlefield_strike_aircraft_type(rules),
+                rules,
+            )
+        {
             let now = self.session.binary_frame();
             let strikes = &mut self.session.battlefield_assist.air_support.strikes;
             if let std::collections::btree_map::Entry::Vacant(entry) = strikes.entry(id) {
@@ -326,10 +377,7 @@ impl Simulation {
         let settings = rules
             .object_in_category(ObjectCategory::Infantry, "BORIS")
             .map(|boris| &boris.airstrike);
-        let aircraft = self
-            .battlefield_strike_aircraft()
-            .and_then(|index| strike_aircraft(rules, index))
-            .or_else(|| rules.object_in_category(ObjectCategory::Aircraft, boris_mig_type(rules)));
+        let aircraft = self.battlefield_strike_aircraft_type(rules);
         let count = settings.map_or(MIG_COUNT, |settings| settings.normal_count.clamp(1, 4));
         let recharge =
             settings.map_or(MIG_RECHARGE, |settings| settings.normal_recharge.max(1)) as u32;
@@ -352,6 +400,17 @@ impl Simulation {
             // Aircraft follow the object. Rockets own a fixed impact point and
             // stay active until the native flight ends.
             let was_attacking = !strike.aircraft.is_empty();
+            if was_attacking
+                && let Some(naval) = aircraft
+                    .filter(|ty| ty.locomotor == LocomotorKind::Fly && ty.land_targeting == 1)
+                && !self.battlefield_can_mark_strike_target(target, Some(naval), rules)
+            {
+                self.withdraw_battlefield_strike_planes(
+                    std::mem::take(&mut strike.aircraft),
+                    rules,
+                    effects,
+                );
+            }
             strike.aircraft.retain(|&id| {
                 self.substrate.entities.get(id).is_some_and(|entity| {
                     live_assist_subject(entity)
@@ -365,31 +424,26 @@ impl Simulation {
             if let Some(aircraft) = aircraft
                 && strike.aircraft.is_empty()
                 && now.wrapping_sub(strike.next_launch) as i32 >= 0
-                && self.battlefield_can_mark_strike_target(target)
+                && self.battlefield_can_mark_strike_target(target, Some(aircraft), rules)
             {
-                strike.aircraft =
-                    if aircraft.missile_spawn && aircraft.locomotor == LocomotorKind::Rocket {
-                        self.launch_battlefield_strike_rocket(
-                            house,
-                            target,
-                            &aircraft.id,
-                            rules,
-                            effects,
-                        )
+                strike.aircraft = if aircraft.missile_spawn
+                    && aircraft.locomotor == LocomotorKind::Rocket
+                {
+                    self.launch_battlefield_strike_rocket(house, target, aircraft, rules, effects)
                         .into_iter()
                         .collect()
-                    } else {
-                        self.spawn_airstrike_aircraft(
-                            house,
-                            TargetKind::Entity(target),
-                            None,
-                            &aircraft.id,
-                            count,
-                            rules,
-                            effects,
-                        )
-                        .aircraft
-                    };
+                } else {
+                    self.spawn_airstrike_aircraft(
+                        house,
+                        TargetKind::Entity(target),
+                        None,
+                        &aircraft.id,
+                        count,
+                        rules,
+                        effects,
+                    )
+                    .aircraft
+                };
                 strike.next_launch = now.wrapping_add(recharge);
             }
             true
@@ -401,35 +455,28 @@ impl Simulation {
         &mut self,
         house: InternedId,
         target: u64,
-        type_id: &str,
+        aircraft: &ObjectType,
         rules: &RuleSet,
         effects: &mut FrameEffects<'_>,
     ) -> Option<u64> {
         let target = self.substrate.entities.get(target)?;
         let terrain = self.map.resolved_terrain.as_ref();
-        if air_movement::is_high_flying(target, terrain, Some((rules, &self.interner))) {
+        let impact = ground_pose::object_get_coords(target, terrain);
+        let (rx, ry) = self.airstrike_edge_seed(house)?;
+        if !self.map_cell_in_bounds((rx as i16, ry as i16)) {
             return None;
         }
-        let impact = ground_pose::object_get_coords(target, terrain);
-        let x = lepton_to_cell(impact.x);
-        let y = lepton_to_cell(impact.y);
-        // A native rocket needs room to climb and dive and must stay inside
-        // the playable field. Try farther cardinal cells first.
-        let (rx, ry) = [10, 8, 6, 4].into_iter().find_map(|distance| {
-            [(distance, 0), (-distance, 0), (0, distance), (0, -distance)]
-                .into_iter()
-                .filter_map(|(dx, dy)| {
-                    Some((u16::try_from(x + dx).ok()?, u16::try_from(y + dy).ok()?))
-                })
-                .find(|&cell| self.battlefield_airdrop_contains(cell))
-        })?;
+        let (block, _) = rules.rocket_block(&aircraft.id);
+        let height = block.altitude.max(1);
         let mut launch = DriveCoord::cell(rx, ry, 0);
         launch.z = ground_pose::ground_surface_z_at(
             [launch.x, launch.y],
             false,
-            terrain,
+            self.map.resolved_terrain.as_ref(),
             self.map.path_grid.as_deref(),
-        )?;
+        )?
+        .max(impact.z)
+        .saturating_add(height);
         let facing = (facing16_between([launch.x, launch.y], [impact.x, impact.y]) >> 8) as u8;
         let bracket = self.object_placement_scope.open();
         let rocket = construct_object_limbo_at_height(
@@ -441,7 +488,7 @@ impl Simulation {
             &mut self.native_unique_ids,
             &mut self.houses,
             &mut self.planning,
-            type_id,
+            &aircraft.id,
             house,
             rx,
             ry,
@@ -452,12 +499,14 @@ impl Simulation {
         );
         self.object_placement_scope.close(bracket);
         let rocket = rocket?;
-        self.substrate
-            .entities
-            .get_mut(rocket)?
-            .seldom
-            .mission_only
-            .mark();
+        let entity = self.substrate.entities.get_mut(rocket).unwrap();
+        entity.seldom.mission_only.mark();
+        entity
+            .locomotor
+            .as_mut()
+            .and_then(|locomotor| locomotor.rocket_runtime_mut())
+            .expect("constructed strike rocket")
+            .start_airborne(impact, ra2_speed_to_leptons_per_frame(aircraft.speed));
         let bracket = self.object_placement_scope.open();
         let placed = self.reveal_constructed_object_at_coord_with_overlay_context(
             rocket,
@@ -473,16 +522,7 @@ impl Simulation {
             let _ = self.discard_constructed_limbo(rocket, rules, effects);
             return None;
         }
-        // Rocket Move_To accepts its first coordinate and the native locomotor
-        // handles the rest, including the type's damage and warhead.
-        Self::rocket_move_to(
-            &self.interner,
-            &self.session,
-            &mut self.substrate,
-            rocket,
-            impact,
-            rules,
-        );
+        Self::aircraft_tracker_add(&self.session, &mut self.substrate, rocket);
         Some(rocket)
     }
 

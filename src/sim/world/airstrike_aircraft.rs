@@ -16,6 +16,7 @@ use crate::rules::ruleset::RuleSet;
 use crate::sim::combat::TargetKind;
 use crate::sim::find_nearby_cell::nearby_passable_cell;
 use crate::sim::find_nearby_cell::{NearbyArgs, NearbyFootprint, PassabilityArgs};
+use crate::sim::intern::InternedId;
 use crate::sim::mission::{MissionId, MissionType};
 use crate::sim::movement::ground_pose;
 use crate::sim::world::fly_orders::aircraft_edge_cell;
@@ -30,6 +31,18 @@ pub(crate) struct AirstrikeAircraftSpawn {
 }
 
 impl Simulation {
+    pub(super) fn airstrike_edge_seed(&mut self, house_id: InternedId) -> Option<(u16, u16)> {
+        let (authored, waypoint) = self.houses.get(&house_id).map_or((-1, 0), |house| {
+            (house.authored_edge(), house.waypoint_edge())
+        });
+        aircraft_edge_cell(
+            self.playfield_bounds(),
+            &mut self.scenario_rng,
+            self.map.resolved_terrain.as_ref(),
+            super::edge_cell::Edge::authored_or_waypoint(authored, waypoint),
+        )
+    }
+
     pub(crate) fn create_airstrike_aircraft(
         &mut self,
         owner: u64,
@@ -87,16 +100,7 @@ impl Simulation {
         effects: &mut FrameEffects<'_>,
     ) -> AirstrikeAircraftSpawn {
         let mut result = AirstrikeAircraftSpawn::default();
-        let (authored, waypoint) = self.houses.get(&house_id).map_or((-1, 0), |house| {
-            (house.authored_edge(), house.waypoint_edge())
-        });
-        let edge = super::edge_cell::Edge::authored_or_waypoint(authored, waypoint);
-        let Some(seed) = aircraft_edge_cell(
-            self.playfield_bounds(),
-            &mut self.scenario_rng,
-            self.map.resolved_terrain.as_ref(),
-            edge,
-        ) else {
+        let Some(seed) = self.airstrike_edge_seed(house_id) else {
             return result;
         };
         for _ in 0..count {
@@ -182,17 +186,28 @@ impl Simulation {
                 result.count -= 1;
                 break;
             }
-            let aircraft = self.substrate.entities.get_mut(plane).unwrap();
             if designator.is_none() {
-                // Unlimbo's normal idle entry queues Hunt for a loaner. This
-                // flight already has an explicitly marked object to attack.
+                // Unlimbo's idle entry can replace the mission and clear the
+                // target, as it does for a detached, landable Osprey.
+                if self
+                    .substrate
+                    .entities
+                    .get(plane)
+                    .unwrap()
+                    .attack_target
+                    .target()
+                    != Some(target)
+                {
+                    self.assign_target_represented(plane, Some(target), rules, effects)
+                        .expect("placed strike aircraft target setter");
+                }
                 crate::sim::mission::authority::queue_entity_mission_deferred(
-                    aircraft,
+                    self.substrate.entities.get_mut(plane).unwrap(),
                     MissionId::from_known(MissionType::Attack),
                 );
             }
             crate::sim::mission::authority::commence_entity_mission(
-                aircraft,
+                self.substrate.entities.get_mut(plane).unwrap(),
                 self.session.binary_frame(),
             );
             result.aircraft.push(plane);

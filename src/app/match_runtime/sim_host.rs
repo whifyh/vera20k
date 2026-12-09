@@ -608,7 +608,11 @@ impl SimHost {
     }
 
     pub(crate) fn toggle_enemy_actions(&mut self) {
-        self.enemy_actions_on = !self.enemy_actions_on;
+        self.set_enemy_actions(!self.enemy_actions_on);
+    }
+
+    pub(crate) fn set_enemy_actions(&mut self, enabled: bool) {
+        self.enemy_actions_on = enabled;
         if !self.lent {
             self.forget_frame();
         }

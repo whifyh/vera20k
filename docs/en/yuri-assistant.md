@@ -13,14 +13,16 @@ type and show as many entries as fit. Scroll over a card to see more players.
   choices when you turn markers off. A marker follows the house's units
   even under disguise, cloak or submerge. Fog hides markers outside the
   player’s visible cells.
-- **Remove shroud** starts off. The panel switch or **Alt+Shift+B** in a live
+- **Remove shroud** starts enabled in single-player campaigns and skirmishes.
+  The panel switch or **Alt+Shift+B** in a live
   match toggles it. It shows the map and live bodies through the
   local shroud and fog, using the existing rendering and visibility rules for
   cloak and disguise. Turning it off restores the current exploration and fog.
   Radar still requires normal availability. Targeting continues to use the
   match's actual visibility.
-- **Psychic Detection** starts off. Turn it on to see active enemy movement
-  and attack orders through Yuri's native psychic detection lines, even
+- **Psychic Detection** starts enabled in single-player campaigns and skirmishes.
+  It shows active enemy movement and attack orders through Yuri's native
+  psychic detection lines, even
   without a Psychic Sensor or outside its range. The lines use each enemy's
   house colour and follow the normal shroud drawing rules. The switch is
   independent of player markers.
@@ -49,12 +51,14 @@ type and show as many entries as fit. Scroll over a card to see more players.
   as usual. Your house takes permanent ownership of its loans, and the
   loan arrows and borrowed count clear for those objects.
 
-- **Player Protection** starts off. Turn it on to react to attacks targeting
+- **Player Protection** starts enabled with **Retreat** in new single-player
+  campaigns and skirmishes. Loading a save uses its protection settings.
+  Protection reacts to attacks targeting
   your units or buildings, including hostile capture, infiltration and
   sabotage orders. **Retreat**, **Poison**, and **Weaken** can combine with
   either **Berserk** or **Neutral**. Checking one of those two clears the
   other. Older saves with both selected keep Neutral. For ordinary attacks,
-  only **Retreat** intercepts the triggering attack. It is checked by default. Clearing
+  only **Retreat** intercepts the triggering attack. Clearing
   the final checkbox turns the master switch off. Select an effect before
   turning the master switch on again.
   - **Superweapon Immunity** gives a unit or building a temporary Iron
@@ -108,8 +112,9 @@ type and show as many entries as fit. Scroll over a card to see more players.
 - **Air Strikes (J)** marks selected units or buildings for repeated air
   strikes. Use the **Strike type** dropdown to choose the aircraft or missile.
   MiGs are selected by default. Other choices come from the active rules and
-  can include Harriers, Black Eagles and V3 rockets. Aircraft track the marked
-  object and missiles fly toward its position at launch.
+  can include Harriers, Black Eagles, Ospreys and V3 rockets. Aircraft track the
+  marked object. Missiles enter from outside the playable area and fly toward
+  the target's position at launch. Ospreys target submarines under the stock rules.
   The target carries an amber marker. Press **J** again to clear a fully marked
   selection. Switching strike types preserves the marks. Clearing a mark,
   switching types or turning the feature off recalls active planes. Missiles

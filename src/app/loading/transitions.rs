@@ -994,7 +994,6 @@ pub(crate) fn apply_map_load_result(state: &mut AppState, result: init::MapLoadR
     state.match_state.input.queued_order_mode = render::OrderMode::Move;
     state.match_state.match_audio.reset_for_new_match();
     state.match_state.sandbox_full_visibility = result.scenario.sandbox_full_visibility;
-    state.match_state.match_presentation.yuri_assistant = Default::default();
     // The match's client modules, now that the world, its rules modules and
     // its chrome exist: loaded and `client_init` run here, `client_on_start`
     // with the first frame the match draws (`ui_modules::render_frame`).
@@ -1021,6 +1020,11 @@ pub(crate) fn apply_map_load_result(state: &mut AppState, result: init::MapLoadR
     }
 
     let mut initial_replay_effects = Vec::new();
+    let replay_startup = matches!(
+        &startup,
+        crate::app::match_bootstrap::LoadingStartup::Replay { .. }
+            | crate::app::match_bootstrap::LoadingStartup::AuthoredCampaignReplay { .. }
+    );
     let installation = match startup {
         crate::app::match_bootstrap::LoadingStartup::Campaign(prepared) => {
             let installed = state.match_state.startup.acknowledge_campaign(
@@ -1156,6 +1160,14 @@ pub(crate) fn apply_map_load_result(state: &mut AppState, result: init::MapLoadR
                     &mut state.audio.sfx_player,
                 );
             }
+            if !replay_startup {
+                // Record the new-match default with ordinary simulation orders.
+                crate::app::input::commands::queue_battlefield_assist(
+                    state,
+                    [crate::sim::world::BattlefieldAssistAction::SetProtectionEnabled(true)],
+                );
+            }
+            crate::app::presentation::yuri_assistant::reset_for_match(&mut state.match_state);
             crate::app::presentation::yuri_assistant::capture(state);
             // The skirmish shell's chrome atlas draws nothing in a match until
             // the in-game menu or a network dialog opens: the menu's opening

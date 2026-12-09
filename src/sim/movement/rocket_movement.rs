@@ -2,8 +2,8 @@
 //! missiles: constructor `0x00661EC0`, ILocomotion vtable `0x007F0B1C`.
 //!
 //! [`RocketRuntime`] is the class's private object, carried by the owner's
-//! locomotor ([`LocomotorRuntimePayload::Rocket`]). [`move_to`] and
-//! [`process`] are the two entries that change it; every owner, map and
+//! locomotor ([`LocomotorRuntimePayload::Rocket`]). [`move_to`] starts a
+//! normal launch, and [`process`] advances the flight. Every owner, map and
 //! subsystem effect goes through [`RocketHost`] at its native call site, so
 //! the production host and the native oracle fixture run the same kernel.
 //!
@@ -107,6 +107,14 @@ where
 }
 
 impl RocketRuntime {
+    /// Battlefield Assist arrivals enter already in level flight. Leave the
+    /// climb distance at zero so even LazyCurve rockets cruise before diving.
+    pub(crate) fn start_airborne(&mut self, to: DriveCoord, speed: i32) {
+        self.destination = to;
+        self.mission_state = STATE_CRUISE;
+        self.current_speed = f64::from(speed).to_bits();
+    }
+
     /// The constructor (`0x00661EC0`): both timers start now with no length,
     /// the latch is set and every other field is zero.
     pub(crate) fn constructed(binary_frame: u32) -> Self {

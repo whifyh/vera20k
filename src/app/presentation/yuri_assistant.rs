@@ -45,7 +45,8 @@ const DISPLAY_ROW: i32 = 46;
 const FILTER_TOP: i32 = 95;
 const DISPLAY_HEIGHT: i32 = 102;
 const ACTION_ROW: i32 = 113;
-const ACTION_HEIGHT: i32 = 222 + (1 + PROTECTION_ROWS) * ROW;
+const PROTECTION_DIVIDER_SPACE: i32 = 6;
+const ACTION_HEIGHT: i32 = 222 + (1 + PROTECTION_ROWS) * ROW + PROTECTION_DIVIDER_SPACE;
 const STRIKE_ROW: i32 = 24;
 const STRIKE_VISIBLE_ROWS: usize = 6;
 const HOUSE_ROW: i32 = 32;
@@ -303,6 +304,15 @@ impl Production {
             self.current.push((id, 1));
         }
     }
+}
+
+pub(crate) fn reset_for_match(matched: &mut MatchState) {
+    let enabled = assist_player(matched).is_some();
+    matched.match_presentation.yuri_assistant = YuriAssistant {
+        shroud_disabled: enabled,
+        ..YuriAssistant::default()
+    };
+    matched.sim_runtime.set_enemy_actions(enabled);
 }
 
 pub(crate) fn capture(state: &mut AppState) {
@@ -981,7 +991,7 @@ impl Layout {
     }
 
     fn air_strikes_y(self, actions: ActionState) -> i32 {
-        self.protection_y(actions) + (1 + PROTECTION_ROWS) * ROW
+        self.protection_y(actions) + (1 + PROTECTION_ROWS) * ROW + PROTECTION_DIVIDER_SPACE
     }
 
     fn strike_selector(self, actions: ActionState) -> [i32; 4] {
@@ -1561,7 +1571,9 @@ pub(crate) fn assist_key(state: &mut AppState, key: KeyCode, repeat: bool) -> bo
         let selected = selected_in_order(&state.match_state, rules);
         if let Some((sim, _, house)) = assist_player(&state.match_state) {
             let actions = if strike {
-                sim.battlefield_strike_actions(selected)
+                rules.map_or_else(Vec::new, |rules| {
+                    sim.battlefield_strike_actions(selected, rules)
+                })
             } else {
                 sim.battlefield_assist_loan_actions(house, key == KeyCode::KeyK, selected)
             };
@@ -2372,6 +2384,7 @@ fn panel_instances(
             );
             let protection_y = layout.protection_y(actions);
             let strikes_y = layout.air_strikes_y(actions);
+            rect([PAD, strikes_y - 4, WIDTH - 2 * PAD, 1], SUBTLE, 0.27);
             for (bounds, active, key) in [
                 (
                     column(LEFT, y),
@@ -2976,8 +2989,9 @@ mod tests {
                 ProtectionEffect::SuperweaponImmunity
             ))
         );
-        assert_eq!(hit_at(layout, 56.0, 221.0), Some(Control::AirStrikes));
-        assert_eq!(hit_at(layout, 244.0, 221.0), Some(Control::UnlimitedSupers));
+        assert_eq!(hit_at(layout, 56.0, 211.0), Some(Control::Background));
+        assert_eq!(hit_at(layout, 56.0, 227.0), Some(Control::AirStrikes));
+        assert_eq!(hit_at(layout, 244.0, 227.0), Some(Control::UnlimitedSupers));
 
         layout.actions = Some(player_actions(1));
         assert_eq!(hit_at(layout, 243.0, 149.0), Some(Control::ReturnAll));
@@ -2990,15 +3004,15 @@ mod tests {
                 Some(Control::ProtectionOption(mode))
             );
         }
-        assert_eq!(hit_at(layout, 56.0, 269.0), Some(Control::StrikeMenu));
-        assert_eq!(hit_at(layout, 56.0, 296.0), Some(Control::OpenDropPicker));
+        assert_eq!(hit_at(layout, 56.0, 275.0), Some(Control::StrikeMenu));
+        assert_eq!(hit_at(layout, 56.0, 302.0), Some(Control::OpenDropPicker));
         layout.strike_menu = Some(StrikeRows {
             total: 8,
             first: 2,
             count: 3,
         });
-        assert_eq!(hit_at(layout, 56.0, 296.0), Some(Control::StrikeChoice(2)));
-        assert_eq!(hit_at(layout, 56.0, 320.0), Some(Control::StrikeChoice(3)));
+        assert_eq!(hit_at(layout, 56.0, 302.0), Some(Control::StrikeChoice(2)));
+        assert_eq!(hit_at(layout, 56.0, 326.0), Some(Control::StrikeChoice(3)));
     }
 
     #[test]
