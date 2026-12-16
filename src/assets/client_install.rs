@@ -1,10 +1,9 @@
-//! Read portable CnCNet client catalogs without running their launcher.
+//! Read portable external client catalogs without running their launcher.
 //!
-//! Source: https://github.com/CnCNet/xna-cncnet-client/tree/develop/DXMainClient/Domain/Multiplayer
-//! MapLoader.cs (LoadMultiMapsAsync/LoadGameModes), GameMode.cs (Initialize/
-//! GetMapRulesIniFiles), Map.cs, and GameModeMapBase.cs. These UTF-8 client metadata
-//! files are not gamemd INIs; their plural GameModes and relative paths are
-//! interpreted here, before the existing game readers consume selected files.
+//! These UTF-8 client metadata files (`ClientDefinitions.ini`, `MPMaps.ini`,
+//! `BattleFS.ini`, etc.) are not gamemd INIs; their plural GameModes and
+//! relative paths are interpreted here, before the existing game readers
+//! consume selected files.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -21,19 +20,15 @@ const MAX_ENTRIES: usize = 65_536;
 /// Which top-level DLL names the client's Windows launcher asks Syringe to
 /// consider, and the game executable named in that launch.
 #[derive(Debug)]
-pub(crate) enum ResourceDlls {
+pub enum ResourceDlls {
     None,
     All,
     Include(Vec<String>),
 }
 
 impl ResourceDlls {
-    // ClientConfiguration.GetGameExecutableName and GameProcessLogic.StartGameProcess:
-    // https://github.com/CnCNet/xna-cncnet-client/blob/6bc55d45/ClientGUI/GameProcessLogic.cs#L74-L89
     // With a separate launcher, the quoted game name comes before any extra
-    // arguments. Syringe reads include flags only before that first quote:
-    // https://github.com/CnCNet/Syringe/blob/9559f7df/Support.h#L24-L46
-    // https://github.com/CnCNet/Syringe/blob/9559f7df/SyringeDebugger.h#L28-L50
+    // arguments. Syringe reads include flags only before that first quote.
     fn from_launch(ini: &ClientIni) -> Self {
         let game = ini.value("Settings", "GameExecutableNames");
         let wrapper = ini.value("Settings", "GameLauncherExecutableName");
@@ -74,7 +69,7 @@ impl ResourceDlls {
         }
     }
 
-    pub(crate) fn host_for(&self, dll_basename: &str) -> Option<&'static str> {
+    pub fn host_for(&self, dll_basename: &str) -> Option<&'static str> {
         let allowed = match self {
             Self::None => false,
             Self::All => true,
@@ -155,9 +150,7 @@ impl ClientInstall {
         Ok(Self::read_with_resource_dlls(root)?.0)
     }
 
-    pub(crate) fn read_with_resource_dlls(
-        root: &Path,
-    ) -> Result<(Option<Self>, ResourceDlls), String> {
+    pub fn read_with_resource_dlls(root: &Path) -> Result<(Option<Self>, ResourceDlls), String> {
         let root = canonical(root)?;
         let Some(definitions) = resolve_file(&root, "Resources/ClientDefinitions.ini")? else {
             return Ok((None, ResourceDlls::All));
@@ -289,9 +282,8 @@ fn theme_entry(value: &str) -> Option<(&str, &str)> {
 }
 
 fn selected_theme_dir<'a>(root: &Path, definitions: &'a ClientIni) -> Option<&'a str> {
-    // CnCNet ClientConfiguration.cs and UserINISettings.cs: [Themes] lists
-    // name,directory pairs. The user's Theme defaults to entry 0.
-    // https://github.com/CnCNet/xna-cncnet-client/tree/0ebe0d60/ClientCore
+    // Client theme catalog: [Themes] lists name,directory pairs. The user's
+    // Theme defaults to entry 0.
     let settings_file = definitions
         .value("Settings", "SettingsFile")
         .unwrap_or("Settings.ini");
@@ -489,7 +481,7 @@ pub fn resolve_client_file(root: &Path, name: &str) -> Result<Option<PathBuf>, S
 }
 
 impl ClientInstall {
-    pub(crate) fn loose_campaign(&self, name: &str) -> Option<&ClientCampaign> {
+    pub fn loose_campaign(&self, name: &str) -> Option<&ClientCampaign> {
         let name = name.replace('\\', "/");
         self.campaigns
             .as_ref()?
@@ -499,7 +491,7 @@ impl ClientInstall {
 }
 
 impl ClientCampaign {
-    pub(crate) fn loose_path(&self, root: &Path) -> Result<PathBuf, String> {
+    pub fn loose_path(&self, root: &Path) -> Result<PathBuf, String> {
         match resolve_client_file(root, &self.scenario)? {
             Some(path) if path == root.join(&self.scenario) => Ok(path),
             _ => Err(format!(
@@ -910,3 +902,55 @@ mod tests {
         }
     }
 }
+
+impl ClientInstall {
+    // read-only diagnostic: list declared launcher modes rejected by the
+    // existing unsupported helper (mode=true). declaration order and original
+    // spelling are preserved; empty names and ascii case-insensitive duplicates
+    // are skipped. no new policy lists are introduced.
+    pub fn unsupported_mode_names(root: &Path) -> Result<Vec<String>, String> {
+        // unsafe root path propagates as an error
+        let root = canonical(root)?;
+
+        // missing client definitions means an empty list; errors propagate
+        let Some(definitions_path) = resolve_file(&root, "Resources/ClientDefinitions.ini")? else {
+            return Ok(Vec::new());
+        };
+        let definitions = ClientIni::read(&definitions_path)?;
+
+        // mirror the existing catalog-name policy: empty mpmaps path uses the default
+        let catalog_name = definitions
+            .value("Settings", "MPMapsPath")
+            .filter(|name| !name.is_empty());
+
+        // missing default catalog means an empty list; an explicitly configured
+        // missing catalog is an error; resolve_file errors propagate
+        let Some(catalog_path) = resolve_file(&root, catalog_name.unwrap_or("INI/MPMaps.ini"))?
+        else {
+            return match catalog_name {
+                Some(name) => Err(format!("Client map catalog is unavailable: {name}")),
+                None => Ok(Vec::new()),
+            };
+        };
+        let catalog = ClientIni::read(&catalog_path)?;
+
+        // duplicate tracking only; the returned vec keeps declaration order
+        let mut seen = BTreeSet::new();
+        let mut modes: Vec<String> = Vec::new();
+        // game modes rows are (row key, mode name); the value is the mode name
+        for (_row_key, name) in catalog.entries("GameModes") {
+            if name.trim().is_empty() {
+                continue;
+            }
+            // reuse the existing predicate on the catalog with mode=true
+            if unsupported(&catalog, name, true) && seen.insert(name.to_ascii_lowercase()) {
+                modes.push(name.clone());
+            }
+        }
+        Ok(modes)
+    }
+}
+
+#[cfg(all(test, tests_assets))]
+#[path = "unsupported_mode_tests.rs"]
+mod unsupported_mode_tests;

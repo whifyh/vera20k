@@ -27,7 +27,7 @@ Ohne Ares-Abhängigkeit: Generate_Starting_Units (0x5D6D80) stoppt für jedes sp
 |---|---|---|
 | `CanMakeStuffUp` | Die Regelzüge und die 90-Frame-Infanterie-Panik werden portiert und die geschriebenen Werte werden in `AresMadeUpRules` gespeichert, aber noch nichts liest sie: 28 Regelfelder mit etwa 110 Lesestellen, viele davon in freien Funktionen ohne Simulation | [ares-warhead-residuals.md](ares-warhead-residuals.md) |
 | EMP | Neuberechnung des Zauns eines LaserFencePost (0x4533A0, VERA baut keine Zaunabschnitte) | [ares-emp.md](ares-emp.md) |
-| Raffinerielager | Der Weeder-Store, Removed_From_Games keepTiberium-Zweig, ein fünfter Tiberium-Slot, die Speicher-Pips (0x44D755, 0x709B4E) und der `Message.SilosNeeded`-Text (erfordert ein Sim-to-Client-Nachrichtenereignis) | [ares-tiberium.md](ares-tiberium.md) |
+| Raffinerielager | Der keepTiberium-Zweig von Removed_From_Game, ein fünfter Tiberium-Slot, die Speicher-Pips (0x44D755, 0x709B4E) und der `Message.SilosNeeded`-Text (erfordert ein Sim-to-Client-Nachrichtenereignis) | [ares-tiberium.md](ares-tiberium.md) |
 | Grabendurchquerung | Nur eine reine Gebäudeauswahl erhält den Cursor und klickt; Strg+Alt über einem verbündeten Graben behält seine Standardantwort; `GarrisonedIn` wird nicht beibehalten | [ares-building-hooks.md](ares-building-hooks.md) |
 | Feuersturmzonen | Andere Neuberechnungsschreiber als das Umschalten (eine Überlagerungsänderung, Auslöseaktion 40) und das Platzieren eines Abschnitts während eines Feuersturms behalten die alte Zonenklasse | bei [ares-firestorm.md](ares-firestorm.md) |
 | DropPod | Eine negative Zählung (native Schleifen etwa 2^32 Versuche), SetDestinations Prolog und Teleporter-Zweig, der eigene Locomotor des Fußes antwortet, während die Kapsel fliegt, eine Landung nach dem Ende von `DropPod=` | [ares-superweapon-types.md](ares-superweapon-types.md) |
@@ -52,7 +52,6 @@ Die anderen Gameplay-Reste der Kette dokumentieren. Sie benötigen einen Mod-Key
 | Expired Flamer/Scorch anims make no SmallFire/LargeFire anims (needs `MapClass::GetRandomCoordsNear`); retail sets neither key | `0x4250C9`, `0x42511B`, `0x42513F` | [ares-anim-particles.md](ares-anim-particles.md) |
 | In den Retail-Daten ruhend: Doggie, der `DeathAnims=`-Besitzer, das Superwaffentor von Mission_Guard, der Ares-Nuke-Typ der Interkontinentalraketenkiste, der MakeInfantryOwner einer Kugelschadensanimation außerhalb von Phobos | `0x51F628`, `0x518CB3`, `0x51ABD7`, `0x5200C1`, `0x51849A`, `0x449716`, `0x6CEEB0`, `0x469C4E` | [ares-building-house-hooks.md](ares-building-house-hooks.md) |
 | Superwaffengeld: Charge-Drain-Aktivierung mit `Money.Amount` | keine | [ares-superweapon-money.md](ares-superweapon-money.md) |
-| AttachEffect: `TemporalHidesAnim` und die Airborne-Halbstreckenkollektion | keine | [ares-attach-effect.md](ares-attach-effect.md) |
 | Landkraftwerke: Ein Haus ohne Kandidaten ist von Natur aus ein fataler Fehler (`0x1001DEF6`); VERA verbindet nichts | keine | [ares-country-powerplants.md](ares-country-powerplants.md) |
 | Auch bei Phobos: Phobos `SuperWeaponSidebar.*Houses` behält den 0x80-Puffer | `0x4750EC`, `0x475107` | [ares-bugfixes.md](ares-bugfixes.md) |
 

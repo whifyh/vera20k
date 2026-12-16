@@ -1,5 +1,6 @@
 use super::{ProcessAssets, StartupRuleSettings};
 use crate::rules::{
+    ini_parser::IniFile,
     process_owner::NativeRulesProcessOwner,
     retail_sources::RetailRulesSources,
     room_inis::{BoundRoomInis, RoomIniManifest, RoomIniPack},
@@ -17,16 +18,16 @@ pub(super) struct ActiveRoomInis {
 }
 
 /// Gameplay inputs advertised or already verified for the current network room.
-pub(crate) struct RoomIniInputs<'a> {
-    pub(crate) mode: Option<&'a str>,
-    pub(crate) manifest: Option<&'a RoomIniManifest>,
-    pub(crate) official: Option<&'a crate::rules::room_inis::OfficialRuleset>,
-    pub(crate) verified: Option<&'a RoomIniPack>,
-    pub(crate) computers: bool,
+pub struct RoomIniInputs<'a> {
+    pub mode: Option<&'a str>,
+    pub manifest: Option<&'a RoomIniManifest>,
+    pub official: Option<&'a crate::rules::room_inis::OfficialRuleset>,
+    pub verified: Option<&'a RoomIniPack>,
+    pub computers: bool,
 }
 
 impl ProcessAssets {
-    pub(crate) fn official_start_inputs_active(&self, inputs: RoomIniInputs<'_>) -> bool {
+    pub fn official_start_inputs_active(&self, inputs: RoomIniInputs<'_>) -> bool {
         let (Some(pin), Some(pack), Some(mode)) = (inputs.official, inputs.verified, inputs.mode)
         else {
             return false;
@@ -35,7 +36,33 @@ impl ProcessAssets {
             && self.room_inis_active(&pack.manifest, mode)
     }
 
-    pub(crate) fn host_ini_pack(&self, mode: &str, computers: bool) -> Result<Arc<RoomIniPack>> {
+    /// The installation reads the gameplay INI roots `pin` replaces.
+    pub fn check_official_roots(
+        &self,
+        pin: &crate::rules::room_inis::OfficialRuleset,
+    ) -> Result<&crate::assets::asset_manager::AssetManager> {
+        let assets = self
+            .manager()
+            .ok_or_else(|| anyhow!("room assets are loading"))?;
+        let expected_roots = assets.installed_ini_roots().with_official_gameplay_files();
+        ensure!(
+            pin.matches_gameplay_roots(&expected_roots),
+            "room rules require different gameplay INI roots"
+        );
+        Ok(assets)
+    }
+
+    /// `pin`'s files from this installation, as the in-game lobby takes them
+    /// before it downloads them: `None` unless every one is here unchanged.
+    pub fn local_official_pack(
+        &self,
+        pin: &crate::rules::room_inis::OfficialRuleset,
+        mode: &str,
+    ) -> Result<Option<RoomIniPack>> {
+        pin.local_pack(self.check_official_roots(pin)?, mode)
+    }
+
+    pub fn host_ini_pack(&self, mode: &str, computers: bool) -> Result<Arc<RoomIniPack>> {
         let mut cache = self
             .host_ini_cache
             .lock()
@@ -54,14 +81,14 @@ impl ProcessAssets {
         Ok(pack)
     }
 
-    pub(crate) fn room_inis_active(&self, manifest: &RoomIniManifest, mode: &str) -> bool {
+    pub fn room_inis_active(&self, manifest: &RoomIniManifest, mode: &str) -> bool {
         self.active_room_inis
             .as_ref()
             .is_some_and(|active| active.manifest == *manifest && active.mode == mode)
     }
 
-    #[cfg(test)]
-    pub(crate) fn install_room_inis(
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn install_room_inis(
         &mut self,
         manifest: &RoomIniManifest,
         bytes: &[u8],
@@ -87,10 +114,14 @@ impl ProcessAssets {
         let result = BoundRoomInis::bind_for_room(&assets, manifest, bytes, mode, official)
             .and_then(|bound| self.activate_room_inis(&mut assets, manifest, mode, bound));
         self.manager = Some(assets);
-        result
+        result?;
+        // A new room rules owner did not go through the multiplayer menu's
+        // country allocation. Use only its declared countries, without a personal Side.
+        self.read_multiplayer_country(&IniFile::empty(), -1);
+        Ok(())
     }
 
-    pub(crate) fn restore_replay_inis(
+    pub fn restore_replay_inis(
         &mut self,
         assets: &mut crate::assets::asset_manager::AssetManager,
         recorded: &crate::rules::room_inis::RecordedRoomRules,
@@ -129,6 +160,7 @@ impl ProcessAssets {
             }
         };
         let (rules, _, owner) = startup.into_parts();
+        let startup_rules = StartupRuleSettings::from_rules(rules.as_ref(), owner.fixed_art());
         let original = self.native_rules.replace(owner).expect("checked above");
         if let Some(active) = &mut self.active_room_inis {
             active.manifest = manifest.clone();
@@ -146,11 +178,11 @@ impl ProcessAssets {
             });
         }
         self.room_countries_changed = true;
-        self.startup_rules = StartupRuleSettings::from_rules(rules.as_ref());
+        self.startup_rules = startup_rules;
         Ok(())
     }
 
-    pub(crate) fn sync_room_inis(&mut self, inputs: RoomIniInputs<'_>) -> Result<bool> {
+    pub fn sync_room_inis(&mut self, inputs: RoomIniInputs<'_>) -> Result<bool> {
         let Some(manifest) = inputs.manifest else {
             self.clear_room_inis();
             return Ok(true);
@@ -171,7 +203,7 @@ impl ProcessAssets {
         Ok(true)
     }
 
-    pub(crate) fn local_room_pack(&self, inputs: RoomIniInputs<'_>) -> Result<Arc<RoomIniPack>> {
+    pub fn local_room_pack(&self, inputs: RoomIniInputs<'_>) -> Result<Arc<RoomIniPack>> {
         let mode = inputs.mode.ok_or_else(|| anyhow!("no room setup"))?;
         ensure!(
             mode.is_empty()
@@ -184,7 +216,7 @@ impl ProcessAssets {
         self.host_ini_pack(mode, inputs.computers)
     }
 
-    pub(crate) fn refresh_room_countries(
+    pub fn refresh_room_countries(
         &mut self,
         in_room: bool,
         shell: &mut crate::app::shell_rules::ShellRules,
@@ -204,7 +236,7 @@ impl ProcessAssets {
         }
     }
 
-    pub(crate) fn clear_room_inis(&mut self) {
+    pub fn clear_room_inis(&mut self) {
         if let Some(active) = self.active_room_inis.take() {
             self.room_countries_changed = true;
             if let Some(manager) = &mut self.manager {
@@ -212,6 +244,7 @@ impl ProcessAssets {
             }
             self.native_rules = Some(active.original);
             self.startup_rules = active.original_settings;
+            self.use_own_phobos_setting();
         }
     }
 }

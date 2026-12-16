@@ -49,6 +49,7 @@ use crate::sim::movement::jumpjet_movement::{
 use crate::sim::movement::locomotor::MovementLayer;
 use crate::sim::occupancy::RawCellKey;
 use crate::sim::scenario_session::ScenarioSession;
+use crate::sim::sensor_lifecycle::refresh_airborne_sensor_at_cell_change;
 use crate::sim::vision::FogState;
 use crate::sim::world::FrameEffects;
 use crate::sim::world::lifecycle::discover_techno;
@@ -59,7 +60,10 @@ use crate::sim::world::shroud_refresh::deselect_over_player_shroud;
 use crate::sim::world::shroud_refresh::each_represented_player_map;
 use crate::sim::world::shroud_refresh::refresh_object_sight;
 use crate::sim::world::sim_map_services::map_size_diamond;
-use crate::util::lepton::{ground_height_leptons, lepton_to_cell_packed};
+use crate::util::lepton::{
+    BRIDGE_DECK_HEIGHT_LEPTONS, GROUND_LEVEL_HEIGHT_LEPTONS, ground_height_leptons,
+    lepton_to_cell_packed,
+};
 use crate::util::retail_trig::TrigTable;
 
 struct CruiseHost<'a> {
@@ -94,7 +98,7 @@ impl CruiseHost<'_> {
             &self.sim.house_alliances,
             &mut self.sim.lifecycle_test_events,
             &mut self.sim.sound_events,
-            &self.sim.team_script_vm,
+            &*self.sim.team_script_vm,
             &self.sim.houses,
             self.sim.map.zone_grid.as_ref(),
             &self.sim.map.path_grid,
@@ -155,6 +159,34 @@ impl CruiseHost<'_> {
     }
 }
 
+impl CruiseHost<'_> {
+    /// A ground-layer building's `Dimension2.Z` on this cell.
+    fn cell_building_height(&self, xy: [i32; 2]) -> Option<i32> {
+        let (cx, cy) = self.cell_of(xy);
+        if cx < 0 || cy < 0 {
+            return None;
+        }
+        let id = self.sim.substrate.occupancy.first_building_on_layer(
+            cx as u16,
+            cy as u16,
+            MovementLayer::Ground,
+        )?;
+        let height = self
+            .sim
+            .substrate
+            .entities
+            .get(id)
+            .and_then(|building| {
+                self.sim
+                    .interner
+                    .object_type(building.type_ref(), self.rules)
+                    .map(|object| self.rules.building_dimensions(object)[2])
+            })
+            .unwrap_or(0);
+        Some(height)
+    }
+}
+
 impl JumpjetFlightHost for CruiseHost<'_> {
     fn speed_factor(&self) -> f64 {
         self.owner().module_speed_factor()
@@ -169,7 +201,7 @@ impl JumpjetFlightHost for CruiseHost<'_> {
         FlightOwnerKind::of(self.owner().category())
     }
     fn is_object_alive(&self) -> bool {
-        self.owner().is_object_alive()
+        self.sim.substrate.entities.is_object_alive(self.stable_id)
     }
     fn has_installed_jumpjet(&self) -> bool {
         self.sim
@@ -226,7 +258,11 @@ impl JumpjetFlightHost for CruiseHost<'_> {
     }
     /// `Object+0x74`, Marked.
     fn marked(&self) -> bool {
-        self.owner().lifecycle.cell_marked()
+        self.sim
+            .substrate
+            .entities
+            .status(self.stable_id)
+            .is_some_and(|status| status.cell_marked())
     }
     fn replace_marked_byte(&mut self, marked: bool) -> bool {
         self.sim
@@ -236,8 +272,11 @@ impl JumpjetFlightHost for CruiseHost<'_> {
     /// `Object+0x9C`, Location.
     fn location(&self) -> [i32; 3] {
         let xy = position_world_xy(&self.owner().position);
-        let z =
-            crate::sim::movement::ground_pose::object_world_z_leptons(self.owner(), self.terrain());
+        let z = crate::sim::movement::ground_pose::object_world_z_leptons(
+            self.owner(),
+            self.on_bridge(),
+            self.terrain(),
+        );
         [xy[0], xy[1], z]
     }
     fn set_location(&mut self, coord: [i32; 3]) {
@@ -294,17 +333,48 @@ impl JumpjetFlightHost for CruiseHost<'_> {
             self.rules,
             &self.sim.interner,
         );
+        // Fix Original Gameplay Bugs: a Jumpjet that unlimboed outside the
+        // playfield keeps `+0x3D5` clear until PerCell's writer
+        // (`0x006F5139`) runs at touchdown, so until then no defense
+        // targets it (`0x006F7DF1`). Under the switch its own flight sets
+        // it on entering a playfield cell, through the same promote-only
+        // writer, as Fly's latch (`0x004CD5F0`) does for an aircraft. A
+        // BalloonHover Jumpjet is left to FootAI, which admits it natively
+        // the next frame (`0x004DA670`), and an object a Magnetron lifts is
+        // flown by the lift, not by its own Jumpjet, and is left alone.
+        if cell_changed
+            && self.rules.jumpjet_flight_enters_playfield()
+            && !self.balloon_hover()
+            && !self.piggyback_active()
+        {
+            super::playfield_membership::promote_entity_playfield_membership_after_move(
+                self.sim.playfield_bounds(),
+                &mut self.sim.substrate.entities,
+                self.sim.map.resolved_terrain.as_ref(),
+                self.stable_id,
+            );
+        }
         // A Jumpjet runs PerCell only at touchdown, so in gamemd its
         // `SensorsSight=` circle stays where it last unlimboed or landed.
         // VERA moves a Jumpjet unit's as it crosses cells; an object a
         // Magnetron lifts keeps gamemd's. No other PerCell work runs
         // here.
         if cell_changed {
-            self.sim.refresh_airborne_sensor_at_cell_change(
+            refresh_airborne_sensor_at_cell_change(
+                &self.sim.substrate.occupancy,
+                &mut self.sim.substrate.entities,
+                &mut self.sim.substrate.call_follow_ups,
+                &self.sim.interner,
+                &self.sim.session,
+                &mut self.sim.fog,
+                &mut self.sim.lifecycle_outputs,
+                &self.sim.houses,
                 self.stable_id,
                 self.rules,
                 Some(self.rules.overlay_registry()),
             );
+            self.sim
+                .apply_call_follow_ups(self.rules, &mut FrameEffects::default());
         }
     }
     fn set_z(&mut self, z: i32) {
@@ -331,10 +401,14 @@ impl JumpjetFlightHost for CruiseHost<'_> {
         );
     }
     fn height_above_ground(&self) -> i32 {
-        crate::sim::movement::air_movement::current_fly_height(self.owner(), self.terrain())
+        crate::sim::movement::air_movement::current_fly_height(
+            self.owner(),
+            self.on_bridge(),
+            self.terrain(),
+        )
     }
     fn on_bridge(&self) -> bool {
-        self.owner().on_bridge()
+        self.sim.substrate.entities.on_bridge(self.stable_id)
     }
     /// Update's grounded reset: the raw receiver at the Location, then
     /// OnBridge cleared (`0x0054D438`).
@@ -356,9 +430,9 @@ impl JumpjetFlightHost for CruiseHost<'_> {
         self.sim
             .substrate
             .entities
-            .get_mut(self.stable_id)
+            .status_mut(self.stable_id)
             .unwrap()
-            .on_bridge
+            .on_bridge_mut()
             .store(false);
     }
     fn floor_height(&self, xy: [i32; 2]) -> i32 {
@@ -378,6 +452,29 @@ impl JumpjetFlightHost for CruiseHost<'_> {
                 .map_or(JumpjetBridgeDeck::Legacy, JumpjetBridgeDeck::Fixed),
         )
     }
+    fn cell_occupy_height(&self, xy: [i32; 2]) -> i32 {
+        if let Some(height) = self.cell_building_height(xy) {
+            return height;
+        }
+        let (cx, cy) = self.cell_of(xy);
+        if cx < 0 || cy < 0 {
+            return 0;
+        }
+        let mut height = 0;
+        if self
+            .sim
+            .substrate
+            .occupancy
+            .get(cx as u16, cy as u16)
+            .is_some_and(|cell| cell.iter_layer(MovementLayer::Ground).next().is_some())
+        {
+            height = jumpjet_flight::CELL_OBJECT_LIFT;
+        }
+        if self.high_bridge_deck(xy).is_some() {
+            height = height.wrapping_add(BRIDGE_DECK_HEIGHT_LEPTONS);
+        }
+        height
+    }
     fn cell_top_height(&self, xy: [i32; 2]) -> i32 {
         let (level, slope) = self.cell_terrain(xy);
         let centre = ground_height_leptons(level, slope, 128, 128).unwrap_or(0);
@@ -385,34 +482,32 @@ impl JumpjetFlightHost for CruiseHost<'_> {
         if cx < 0 || cy < 0 {
             return jumpjet_flight::cell_top_height(centre, None, false);
         }
-        let (rx, ry) = (cx as u16, cy as u16);
-        // BuildingDimension2 464AF0 uses ART Height * native104; constructor
-        // arithmetic is pinned by spatial_oracle/height_factor.json.
-        let building_height = self
-            .sim
-            .substrate
-            .occupancy
-            .first_building_on_layer(rx, ry, MovementLayer::Ground)
-            .map(|id| {
-                self.sim
-                    .substrate
-                    .entities
-                    .get(id)
-                    .and_then(|building| {
-                        self.sim
-                            .interner
-                            .object_type(building.type_ref(), self.rules)
-                            .map(|object| self.rules.building_dimensions(object)[2])
-                    })
-                    .unwrap_or(0)
-            });
         let any_techno = self
             .sim
             .substrate
             .occupancy
-            .get(rx, ry)
+            .get(cx as u16, cy as u16)
             .is_some_and(|cell| cell.iter_layer(MovementLayer::Ground).next().is_some());
-        jumpjet_flight::cell_top_height(centre, building_height, any_techno)
+        jumpjet_flight::cell_top_height(centre, self.cell_building_height(xy), any_techno)
+    }
+    fn climb_predict_height(&self) -> bool {
+        self.rules.phobos() && self.rules.general.jumpjet_climb_predict_height
+    }
+    fn climb_without_cutout(&self) -> bool {
+        self.rules.phobos() && self.rules.general.jumpjet_climb_without_cutout
+    }
+    fn phobos(&self) -> bool {
+        self.rules.phobos()
+    }
+    fn cell_side_height(&self, xy: [i32; 2], ignore_building: bool) -> i32 {
+        let (level, _) = self.cell_terrain(xy);
+        let level_height = i32::from(level).wrapping_mul(GROUND_LEVEL_HEIGHT_LEPTONS);
+        if ignore_building {
+            return level_height;
+        }
+        // Phobos `getSideHeight`: Level * LevelHeight plus the occupy height,
+        // which includes a structural bridge's deck.
+        level_height.wrapping_add(self.cell_occupy_height(xy))
     }
     fn cell_land_type(&self, xy: [i32; 2]) -> u8 {
         self.terrain().map_or(0, |terrain| {
@@ -428,14 +523,22 @@ impl JumpjetFlightHost for CruiseHost<'_> {
     }
     /// `Techno+0x2B4`, TarCom, is set.
     fn has_target(&self) -> bool {
-        self.owner().attack_target.target().is_some()
+        self.sim
+            .substrate
+            .entities
+            .attack_target_of(self.stable_id)
+            .is_some()
     }
     /// `Foot+0x6AD`: a Magnetron lifted the owner.
     fn piggyback_active(&self) -> bool {
-        self.owner().lift.swap_active()
+        self.owner().lift().swap_active()
+    }
+    /// `Foot+0x2B0`: the Magnetron holding the owner.
+    fn locomotor_source(&self) -> bool {
+        self.owner().lift().source().is_some()
     }
     fn piggyback_arrival(&mut self, runtime: &mut JumpjetRuntime) {
-        let Some(holder) = self.owner().lift.source() else {
+        let Some(holder) = self.owner().lift().source() else {
             return;
         };
         let id = self.stable_id;
@@ -472,6 +575,7 @@ impl JumpjetFlightHost for CruiseHost<'_> {
         planning_start_actor(
             &self.sim.substrate.occupancy,
             &mut self.sim.substrate.entities,
+            &self.sim.substrate.miners,
             &self.sim.interner,
             &self.sim.session,
             &self.sim.houses,
@@ -498,9 +602,8 @@ impl JumpjetFlightHost for CruiseHost<'_> {
         self.sim
             .substrate
             .entities
-            .get_mut(self.stable_id)
+            .body_facing_mut(self.stable_id)
             .unwrap()
-            .body_facing
             .snap(facing, self.frame);
     }
     /// `0x0054D636..0x0054D684`: only a type with `JumpJetTurn=` (`+0xECB`)
@@ -512,7 +615,11 @@ impl JumpjetFlightHost for CruiseHost<'_> {
             .filter(|object| object.jumpjet_turn)?;
         crate::sim::movement::turret::facing_toward_target(
             owner,
-            &owner.attack_target.target()?,
+            &self
+                .sim
+                .substrate
+                .entities
+                .attack_target_of(self.stable_id)?,
             &self.sim.substrate.entities,
             &self.sim.terrain_objects,
             self.sim.map.resolved_terrain.as_ref(),
@@ -522,7 +629,11 @@ impl JumpjetFlightHost for CruiseHost<'_> {
         (lepton_to_cell_packed(xy[0]), lepton_to_cell_packed(xy[1]))
     }
     fn body_facing(&self) -> u16 {
-        self.owner().body_facing_current(self.frame)
+        self.sim
+            .substrate
+            .entities
+            .body_facing_current(self.stable_id, self.frame)
+            .unwrap_or(0)
     }
     fn random_direction(&mut self) -> u32 {
         self.sim.scenario_rng.next_range_i32_inclusive(0, 7) as u32
@@ -586,13 +697,14 @@ impl JumpjetFlightHost for CruiseHost<'_> {
             &self.sim.substrate.occupancy,
             &self.sim.substrate.raw_cell_occupation,
             &self.sim.substrate.entities,
+            &self.sim.substrate.slave_managers,
             &self.sim.interner,
             &self.sim.terrain_objects,
             &self.sim.session,
             &self.sim.debug_tools,
             &self.sim.fog,
             &self.sim.house_alliances,
-            &self.sim.team_script_vm,
+            &*self.sim.team_script_vm,
             &self.sim.houses,
             self.sim.map.resolved_terrain.as_ref(),
             self.sim.map.overlay_grid.as_ref(),
@@ -625,7 +737,13 @@ impl JumpjetFlightHost for CruiseHost<'_> {
         self.sim.substrate.raw_cell_occupation.bits_at(key, layer) & (1u8 << sub_cell) == 0
     }
     fn mission_is_seven(&self) -> bool {
-        crate::sim::movement::jumpjet_movement::owner_mission_is_enter(self.owner())
+        let mission = self
+            .sim
+            .substrate
+            .entities
+            .mission(self.stable_id)
+            .unwrap_or_default();
+        crate::sim::movement::jumpjet_movement::owner_mission_is_enter(mission)
     }
     fn stop_moving(&mut self, runtime: &mut JumpjetRuntime) -> i32 {
         let id = self.stable_id;
@@ -656,7 +774,8 @@ impl JumpjetFlightHost for CruiseHost<'_> {
     }
     fn factory_contact_notify(&mut self, runtime: &mut JumpjetRuntime) {
         //54BC59 reads Contacts[0];54BC6D..54BCA1 wants a Building of one of
-        // the four factory classes before the owner's Notify at54BCB3.
+        // the four factory classes, or with `BarracksExitCell` set, before
+        // the owner's Notify at54BCA3.
         let rules = self.rules;
         let factory_contact = self
             .owner()
@@ -666,12 +785,7 @@ impl JumpjetFlightHost for CruiseHost<'_> {
             .and_then(|contact| self.sim.substrate.entities.get(contact))
             .filter(|contact| contact.category() == EntityCategory::Structure)
             .and_then(|contact| self.sim.interner.object_type(contact.type_ref(), rules))
-            .is_some_and(|contact| {
-                contact.weapons_factory
-                    || contact.gdi_barracks()
-                    || contact.nod_barracks()
-                    || contact.yuri_barracks()
-            });
+            .is_some_and(|contact| factory_contact_notifies(rules, contact));
         if !factory_contact {
             return;
         }
@@ -751,7 +865,7 @@ impl JumpjetFlightHost for CruiseHost<'_> {
                 &self.sim.house_alliances,
                 &mut self.sim.lifecycle_test_events,
                 &mut self.sim.sound_events,
-                &self.sim.team_script_vm,
+                &*self.sim.team_script_vm,
                 &self.sim.houses,
                 self.sim.map.zone_grid.as_ref(),
                 &self.sim.map.path_grid,
@@ -777,11 +891,15 @@ impl JumpjetFlightHost for CruiseHost<'_> {
         // State4_Descend54C905..54C92C jumps to54CA7C after both callbacks
         // for a dead, limbo or falling Foot. This is ObjectAlive, not Health.
         // Evidence: retail gamemd.exe, tools.native_inspect at54C8CB..54CA83.
-        if !self.sim.substrate.entities.get(id).is_some_and(|owner| {
-            owner.lifecycle.object_alive()
-                && !owner.lifecycle.in_limbo()
-                && !owner.is_falling_down()
-        }) {
+        if !self
+            .sim
+            .substrate
+            .entities
+            .get_with_status(id)
+            .is_some_and(|(owner, status)| {
+                status.is_object_alive() && !status.in_limbo() && !owner.is_falling_down()
+            })
+        {
             return false;
         }
         refresh_object_sight(
@@ -842,7 +960,7 @@ impl JumpjetFlightHost for CruiseHost<'_> {
         }
         let deploy_to_land = self.owner_kind() == FlightOwnerKind::Unit && self.type_flag_6ad();
         let owner = self.sim.substrate.entities.get_mut(id).unwrap();
-        owner.lift.allow_end();
+        owner.lift_mut().allow_end();
         owner.seldom.drop_credit.land();
         owner.crash.lower();
         if deploy_to_land {
@@ -1001,7 +1119,7 @@ impl JumpjetFlightHost for CruiseHost<'_> {
             &self.sim.house_alliances,
             &mut self.sim.lifecycle_test_events,
             &mut self.sim.sound_events,
-            &self.sim.team_script_vm,
+            &*self.sim.team_script_vm,
             &self.sim.houses,
             self.sim.map.zone_grid.as_ref(),
             &self.sim.map.path_grid,
@@ -1028,9 +1146,9 @@ impl JumpjetFlightHost for CruiseHost<'_> {
         self.sim
             .substrate
             .entities
-            .get_mut(self.stable_id)
+            .status_mut(self.stable_id)
             .unwrap()
-            .on_bridge
+            .on_bridge_mut()
             .store(true);
     }
 }
@@ -1062,10 +1180,14 @@ fn jumpjet_discovery_due(
     let Some(terrain) = resolved_terrain else {
         return Vec::new();
     };
-    let Some(entity) = entities.get(id) else {
+    let Some((entity, status)) = entities.get_with_status(id) else {
         return Vec::new();
     };
-    let location = crate::sim::movement::ground_pose::object_location(entity, Some(terrain));
+    let location = crate::sim::movement::ground_pose::object_location(
+        entity,
+        status.on_bridge(),
+        Some(terrain),
+    );
     let cells = crate::map::resolved_terrain::NativeCellQuery::canonical(terrain);
     // Usually no map is due, and an empty collect allocates nothing.
     each_represented_player_map(session, houses)
@@ -1075,6 +1197,21 @@ fn jumpjet_discovery_due(
                 && !crate::sim::vision::point_is_shrouded(fog, &cells, player, location)
         })
         .collect()
+}
+
+/// The class test at `0x54BC59..0x54BCB3`: any `WeaponsFactory=`,
+/// `GDIBarracks=`, `NODBarracks=` or `YuriBarracks=` BuildingType reaches the
+/// notify at `0x54BCA3`. Phobos' `0x54BC99` hook jumps there as well whenever
+/// `BarracksExitCell` is set, before the stock `YuriBarracks` byte is tested.
+fn factory_contact_notifies(
+    rules: &RuleSet,
+    contact: &crate::rules::object_type::ObjectType,
+) -> bool {
+    (rules.phobos() && contact.phobos_barracks_exit_cell.is_some())
+        || contact.weapons_factory
+        || contact.gdi_barracks()
+        || contact.nod_barracks()
+        || contact.yuri_barracks()
 }
 
 impl Simulation {
@@ -1282,14 +1419,14 @@ mod tests {
         super::super::lifecycle_tests::install_common_raw_terrain(&mut sim, 24, 16, 0, None);
         // A playfield holding the corpus corridor (x 6..20, y 9..11), for the
         // orders' searches and `In_Bounds`.
-        *sim.playfield_bounds = Some(crate::sim::cell_rect::PlayfieldBounds {
+        sim.playfield_bounds = Some(crate::sim::cell_rect::PlayfieldBounds {
             base: 12,
             off_fc: 0,
             off_100: 0,
             off_104: 16,
             off_108: 16,
         });
-        *sim.playfield_size_height = Some(16);
+        sim.playfield_size_height = Some(16);
         {
             let cell = sim
                 .map
@@ -1302,7 +1439,6 @@ mod tests {
         }
         let mut entity = GameEntity::test_default(1, "JUMPJETUNIT", "Americans", 10, 10);
         entity.set_category_for_test(EntityCategory::Unit);
-        entity.body_facing.snap(u16::from(body_facing) << 8, 0);
         entity.position.set_sub_x_for_test(SimFixed::from_num(128));
         entity.position.set_sub_y_for_test(SimFixed::from_num(128));
         let mut locomotor = LocomotorState::for_test_kind(LocomotorKind::Jumpjet);
@@ -1337,7 +1473,12 @@ mod tests {
         }
         entity.locomotor = Some(locomotor);
         sim.substrate.entities.insert(entity);
-        *sim.interner = crate::sim::intern::test_interner();
+        sim.substrate
+            .entities
+            .body_facing_mut_for_test(1)
+            .unwrap()
+            .snap(u16::from(body_facing) << 8, 0);
+        sim.interner = crate::sim::intern::test_interner();
         Simulation::set_object_height_unmarked(
             &mut sim.substrate,
             &sim.map.resolved_terrain,
@@ -1452,14 +1593,20 @@ mod tests {
                     house, side, None, true, 0, 10,
                 ));
         }
+        sim.substrate
+            .entities
+            .set_foot_occupation_enabled_for_test(1, true);
         {
-            let entity = sim.substrate.entities.get_mut(1).expect("jumpjet");
-            entity.set_foot_occupation_enabled(true);
-            entity.lifecycle.set_in_limbo_for_test(false);
-            entity.lifecycle.set_cell_marked_for_test(true);
-            // Unlimbo's threat publication, which ChangeOwner withdraws.
-            entity.cached_spatial_threat.publish(0);
+            let status = sim.substrate.entities.status_mut_for_test(1).expect("jumpjet");
+            status.lifecycle_mut_for_test().set_in_limbo_for_test(false);
+            status.lifecycle_mut_for_test().set_cell_marked_for_test(true);
         }
+        // Unlimbo's threat publication, which ChangeOwner withdraws.
+        sim.substrate
+            .entities
+            .cached_spatial_threat_mut_for_test(1)
+            .expect("jumpjet")
+            .publish(0);
         Simulation::set_object_height_unmarked(
             &mut sim.substrate,
             &sim.map.resolved_terrain,
@@ -1491,6 +1638,82 @@ mod tests {
         assert_eq!(sim.substrate.raw_cell_occupation.ground_bits(10, 10), 0);
     }
 
+    /// Fix Original Gameplay Bugs: a Jumpjet whose `+0x3D5` is clear, as
+    /// Unlimbo leaves one outside the playfield (`0x006F6CFE`), sets it on
+    /// its first flight step into a playfield cell
+    /// ([`RuleSet::jumpjet_flight_enters_playfield`]). With the switch off
+    /// it stays clear in flight, as in gamemd, where only touchdown's PerCell
+    /// writer (`0x006F5139`) sets it. A BalloonHover Jumpjet is left to
+    /// FootAI's admission (`0x004DA670`) either way.
+    #[test]
+    fn fix_original_bugs_a_jumpjet_flying_into_the_playfield_enters_it() {
+        let inside = |sim: &Simulation, cell: (i32, i32)| {
+            crate::sim::cell_rect::cell_is_in_playfield_height_aware(
+                cell,
+                sim.playfield_bounds(),
+                sim.map.resolved_terrain.as_ref(),
+            )
+        };
+        for (fix, balloon_hover) in [(false, false), (true, false), (true, true)] {
+            let mut sim = hovering_jumpjet(0x40);
+            sim.substrate
+                .entities
+                .get_mut(1)
+                .and_then(|entity| entity.locomotor.as_mut())
+                .expect("locomotor")
+                .set_balloon_hover_for_test(balloon_hover);
+            order_east(&mut sim);
+            // Raise the playfield's lower x+y bound from 12 to 20
+            // (2 * off_100): the start cell (10,10) is then outside, the
+            // corridor east of it inside.
+            sim.playfield_bounds.as_mut().unwrap().off_100 = 4;
+            assert!(!inside(&sim, (10, 10)));
+            assert!((11..=16).all(|x| inside(&sim, (x, 10))));
+            sim.substrate
+                .entities
+                .status_mut_for_test(1)
+                .unwrap()
+                .set_in_playfield_for_test(false);
+            let mut rules = RuleSet::empty_for_test().clone();
+            rules.general.fix_original_bugs = fix;
+            assert_eq!(rules.jumpjet_flight_enters_playfield(), fix);
+
+            let mut entered = false;
+            for frame in 0..80 {
+                sim.session.set_binary_frame_for_test(1001 + frame);
+                sim.tick_air_movement_with_cell_lists_one(
+                    1,
+                    &rules,
+                    None,
+                    &mut crate::sim::world::FrameEffects::default(),
+                )
+                .unwrap();
+                let (entity, hot) = sim.substrate.entities.get_with_hot(1).expect("jumpjet");
+                assert!(
+                    crate::sim::movement::air_movement::current_fly_height(
+                        entity,
+                        hot.status().on_bridge(),
+                        sim.map.resolved_terrain.as_ref()
+                    ) > 0,
+                    "still in flight"
+                );
+                let cell = (
+                    i32::from(entity.position.rx()),
+                    i32::from(entity.position.ry()),
+                );
+                entered |= inside(&sim, cell);
+                // A BalloonHover Jumpjet is left to FootAI's admission,
+                // which this tick does not run.
+                assert_eq!(
+                    hot.status().in_playfield(),
+                    fix && !balloon_hover && entered,
+                    "fix={fix} balloon_hover={balloon_hover} frame={frame} cell={cell:?}"
+                );
+            }
+            assert!(entered, "the cruise reached a playfield cell");
+        }
+    }
+
     /// Before the locomotor owned this tick, VERA's air adapter cycled an idle
     /// non-balloon Jumpjet Ascending -> Hovering -> Descending -> Landed every
     /// 102 frames. `Process 0x0054AEC0` runs Update only while the moving byte
@@ -1499,11 +1722,12 @@ mod tests {
     #[test]
     fn an_idle_landed_jumpjet_never_leaves_the_ground() {
         let sim = idle_for(jumpjet_flight::STATE_GROUND, false, 400);
-        let entity = sim.substrate.entities.get(1).expect("jumpjet");
+        let (entity, status) = sim.substrate.entities.get_with_status(1).expect("jumpjet");
         let locomotor = entity.locomotor.as_ref().expect("locomotor");
         assert_eq!(
             crate::sim::movement::air_movement::current_fly_height(
                 entity,
+                status.on_bridge(),
                 sim.map.resolved_terrain.as_ref()
             ),
             0
@@ -1596,9 +1820,13 @@ mod tests {
     fn a_falling_jumpjet_keeps_the_tracker_cell_it_crashed_in() {
         let mut sim = hovering_jumpjet(0x40);
         {
-            let jumpjet = sim.substrate.entities.get_mut(1).expect("jumpjet");
-            jumpjet.lifecycle.set_in_limbo_for_test(false);
-            jumpjet.lifecycle.set_cell_marked_for_test(true);
+            let (jumpjet, status) = sim
+                .substrate
+                .entities
+                .get_mut_with_status_for_test(1)
+                .expect("jumpjet");
+            status.lifecycle_mut_for_test().set_in_limbo_for_test(false);
+            status.lifecycle_mut_for_test().set_cell_marked_for_test(true);
             jumpjet.position.set_sub_x_for_test(SimFixed::from_num(250));
             let runtime = jumpjet
                 .locomotor
@@ -1628,329 +1856,42 @@ mod tests {
         assert_eq!(jumpjet.air_tracker_cell(), (10, 10));
     }
 
-    /// A human player's Kirov on retail Dustbowl, ordered to attack a
-    /// computer's Tesla Reactor ten cells away, flies to the reactor's centre
-    /// and bombs it on the way. Its bomb (BlimpBombP, `Vertical=`) makes
-    /// Approach_Target's BalloonHover arm (`0x00741599`) take the reactor as
-    /// the destination; Jumpjet Move_To (`0x0054B43D..0x0054B44B`) then sets
-    /// the NavCom to the cell under its centre. Before the arm the Kirov
-    /// stopped some 550 leptons short, at weapon range. A production witness,
-    /// not a native comparison.
+    /// `0x54BC99` replaces the stock `YuriBarracks` test: a contact type with
+    /// Phobos <code>BarracksExitCell=</code> reaches the factory notify even
+    /// without any of the four stock factory flags.
     #[test]
-    #[ignore = "requires a retail RA2/YR install (RA2_DIR or config.toml)"]
-    fn retail_dustbowl_kirov_flies_over_a_reactor_and_bombs_it() {
-        use super::super::jumpjet_infantry_tests::{retail_dustbowl_rocketeer, retail_frame};
-        use crate::sim::command::{Command, CommandEnvelope};
+    fn phobos_barracks_exit_cell_counts_as_a_factory_contact() {
+        let rules =
+            crate::rules::ruleset::RuleSet::from_ini(&crate::rules::ini_parser::IniFile::from_str(
+                "[BuildingTypes]\n0=BARR\n[BARR]\nBarracksExitCell=1,0\n",
+            ))
+            .expect("custom barracks contact");
+        assert!(factory_contact_notifies(
+            &rules,
+            rules.object("BARR").unwrap()
+        ));
 
-        let (mut scenario, _, x, y) = retail_dustbowl_rocketeer();
-        let (kirov, reactor) = {
-            let crate::sim::runtime::SimRuntime {
-                simulation: sim,
-                resources,
-            } = &mut scenario.runtime;
-            let kirov = sim
-                .spawn_object_with_overlay_registry(
-                    "ZEP",
-                    "Americans",
-                    x + 2,
-                    y,
-                    64,
-                    &resources.rules,
-                    resources.rules.overlay_registry(),
-                )
-                .expect("Kirov spawns");
-            let reactor = sim
-                .spawn_object_with_overlay_registry(
-                    "NAPOWR",
-                    "Russians",
-                    x + 12,
-                    y - 1,
-                    0,
-                    &resources.rules,
-                    resources.rules.overlay_registry(),
-                )
-                .expect("reactor spawns");
-            crate::sim::world::sim_construction::resolve_type_handles(
-                &mut sim.interner,
-                &mut sim.rule_handles,
-                &resources.rules,
-            );
-            (kirov, reactor)
-        };
-        let sim = &scenario.runtime.simulation;
-        let center = |sim: &crate::sim::world::Simulation, id: u64| {
-            let entity = sim.substrate.entities.get(id).unwrap();
-            crate::sim::movement::ground_pose::object_get_coords(
-                entity,
-                sim.map.resolved_terrain.as_ref(),
-            )
-        };
-        let goal = center(sim, reactor);
-        let goal_cell = crate::sim::components::NavTargetRef::cell(
-            (goal.x / 256) as u16,
-            (goal.y / 256) as u16,
+        let mut disabled =
+            crate::rules::ruleset::RuleSet::from_ini(&crate::rules::ini_parser::IniFile::from_str(
+                "[BuildingTypes]\n0=BARR\n[BARR]\nBarracksExitCell=1,0\n",
+            ))
+            .expect("custom barracks contact");
+        disabled.set_phobos_for_test(false);
+        assert!(!disabled.phobos());
+        assert!(
+            !factory_contact_notifies(&disabled, disabled.object("BARR").unwrap()),
+            "with Phobos off BarracksExitCell is not a factory contact"
         );
-        let mut orders = vec![CommandEnvelope::new(
-            sim.interner.get("Americans").expect("house"),
-            sim.session.tick() + 1,
-            Command::Attack {
-                attacker_id: kirov,
-                target_id: reactor,
-            },
-        )];
-        let mut closest = i32::MAX;
-        let mut destroyed_at = None;
-        let mut bombs = std::collections::BTreeMap::new();
-        for frame in 0..900u32 {
-            retail_frame(&mut scenario, std::mem::take(&mut orders));
-            let sim = &scenario.runtime.simulation;
-            let entity = sim.substrate.entities.get(kirov).expect("Kirov lives");
-            if frame == 1 {
-                assert_eq!(entity.navigation.nav_com(), Some(goal_cell));
-            }
-            let at = center(sim, kirov);
-            let off = ((at.x - goal.x) as f64).hypot((at.y - goal.y) as f64) as i32;
-            if destroyed_at.is_none() {
-                closest = closest.min(off);
-            }
-            if destroyed_at.is_none() && !sim.substrate.entities.contains(reactor) {
-                destroyed_at = Some((frame, off));
-            }
-            for (&id, bomb) in sim.projectiles.iter() {
-                if bomb.source_id() == kirov {
-                    let here = [bomb.position().x, bomb.position().y];
-                    bombs.entry(id).or_insert_with(Vec::new).push(here);
-                }
-            }
-        }
-        let (frame, off) = destroyed_at.expect("the reactor dies");
-        assert!(off < 256, "frame {frame}: {off} leptons from the centre");
-        assert!(closest < 256, "{closest}");
-        assert!(!bombs.is_empty());
-        // Each bomb falls straight down from where it was dropped.
-        for track in bombs.values() {
-            assert!(track.iter().all(|at| *at == track[0]), "{track:?}");
-        }
-    }
 
-    /// A computer's Kirov on Hunt on retail Dustbowl approaches a fixed
-    /// ground target and drops real bombs, without another combatant changing
-    /// its target or mission. A production witness, not a native comparison.
-    #[test]
-    #[ignore = "requires a retail RA2/YR install (RA2_DIR or config.toml)"]
-    fn retail_dustbowl_hunting_kirov_flies_at_its_target_and_stays_on_hunt() {
-        use super::super::jumpjet_infantry_tests::{retail_dustbowl_rocketeer, retail_frame};
-        use crate::sim::mission::{MissionId, MissionType};
-
-        let (mut scenario, rocketeer, x, y) = retail_dustbowl_rocketeer();
-        let (kirov, plant) = {
-            let crate::sim::runtime::SimRuntime {
-                simulation: sim,
-                resources,
-            } = &mut scenario.runtime;
-            // The shared flight fixture supplies an armed enemy Rocketeer.
-            // Leaving it active lets Hunt pick it while grounded, then drop
-            // it when airborne; its return fire can also replace Hunt with
-            // Attack. Keep it off-map for this stationary-target witness.
-            assert_eq!(
-                sim.techno_limbo_with_rules(rocketeer, &resources.rules,),
-                crate::sim::world::ConcealOutcome::Concealed,
-            );
-            let owner = sim.interner.intern("Americans");
-            let plant_type = resources.rules.object("GAPOWR").unwrap();
-            // Both fixture houses already have plants far from the flight.
-            // Supply a nearer target inside the same checked level corridor,
-            // so 900 frames bounds an approach rather than an arbitrary trek
-            // across the whole map after a target change.
-            let plant = (x + 1..=x + 7)
-                .flat_map(|px| (y - 1..=y).map(move |py| (px, py)))
-                .find_map(|(px, py)| {
-                    crate::sim::build_site::can_place_building_at(
-                        sim.playfield_bounds(),
-                        sim.object_placement_scope_depth(),
-                        &sim.substrate.occupancy,
-                        &sim.substrate.raw_cell_occupation,
-                        &sim.substrate.entities,
-                        &sim.interner,
-                        &sim.terrain_objects,
-                        &sim.session,
-                        &sim.debug_tools,
-                        &sim.houses,
-                        sim.map.resolved_terrain.as_ref(),
-                        sim.map.overlay_grid.as_ref(),
-                        &resources.rules,
-                        Some(resources.rules.overlay_registry()),
-                        plant_type,
-                        (px as i16, py as i16),
-                        Some(owner),
-                        None,
-                        None,
-                    )
-                    .then(|| sim.spawn_object("GAPOWR", "Americans", px, py, 0, &resources.rules))
-                    .flatten()
-                })
-                .expect("a nearby power plant fits the flight corridor");
-            let kirov = sim
-                .spawn_object_with_overlay_registry(
-                    "ZEP",
-                    "Russians",
-                    x + 12,
-                    y,
-                    64,
-                    &resources.rules,
-                    resources.rules.overlay_registry(),
-                )
-                .expect("Kirov spawns");
-            crate::sim::world::sim_construction::resolve_type_handles(
-                &mut sim.interner,
-                &mut sim.rule_handles,
-                &resources.rules,
-            );
-            let now = sim.session.binary_frame();
-            sim.substrate
-                .mission_assign_exact(kirov, MissionId::from_known(MissionType::Hunt), now)
-                .unwrap();
-            (kirov, plant)
-        };
-        let center = |sim: &crate::sim::world::Simulation, id: u64| {
-            let entity = sim.substrate.entities.get(id).unwrap();
-            crate::sim::movement::ground_pose::object_get_coords(
-                entity,
-                sim.map.resolved_terrain.as_ref(),
-            )
-        };
-        let goal = center(&scenario.runtime.simulation, plant);
-        let initial_health = scenario
-            .runtime
-            .simulation
-            .substrate
-            .entities
-            .get(plant)
-            .unwrap()
-            .health
-            .current();
-        let mut closest = i32::MAX;
-        let mut held_target = false;
-        let mut fired = false;
-        let mut damaged = false;
-        for frame in 0..900u32 {
-            retail_frame(&mut scenario, Vec::new());
-            let sim = &scenario.runtime.simulation;
-            let entity = sim.substrate.entities.get(kirov).expect("Kirov lives");
-            assert_eq!(
-                entity.mission.current(),
-                MissionId::from_known(MissionType::Hunt),
-                "frame {frame}"
-            );
-            held_target |= entity.attack_target.target()
-                == Some(crate::sim::combat::TargetKind::Entity(plant));
-            fired |= entity.seldom.rearm_timer.duration() > 0;
-            let at = center(sim, kirov);
-            closest = closest.min(((at.x - goal.x) as f64).hypot((at.y - goal.y) as f64) as i32);
-            damaged |= sim
-                .substrate
-                .entities
-                .get(plant)
-                .is_none_or(|target| target.health.current() < initial_health);
-            if held_target && fired && damaged && closest < 256 {
-                return;
-            }
-        }
-        panic!(
-            "Hunt did not finish its fixed-target bombing approach: closest={closest}, held_target={held_target}, fired={fired}, damaged={damaged}"
+        let stock =
+            crate::rules::ruleset::RuleSet::from_ini(&crate::rules::ini_parser::IniFile::from_str(
+                "[BuildingTypes]\n0=BARR\n[BARR]\nWeaponsFactory=no\n",
+            ))
+            .expect("stock contact");
+        assert!(
+            !factory_contact_notifies(&stock, stock.object("BARR").unwrap()),
+            "no key and no factory flag keeps the stock refusal"
         );
-    }
-
-    /// A player's Floating Disc ordered onto a Rhino tank on retail Dustbowl
-    /// picks its laser (`DiskLaser`, `Range=7`, not `Vertical=`), so the
-    /// BalloonHover arm hands Approach on to Foot's (`0x004D5690`), which
-    /// stops it within the laser's reach instead of over the tank. It stays
-    /// on Attack and burns the tank from there. A production witness, not a
-    /// native comparison.
-    #[test]
-    #[ignore = "requires a retail RA2/YR install (RA2_DIR or config.toml)"]
-    fn retail_dustbowl_floating_disc_lasers_a_tank_from_range() {
-        use super::super::jumpjet_infantry_tests::{retail_dustbowl_rocketeer, retail_frame};
-        use crate::sim::command::{Command, CommandEnvelope};
-        use crate::sim::mission::{MissionId, MissionType};
-
-        let (mut scenario, _, x, y) = retail_dustbowl_rocketeer();
-        let (disc, tank) = {
-            let crate::sim::runtime::SimRuntime {
-                simulation: sim,
-                resources,
-            } = &mut scenario.runtime;
-            let disc = sim
-                .spawn_object_with_overlay_registry(
-                    "DISK",
-                    "Americans",
-                    x + 2,
-                    y,
-                    64,
-                    &resources.rules,
-                    resources.rules.overlay_registry(),
-                )
-                .expect("Floating Disc spawns");
-            let tank = sim
-                .spawn_object_with_overlay_registry(
-                    "HTNK",
-                    "Russians",
-                    x + 12,
-                    y,
-                    0,
-                    &resources.rules,
-                    resources.rules.overlay_registry(),
-                )
-                .expect("tank spawns");
-            crate::sim::world::sim_construction::resolve_type_handles(
-                &mut sim.interner,
-                &mut sim.rule_handles,
-                &resources.rules,
-            );
-            (disc, tank)
-        };
-        let center = |sim: &crate::sim::world::Simulation, id: u64| {
-            let entity = sim.substrate.entities.get(id).unwrap();
-            crate::sim::movement::ground_pose::object_get_coords(
-                entity,
-                sim.map.resolved_terrain.as_ref(),
-            )
-        };
-        let sim = &scenario.runtime.simulation;
-        let strength = sim.substrate.entities.get(tank).unwrap().health.current();
-        let mut orders = vec![CommandEnvelope::new(
-            sim.interner.get("Americans").expect("house"),
-            sim.session.tick() + 1,
-            Command::Attack {
-                attacker_id: disc,
-                target_id: tank,
-            },
-        )];
-        let mut closest = i32::MAX;
-        let mut damaged = false;
-        for frame in 0..600u32 {
-            retail_frame(&mut scenario, std::mem::take(&mut orders));
-            let sim = &scenario.runtime.simulation;
-            let Some(target) = sim.substrate.entities.get(tank) else {
-                damaged = true;
-                break;
-            };
-            damaged |= target.health.current() < strength;
-            let entity = sim.substrate.entities.get(disc).expect("Disc lives");
-            if frame > 0 {
-                assert_eq!(
-                    entity.mission.current(),
-                    MissionId::from_known(MissionType::Attack),
-                    "frame {frame}"
-                );
-            }
-            let (at, goal) = (center(sim, disc), center(sim, tank));
-            closest = closest.min(((at.x - goal.x) as f64).hypot((at.y - goal.y) as f64) as i32);
-        }
-        assert!(damaged, "the laser reaches the tank");
-        // The laser reaches 7 cells (1792 leptons); over the tank would be
-        // under a cell.
-        assert!((1024..=1792).contains(&closest), "{closest}");
     }
 
     /// `g_HeightFactor`, read from the native startup chain, is the multiplier

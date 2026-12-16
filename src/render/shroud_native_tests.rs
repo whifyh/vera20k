@@ -74,7 +74,10 @@ fn compose_leaf(
         &gpu.queue,
         &mut encoder,
         &texture.create_view(&Default::default()),
-        extent,
+        PlaneLayout {
+            size: extent,
+            scale: 1.0,
+        },
         frames,
         &[CellBlits {
             origin: [point[0] - x, point[1] - y],
@@ -381,4 +384,293 @@ fn clear_tile_shroud_edge_matches_original_a_producer() {
         bytes(row["input"]["a_hex"].as_str().unwrap()),
         "same physical A bytes consumed by Cell/TMP GPU comparison"
     );
+}
+
+/// A small map zoomed out shows the view past the map's cells. Those take the full shroud frame like an unseen cell, or the
+/// neutral A would draw smoke drifting there fully lit.
+#[test]
+#[ignore = "requires a GPU; actual shroud A source readback past the map"]
+fn the_view_past_the_map_is_full_shroud() {
+    const DARK: u8 = 2;
+    let canvas = [60, 30];
+    let mut diamond = vec![TRANSPARENT; 60 * 30];
+    for row in 0..30usize {
+        let half = if row < 15 {
+            2 * row + 1
+        } else {
+            2 * (29 - row) + 1
+        };
+        for col in (30 - half)..(30 + half) {
+            diamond[row * 60 + col] = DARK;
+        }
+    }
+    let frames = (0..16)
+        .map(|frame| {
+            if frame == 15 {
+                diamond.clone()
+            } else {
+                vec![TRANSPARENT; 60 * 30]
+            }
+        })
+        .collect();
+    let gpu = crate::render::terrain_draw_gpu_tests::Gpu::new();
+    let size = [640, 360];
+    let mut source = ShroudBuffer::new(
+        &gpu.device,
+        &gpu.queue,
+        size,
+        [4, 4],
+        frames,
+        canvas,
+        SHROUD_EDGE_LUT,
+    );
+    let mut names = crate::sim::intern::StringInterner::new();
+    let owner = names.intern("Local");
+    let mut fog = FogState::new(4, 4);
+    for ry in 0..4 {
+        for rx in 0..4 {
+            fog.mark_visible_for_owner(owner, rx, ry);
+        }
+    }
+    // Independent Z=0 cell origin formula ((rx-ry)*30 - 30, (rx+ry)*15 + 15) + center (30, 15).
+    let pixel = |cell: (i32, i32)| {
+        let sx = (cell.0 - cell.1) * 30 - 30;
+        let sy = (cell.0 + cell.1) * 15 + 15;
+        ((sy + 15) as u32 * size[0] + (sx + 320 + 30) as u32) as usize
+    };
+    source.rebuild_submitted(
+        &gpu.device,
+        &gpu.queue,
+        &fog,
+        owner,
+        -320.0,
+        0.0,
+        size[0],
+        size[1],
+        1.0,
+        None,
+        FogDrawOptions::default(),
+    );
+    let pixels = gpu.read_float_texels(source.gpu_source().0, [0, 0], size);
+    let a = |cell| (pixels[pixel(cell)][0] * 255.0).round() as u8;
+    for seen in [(2, 2), (3, 2), (0, 2), (2, 0), (2, 3)] {
+        assert_eq!(a(seen), NEUTRAL, "seen cell {seen:?} keeps the neutral A");
+    }
+    for cell in [
+        (4, 2),
+        (-1, 2),
+        (2, -1),
+        (2, 4),
+        (6, 6),
+        (-2, 2),
+        (2, -2),
+        (2, 7),
+    ] {
+        assert_eq!(a(cell), DARK, "cell {cell:?} past the map is shrouded");
+    }
+}
+
+#[test]
+#[ignore = "requires a GPU for the full and screen-sized shroud readbacks"]
+fn distant_shroud_samples_the_same_world_pixels_including_fog_and_glows() {
+    let gpu = crate::render::terrain_draw_gpu_tests::Gpu::new();
+    let (device, queue) = (&gpu.device, &gpu.queue);
+    let mut names = crate::sim::intern::StringInterner::new();
+    let owner = names.intern("Local");
+    let mut fog = FogState::new(12, 12);
+    for y in 1..8 {
+        for x in 3..10 {
+            fog.mark_visible_for_owner(owner, x, y);
+        }
+    }
+    // A patterned diamond exposes even one-pixel offsets and atlas bleed.
+    let frames = || {
+        (0..16)
+            .map(|frame| {
+                (0..1800)
+                    .map(|i: i32| {
+                        let (x, y) = (i % 60, i / 60);
+                        if (2 * x - 59).abs() + 2 * (2 * y - 29).abs() > 59 {
+                            TRANSPARENT
+                        } else {
+                            (1 + (i * 13 + frame * 23) % 126) as u8
+                        }
+                    })
+                    .collect()
+            })
+            .collect()
+    };
+    let screen = [149, 103];
+    let mut source = ShroudBuffer::new(
+        device,
+        queue,
+        screen,
+        [12, 12],
+        frames(),
+        [60, 30],
+        SHROUD_EDGE_LUT,
+    );
+    source.install_fog_frames(device, queue, frames(), [60, 30]);
+    let glow = Arc::new(AlphaImage::for_test(
+        [64, 32],
+        [2, 1, 60, 30],
+        (0..1800).map(|i| (i % 241) as u8).collect(),
+    ));
+    source.set_alpha_shapes(
+        [[-312, -45], [-45, 114], [-37, 125]].map(|origin| AlphaShapeDraw {
+            origin,
+            image: glow.clone(),
+            frame: 0,
+        }),
+    );
+    for (zoom, fog_of_war) in [(0.0625, false), (0.1731, true), (0.413, false)] {
+        let options = FogDrawOptions {
+            fog_of_war,
+            current_house_defeated: false,
+        };
+        let full = virtual_dimensions(screen, zoom);
+        source.rebuild_submitted(
+            device, queue, &fog, owner, -310., -43., full[0], full[1], 1., None, options,
+        );
+        let reference = source.read_plane(device, queue, [0, 0], full).unwrap();
+        source.rebuild_submitted(
+            device, queue, &fog, owner, -310.25, -42.75, screen[0], screen[1], zoom, None, options,
+        );
+        assert_eq!(source.layout.size, screen);
+        let actual = source.read_plane(device, queue, [0, 0], screen).unwrap();
+        assert!(actual.iter().any(|&v| v < NEUTRAL));
+        for y in 0..screen[1] {
+            for x in 0..screen[0] {
+                let [wx, wy] = [x, y].map(|v| ((v as f32 + 0.5 - 1. / 64.) / zoom).floor() as u32);
+                assert_eq!(
+                    actual[(y * screen[0] + x) as usize],
+                    reference[(wy * full[0] + wx) as usize],
+                    "zoom {zoom}, target {x},{y}, world offset {wx},{wy}"
+                );
+            }
+        }
+        let rebuild = |source: &mut ShroudBuffer| {
+            source.rebuild_submitted(
+                device, queue, &fog, owner, -310.25, -42.75, screen[0], screen[1], zoom, None,
+                options,
+            )
+        };
+        assert!(!rebuild(&mut source));
+        // A shifted playable rectangle changes the work, never a sample
+        // inside it. Removing the border restores the full plane.
+        let original_count = source.drawn_blits.len();
+        source.set_world_clip(Some([-90, 60, 120, 120]));
+        assert!(rebuild(&mut source));
+        assert!(source.drawn_blits.len() < original_count);
+        let clipped = source.read_plane(device, queue, [0, 0], screen).unwrap();
+        let [l, t, r, b] = source.layout.project_rect([220, 103, 340, 223]);
+        for y in t..b {
+            let row = (y as u32 * screen[0]) as usize;
+            let range = row + l as usize..row + r as usize;
+            assert_eq!(clipped[range.clone()], actual[range]);
+        }
+        source.set_world_clip(None);
+        assert!(rebuild(&mut source));
+        assert_eq!(
+            source.read_plane(device, queue, [0, 0], screen).unwrap(),
+            actual
+        );
+    }
+}
+
+#[test]
+#[ignore = "requires GPU; full-width A addresses on the overview grid"]
+fn surface_effects_read_distant_shroud_beyond_signed_sixteen_bit_coordinates() {
+    use crate::render::batch::BatchRenderer;
+    use crate::render::surface_line::{SurfaceDraw, SurfaceLineViewport};
+    use crate::render::terrain_draw::TerrainDrawRenderer;
+    use crate::render::terrain_draw_gpu_tests::{Gpu, camera, clear, encoded};
+
+    let gpu = Gpu::new();
+    let (device, queue) = (&gpu.device, &gpu.queue);
+    let size = [1104, 4];
+    let zoom = 1.0 / 32.0;
+    let format = wgpu::TextureFormat::Bgra8UnormSrgb;
+    let batch = BatchRenderer::new_with_device(device, queue, format);
+    let mut terrain = TerrainDrawRenderer::new(device, queue, format, &batch);
+    let mut cam = camera(size);
+    cam.zoom = zoom;
+    batch.write_camera(queue, cam);
+    let color = gpu.target(size, format);
+    let cv = color.create_view(&Default::default());
+    let depth = gpu.target(size, wgpu::TextureFormat::Depth32Float);
+    let dv = depth.create_view(&Default::default());
+    terrain.prepare(device, &color, &dv, batch.camera_uniform());
+
+    // Only the sample at world x=33792 is dark. Clamping both addresses
+    // to 32767 or reading a world pixel as a plane texel would light both.
+    let mut pixels = vec![NEUTRAL; (size[0] * size[1]) as usize];
+    pixels[1056] = 0;
+    let mut source = ShroudBuffer::fixture(device, queue, size, [0.0; 2], &pixels);
+    source.layout.scale = zoom;
+    source.write_source_uniform(queue);
+    terrain.bind_surface_line_a(device, Some(&source));
+    terrain.begin_surface_lines();
+    let rect = SurfaceDraw::GatedOpaqueRect {
+        rect: [0, 0, 64, 32],
+        word: u16::MAX,
+        a_offset: [33_792, 0],
+    };
+    let lines = terrain.prepare_surface_lines(
+        device,
+        queue,
+        std::iter::empty(),
+        std::iter::once(rect),
+        &[],
+        &[],
+        &[],
+        SurfaceLineViewport {
+            camera: [0; 2],
+            clip: [0, 0, 35_328, 128],
+            z_origin_y: 0,
+            zoom,
+        },
+        |_| true,
+    );
+    let mut encoder = device.create_command_encoder(&Default::default());
+    clear(
+        &mut encoder,
+        &cv,
+        &dv,
+        u16::MAX,
+        wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+    );
+    terrain.draw_surface_lines(&mut encoder, &cv, &[lines]);
+    let reads = [gpu.read(&mut encoder, &color)];
+    let output = gpu.finish(encoder, &reads, size);
+    assert_eq!(&output[0][..4], &encoded(0, format));
+    assert_eq!(&output[0][4..8], &encoded(u16::MAX, format));
+}
+
+#[test]
+fn cell_screen_origin_and_bounds_handle_past_map_and_extreme_cameras() {
+    for rx in [0u16, 1, 15, 255] {
+        for ry in [0u16, 1, 15, 255] {
+            let (iso_x, iso_y) = crate::map::terrain::iso_to_screen(rx, ry, 0);
+            assert_eq!(
+                cell_screen_origin(i32::from(rx), i32::from(ry)),
+                (iso_x as i32, iso_y as i32),
+            );
+        }
+    }
+    assert_eq!(cell_screen_origin(-1, 0), (-60, 0));
+    assert_eq!(cell_screen_origin(0, -1), (0, 0));
+    assert_eq!(cell_screen_origin(-2, -1), (-60, -30));
+
+    // Past-map cells are included when the view reaches past the map edge.
+    let ((rx_s, rx_e), (ry_s, ry_e)) =
+        visible_cell_bounds_for(-320.0, 0.0, 640, 360, [60, 30], [4, 4])
+            .expect("normal camera yields visible bounds");
+    assert!(rx_s < 0 && rx_e >= 4 && ry_s < 0 && ry_e >= 4);
+
+    // Empty map, non-finite camera, or extreme overflow coordinates return None cleanly.
+    assert!(visible_cell_bounds_for(-320.0, 0.0, 640, 360, [60, 30], [0, 4]).is_none());
+    assert!(visible_cell_bounds_for(f32::NAN, 0.0, 640, 360, [60, 30], [4, 4]).is_none());
+    assert!(visible_cell_bounds_for(0.0, f32::INFINITY, 640, 360, [60, 30], [4, 4]).is_none());
+    assert!(visible_cell_bounds_for(0.0, 3.5e10, 640, 360, [60, 30], [4, 4]).is_none());
 }

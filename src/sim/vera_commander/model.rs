@@ -9,12 +9,15 @@
 //! with splash counts for the units it hits around its target. All of it is
 //! integer math on the rules' values, so every machine weighs alike.
 
+use std::cell::RefCell;
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use crate::rules::armor::armor_index;
 use crate::rules::locomotor_type::MovementZone;
 use crate::rules::object_type::{FactoryType, ObjectCategory, ObjectType};
 use crate::rules::ruleset::RuleSet;
+use crate::rules::superweapon_type::SuperWeaponKind;
 use crate::sim::intern::{InternedId, StringInterner};
 
 /// The retail armor classes.
@@ -67,6 +70,11 @@ pub(crate) struct Profile {
     /// the ground.
     pub range: i32,
     pub ground_range: i32,
+    /// The farthest reach of its weapons that hit aircraft, in cells.
+    pub air_range: i32,
+    /// The widest splash of its weapons that hit the ground, in cells,
+    /// rounded up (`CellSpread=`).
+    pub splash: i32,
     /// Damage per 1000 frames against a ground (or naval) object of each
     /// armor.
     pub vs_ground: [i32; ARMORS],
@@ -126,6 +134,8 @@ pub(crate) struct Profile {
     pub capturable_tech: bool,
     /// A building that takes in ore ([`is_refinery`]).
     pub refinery: bool,
+    /// A mobile/undeploying refinery (Yuri's Slave Miner, `YAREFN`).
+    pub mobile_refinery: bool,
     /// What a building makes (positive) or draws (negative) of power
     /// (`Power=`), and whether it stops while its owner draws more than it
     /// makes (`Powered=`): a prism tower, a tesla coil, a psychic tower.
@@ -158,6 +168,48 @@ pub(crate) struct Profile {
     /// aboard), and that weapon's reach in cells.
     pub repair: [i32; ARMORS],
     pub repair_range: i32,
+    /// A vehicle simple deployer that deploys to fire its artillery weapon
+    /// (`IsSimpleDeployer=`, `DeployFire=`: a Siege Chopper).
+    pub simple_deployer: bool,
+    /// Has a weapon with `DrainWeapon=yes` (a Floating Disc that drains enemy
+    /// Power Plants, Refineries, or defenses).
+    pub drains_buildings: bool,
+    /// An infiltration spy (`Agent=`, `Infiltrate=`, `CanDisguise=`: Spy).
+    pub spy: bool,
+    /// C4 sabotage commando (`C4=`: Tanya, Navy SEAL).
+    pub c4: bool,
+    /// A building that C4 can destroy (`CanC4=`).
+    pub can_c4: bool,
+    /// A building a spy can infiltrate (`Spyable=`).
+    pub spyable: bool,
+    /// Spots disguised spies (`DetectDisguise=`: Attack Dog, Psychic Sensor).
+    pub detect_disguise: bool,
+    /// Building that a `DrainWeapon=yes` unit (Floating Disc) can drain (`Drainable=`).
+    pub drainable: bool,
+    /// Organic unit (`Organic=yes`), killed by Iron Curtain / Chronosphere.
+    pub organic: bool,
+    /// Longest standoff range against ground/building targets (including
+    /// deployed artillery range).
+    pub siege_range: i32,
+    /// Cached summary flags/metadata so hot commander loops avoid repeated
+    /// array scans and `interner.object_type` lookups.
+    pub hits_ground: bool,
+    pub hits_air: bool,
+    pub repairs: bool,
+    pub rate_vs_buildings_cached: i64,
+    pub construction_yard: bool,
+    pub docks: i32,
+    pub deploys_into_refinery: bool,
+    pub foundation: (u16, u16),
+    pub is_wall: bool,
+    pub is_insignificant: bool,
+    pub is_tech_building: bool,
+    pub is_weapons_factory: bool,
+    pub is_power_plant: bool,
+    pub is_gap_generator: bool,
+    pub building_worth: i64,
+    pub naval_vehicle: bool,
+    pub show_occupant_pips: bool,
 }
 
 /// Damage per 1000 frames a mind controller is counted to deal: it takes
@@ -299,6 +351,7 @@ impl Profile {
         profile.kind = Self::of(carrier, rules).kind;
         profile.cost += gunner.cost.max(0);
         profile.hp += gunner.strength.max(1);
+        profile.refresh_cached_rates();
         Some(profile)
     }
 
@@ -339,11 +392,12 @@ impl Profile {
         }
         profile.crushable = false;
         profile.deploys = false;
+        profile.refresh_cached_rates();
         Some(profile)
     }
 
     /// Infantry's profile as it fires out of the building `shell` it
-    /// occupies (`Occupier=`; `CanOccupyFire=`): the weapon its
+    /// occupies (`Occupier=`; [`ObjectType::occupants_fire`]): the weapon its
     /// `OccupyWeapon=` names, else its own first, at
     /// `OccupyDamageMultiplier=` times the damage and `OccupyROFMultiplier=`
     /// times as often, as far as an occupied building reaches
@@ -352,14 +406,25 @@ impl Profile {
     /// five GIs fires five machine guns of 30 damage every 12 frames, six
     /// cells out. None for infantry that does not occupy buildings or hurts
     /// nothing from there.
+    ///
+    /// In RA2 Mode the building fires its own Primary instead
+    /// (`AlliedOccupyW`, 30 damage every 15 frames, 7 cells), once per
+    /// occupant and at its plain damage, as the sim's garrison gun does
+    /// (`combat_weapon::get_weapon_record`): Red Alert 2 has no
+    /// `OccupyWeapon=` or `OccupyDamageMultiplier=`.
     fn occupying(object: &ObjectType, shell: &ObjectType, rules: &RuleSet) -> Option<Self> {
         if !object.occupier || object.category != ObjectCategory::Infantry {
             return None;
         }
-        let weapon = object
-            .occupy_weapon
-            .clone()
-            .or_else(|| object.weapon_list.first().cloned().flatten())?;
+        let ra2 = rules.ra2();
+        let weapon = if ra2 {
+            shell.weapon_list.first().cloned().flatten()?
+        } else {
+            object
+                .occupy_weapon
+                .clone()
+                .or_else(|| object.weapon_list.first().cloned().flatten())?
+        };
         let mut armed = object.clone();
         armed.weapon_list = vec![Some(weapon)];
         let mut profile = Self::arming(&armed, rules, Some(0));
@@ -373,8 +438,11 @@ impl Profile {
         profile.flies = false;
         let garrison = &rules.garrison_rules;
         // Percent, rounded: like the warheads' verses, floats read once.
-        let damage =
-            (f64::from(garrison.occupy_damage_multiplier).clamp(0.0, 10.0) * 100.0).round() as i64;
+        let damage = if ra2 {
+            100
+        } else {
+            (f64::from(garrison.occupy_damage_multiplier).clamp(0.0, 10.0) * 100.0).round() as i64
+        };
         let rate = if garrison.occupy_rof_multiplier > 0.0 {
             (f64::from(garrison.occupy_rof_multiplier).clamp(0.1, 10.0) * 100.0).round() as i64
         } else {
@@ -389,7 +457,7 @@ impl Profile {
         boost(&mut profile.vs_ground);
         boost(&mut profile.vs_plain);
         boost(&mut profile.vs_air);
-        let reach = crate::sim::combat::combat_weapon::occupied_reach_cells(shell, rules).max(1);
+        let reach = crate::sim::commander_bridge::occupied_reach_cells(shell, rules).max(1);
         profile.range = reach;
         if profile.ground_range > 0 {
             profile.ground_range = reach;
@@ -397,6 +465,7 @@ impl Profile {
         profile.speed = 0;
         profile.crushable = false;
         profile.deploys = false;
+        profile.refresh_cached_rates();
         Some(profile)
     }
 
@@ -408,12 +477,12 @@ impl Profile {
             cost: object.cost.max(0),
             hp: object.strength.max(1),
             armor: armor_index(&object.armor).index().min(ARMORS - 1),
-            sight: object
-                .sight
-                .clamp(0, i32::from(crate::sim::vision::MAX_SIGHT_RANGE)),
+            sight: i32::from(crate::sim::vision::sight_radius(object.sight, rules.ares())),
             speed: object.speed.max(0),
             range: 0,
             ground_range: 0,
+            air_range: 0,
+            splash: 0,
             vs_ground: [0; ARMORS],
             vs_plain: [0; ARMORS],
             immune_psionics: object.immune_to_psionics
@@ -446,7 +515,8 @@ impl Profile {
             occupy_fire: object.category == ObjectCategory::Building
                 && object.can_be_occupied
                 && object.occupants_fire()
-                && object.max_number_occupants > 0,
+                && object.max_number_occupants > 0
+                && (!rules.ra2() || Self::ra2_garrison_gun_usable(object, rules)),
             occupants_most: i32::try_from(object.max_number_occupants).unwrap_or(0),
             zone: object.movement_zone,
             factory: object.factory_type(),
@@ -455,6 +525,9 @@ impl Profile {
                 && object.capturable
                 && object.needs_engineer,
             refinery: object.category == ObjectCategory::Building && is_refinery(rules, object),
+            mobile_refinery: object.category == ObjectCategory::Building
+                && is_refinery(rules, object)
+                && object.undeploys_into.is_some(),
             bridge_hut: object.bridge_repair_hut,
             bridge_blow: 0,
             power: if object.category == ObjectCategory::Building {
@@ -475,6 +548,74 @@ impl Profile {
             walking_vs_air: [0; ARMORS],
             repair: [0; ARMORS],
             repair_range: 0,
+            simple_deployer: object.category == ObjectCategory::Vehicle
+                && object.is_simple_deployer
+                && object.deploy_fire
+                && object.passengers <= 0
+                && !object.harvester
+                && !object.weeder
+                && object.deploys_into.is_none(),
+            drains_buildings: false,
+            spy: object.category == ObjectCategory::Infantry
+                && object.agent
+                && object.infiltrate
+                && object.can_disguise,
+            c4: object.category == ObjectCategory::Infantry && object.c4,
+            can_c4: object.category == ObjectCategory::Building && object.can_c4,
+            spyable: object.category == ObjectCategory::Building && object.spyable,
+            detect_disguise: object.detect_disguise,
+            drainable: object.category == ObjectCategory::Building && object.drainable,
+            organic: object.organic,
+            siege_range: 0,
+            hits_ground: false,
+            hits_air: false,
+            repairs: false,
+            rate_vs_buildings_cached: 0,
+            construction_yard: object.category == ObjectCategory::Building
+                && object.construction_yard,
+            docks: object.number_of_docks.max(1),
+            deploys_into_refinery: object.category != ObjectCategory::Building
+                && object
+                    .deploys_into
+                    .as_deref()
+                    .and_then(|name| rules.object(name))
+                    .is_some_and(|building| is_refinery(rules, building)),
+            foundation: object.foundation.dimensions(),
+            is_wall: object.wall,
+            is_insignificant: object.insignificant,
+            is_tech_building: object.category == ObjectCategory::Building
+                && rules
+                    .build_tech_types
+                    .iter()
+                    .any(|id| id.eq_ignore_ascii_case(&object.id)),
+            is_weapons_factory: object.category == ObjectCategory::Building
+                && rules
+                    .build_weapons_types
+                    .iter()
+                    .any(|id| id.eq_ignore_ascii_case(&object.id)),
+            is_power_plant: object.category == ObjectCategory::Building
+                && rules
+                    .build_power_types
+                    .iter()
+                    .any(|id| id.eq_ignore_ascii_case(&object.id)),
+            is_gap_generator: object.category == ObjectCategory::Building && object.gap_generator,
+            building_worth: {
+                let cost = i64::from(object.cost.max(100));
+                if object.construction_yard {
+                    cost * 4
+                } else if object.factory_type().is_some() {
+                    cost * 3
+                } else if is_refinery(rules, object) || object.is_base_defense {
+                    cost * 2
+                } else if object.wall {
+                    0
+                } else {
+                    cost
+                }
+            },
+            naval_vehicle: object.category == ObjectCategory::Vehicle && object.naval,
+            show_occupant_pips: object.show_occupant_pips
+                && object.pip_scale != crate::rules::object_type::PipScale::Tiberium,
         };
         // The weapon slot a deployed unit fires (`DeployFireWeapon=`).
         let deployed_slot = usize::try_from(object.deploy_fire_weapon).unwrap_or(1);
@@ -483,7 +624,9 @@ impl Profile {
         let stage = usize::from(
             object.is_gattling && object.weapon_list.get(2).is_some_and(Option::is_some),
         ) * 2;
-        // A single weapon counts as no deployed one.
+        // A single weapon counts as no deployed one. An occupiable building's
+        // own weapon slots are its RA2 garrison guns, fired only per occupant
+        // (`Profile::occupying`) and never while empty.
         let arms: Vec<(usize, &Option<String>)> = match only {
             Some(index) => object
                 .weapon_list
@@ -491,6 +634,9 @@ impl Profile {
                 .map(|weapon| (usize::MAX, weapon))
                 .into_iter()
                 .collect(),
+            None if object.category == ObjectCategory::Building && object.can_be_occupied => {
+                Vec::new()
+            }
             None => object
                 .weapon_list
                 .iter()
@@ -509,6 +655,7 @@ impl Profile {
             if weapon.never_use {
                 continue;
             }
+            profile.drains_buildings |= weapon.drain_weapon;
             let deployed = slot == deployed_slot;
             // A spawner's own weapon only launches (`Spawner=`): what it
             // deals is its spawns' blows.
@@ -608,14 +755,20 @@ impl Profile {
             }
             if rate > 0 {
                 profile.range = profile.range.max(range);
+                if aa {
+                    profile.air_range = profile.air_range.max(range);
+                }
                 if ag {
                     profile.ground_range = profile.ground_range.max(range);
+                    profile.splash = profile
+                        .splash
+                        .max(warhead.cell_spread_f64.clamp(0.0, 10.0).ceil() as i32);
                 }
                 // A shell of its own, not a spawn's or a bomb it plants.
                 if ag && warhead.wall && spawns.is_none() && !warhead.ivan_bomb && !weapon.suicide {
                     profile.bridge_blow = profile.bridge_blow.max(weapon.damage);
                 }
-                if profile.deploys && deployed {
+                if (profile.deploys || profile.simple_deployer) && deployed {
                     profile.deployed_range = profile.deployed_range.max(range);
                 }
             }
@@ -651,7 +804,7 @@ impl Profile {
                 if aa {
                     profile.vs_air[armor] = profile.vs_air[armor].max(air);
                 }
-                if profile.deploys {
+                if profile.deploys || profile.simple_deployer {
                     let (vs, vs_air) = if deployed {
                         (&mut profile.deployed_vs, &mut profile.deployed_vs_air)
                     } else {
@@ -666,6 +819,8 @@ impl Profile {
                 }
             }
         }
+        profile.siege_range = profile.ground_range.max(profile.deployed_range);
+        profile.refresh_cached_rates();
         let armed = profile.hits_ground() || profile.hits_air();
         profile.kind = match object.category {
             ObjectCategory::Building if object.wall => Kind::Other,
@@ -704,17 +859,86 @@ impl Profile {
         profile
     }
 
+    /// In RA2 Mode, an occupiable building fires its own Primary weapon once
+    /// per occupant; without a usable Primary weapon it cannot fire when
+    /// occupied.
+    fn ra2_garrison_gun_usable(object: &ObjectType, rules: &RuleSet) -> bool {
+        let Some(weapon) = object
+            .weapon_list
+            .first()
+            .and_then(|name| name.as_deref())
+            .and_then(|name| rules.weapon(name))
+        else {
+            return false;
+        };
+        !weapon.never_use
+            && weapon.damage > 0
+            && weapon
+                .warhead
+                .as_deref()
+                .and_then(|name| rules.warhead(name))
+                .is_some()
+    }
+
+    fn refresh_cached_rates(&mut self) {
+        self.hits_ground = self.vs_ground.iter().any(|&value| value > 0);
+        self.hits_air = self.vs_air.iter().any(|&value| value > 0);
+        self.repairs = self.repair.iter().any(|&value| value > 0);
+        self.rate_vs_buildings_cached = i64::from(self.vs_plain[8].max(self.vs_plain[7]));
+    }
+
+    /// The same unit firing nothing: its armor, health, cost and speed
+    /// alone, and the infantry it runs over.
+    pub(crate) fn hull(&self) -> Self {
+        let mut hull = self.clone();
+        hull.vs_ground = [0; ARMORS];
+        hull.vs_plain = [0; ARMORS];
+        hull.vs_air = [0; ARMORS];
+        hull.sortie = [0; ARMORS];
+        hull.repair = [0; ARMORS];
+        hull.deployed_vs = [0; ARMORS];
+        hull.deployed_vs_air = [0; ARMORS];
+        hull.walking_vs = [0; ARMORS];
+        hull.walking_vs_air = [0; ARMORS];
+        hull.range = 0;
+        hull.ground_range = 0;
+        hull.air_range = 0;
+        hull.deployed_range = 0;
+        hull.repair_range = 0;
+        hull.splash = 0;
+        hull.siege_range = 0;
+        hull.bridge_blow = 0;
+        hull.parasite = false;
+        hull.drains_buildings = false;
+        hull.refresh_cached_rates();
+        hull
+    }
+
+    /// The same unit firing only at aircraft: its armor, health, cost, speed,
+    /// and anti-aircraft fire alone (`CrewPlan=`, `crew_plan`).
+    pub(crate) fn air_hull(&self) -> Self {
+        let mut hull = self.hull();
+        hull.vs_air = self.vs_air;
+        hull.air_range = self.air_range;
+        hull.range = self.air_range;
+        hull.refresh_cached_rates();
+        hull
+    }
+
+    #[inline]
     pub(crate) fn hits_ground(&self) -> bool {
-        self.vs_ground.iter().any(|&value| value > 0)
+        self.hits_ground
     }
 
     /// Whether it mends anything.
+    #[inline]
     pub(crate) fn repairs(&self) -> bool {
-        self.repair.iter().any(|&value| value > 0)
+        self.repairs
     }
 
+    #[inline]
     pub(crate) fn hits_air(&self) -> bool {
-        self.vs_air.iter().any(|&value| value > 0)
+        self.hits_air
     }
 
     /// For infantry that deploys: how much more its deployed weapon does to
@@ -773,24 +997,76 @@ impl Profile {
     }
 
     /// Damage per 1000 frames it deals buildings, concrete armor.
+    #[inline]
     pub(crate) fn rate_vs_buildings(&self) -> i64 {
-        i64::from(self.vs_plain[8].max(self.vs_plain[7]))
+        self.rate_vs_buildings_cached
     }
 }
 
-/// Every type's profile, by its interned name.
-pub(crate) struct Profiles {
-    by_type: BTreeMap<InternedId, Profile>,
+const MISSING_PROFILE: u32 = u32::MAX;
+
+/// Immutable, shared profile table indexed densely by `InternedId::index()`.
+struct ProfilesTable {
+    profiles: Vec<Profile>,
+    by_type: Vec<u32>,
     /// Each `Gunner=` carrier's profile with each infantry type as its
-    /// gunner ([`Profile::with_gunner`]), and each infantry type's as it
-    /// fires out of each `OpenTopped=` carrier ([`Profile::riding`]).
-    gunners: BTreeMap<(InternedId, InternedId), Profile>,
-    riders: BTreeMap<(InternedId, InternedId), Profile>,
-    // Estimate enemy occupants from the pip a player sees. Types with the
-    // same pip are indistinguishable, so use one representative for each.
-    pub(crate) occupant_by_pip: BTreeMap<u32, InternedId>,
+    /// gunner ([`Profile::with_gunner`]), sorted by `(carrier, gunner)`.
+    gunners: Vec<((InternedId, InternedId), u32)>,
+    /// Each infantry type's profile as it fires out of an `OpenTopped=`
+    /// carrier or occupied building, sorted by `(carrier, rider)`.
+    riders: Vec<((InternedId, InternedId), u32)>,
+    /// Each `Gunner=` carrier's profile as a hull (`Part::Hull`) and as an
+    /// anti-aircraft hull (`Part::AirHull`), indexed by `InternedId::index()`.
+    hulls: Vec<u32>,
+    air_hulls: Vec<u32>,
+    /// Flying transports (`Kind::Transport && flies && passengers > 0`), sorted by `InternedId`.
+    lifts: Vec<(InternedId, u32)>,
+    /// First `(carrier, gunner, profile_idx)` whose gunner profile repairs.
+    repair_kit: Option<(InternedId, InternedId, u32)>,
+    /// Estimate enemy occupants from the pip a player sees.
+    occupant_by_pip: Vec<(u32, InternedId)>,
+    /// Pre-indexed rules lookups for commander planning and spy watch.
+    spy_infantry_ids: Vec<InternedId>,
+    spy_infantry_rules_indices: Vec<usize>,
+    spy_max_speed: i32,
+    detector_types: Vec<(ObjectCategory, usize, InternedId)>,
+    aa_defense_plan_indices: Vec<i32>,
+    econ_multiplier_plan_indices: Vec<i32>,
+    tactical_sw_plan_indices: Vec<i32>,
+    offensive_sw_plan_indices: Vec<i32>,
+    airfield_plan_indices: Vec<i32>,
+    mcv_prereq_plan_indices: Vec<i32>,
+    /// Pre-interned production candidates per `UnitChoiceKind`:
+    /// `(type_array_index, type_id, profile_idx)`.
+    unit_candidates: Vec<(usize, InternedId, u32)>,
+    naval_candidates: Vec<(usize, InternedId, u32)>,
+    infantry_candidates: Vec<(usize, InternedId, u32)>,
+    aircraft_candidates: Vec<(usize, InternedId, u32)>,
+}
+
+/// Every type's profile, by its interned name, paired with per-house combat
+/// weighing flags so multiple houses can analyze concurrently over one shared
+/// immutable table.
+#[derive(Clone)]
+pub(crate) struct Profiles {
+    table: Arc<ProfilesTable>,
     /// How a force's fire is weighed (`FocusFire=`): see [`Force::rate_vs`].
     pub focus_fire: bool,
+    /// The fire of the house that weighs a fight and of its enemies, in
+    /// percent of a house whose `Firepower=` and `ROF=` are 1 (`HouseFire=`,
+    /// `commander_bridge::house_fire_percent`): [`ratio`] and [`edge`] scale
+    /// each side's strength by its own, its forces first and the enemy's
+    /// second. 100 each with the key off.
+    pub own_fire: i64,
+    pub enemy_fire: i64,
+}
+
+fn set_slot(vec: &mut Vec<u32>, id: InternedId, value: u32) {
+    let idx = id.index() as usize;
+    if vec.len() <= idx {
+        vec.resize(idx + 1, MISSING_PROFILE);
+    }
+    vec[idx] = value;
 }
 
 impl Profiles {
@@ -799,28 +1075,62 @@ impl Profiles {
             .all_objects()
             .filter_map(|object| Some((interner.get(&object.id)?, object)))
             .collect();
-        let by_type = objects
+        let max_id = objects
             .iter()
-            .map(|&(type_id, object)| (type_id, Profile::of(object, rules)))
-            .collect();
+            .map(|&(id, _)| id.index() as usize)
+            .max()
+            .map_or(0, |m| m + 1);
+        let mut profiles = Vec::with_capacity(objects.len() + 64);
+        let mut by_type = vec![MISSING_PROFILE; max_id];
+        let mut lifts = Vec::new();
+        for &(type_id, object) in &objects {
+            let profile = Profile::of(object, rules);
+            let idx = profiles.len() as u32;
+            let is_lift = profile.kind == Kind::Transport && profile.flies && profile.passengers > 0;
+            profiles.push(profile);
+            set_slot(&mut by_type, type_id, idx);
+            if is_lift {
+                lifts.push((type_id, idx));
+            }
+        }
+        lifts.sort_by_key(|&(id, _)| id);
+
         let infantry: Vec<(InternedId, &ObjectType)> = objects
             .iter()
             .copied()
             .filter(|(_, object)| object.category == ObjectCategory::Infantry)
             .collect();
-        let mut gunners = BTreeMap::new();
-        let mut riders = BTreeMap::new();
+        let mut gunners_map = BTreeMap::new();
+        let mut riders_map = BTreeMap::new();
+        let mut hulls = vec![MISSING_PROFILE; max_id];
+        let mut air_hulls = vec![MISSING_PROFILE; max_id];
         for &(carrier_id, carrier) in objects.iter().filter(|(_, object)| object.passengers > 0) {
+            if carrier.gunner {
+                let base_idx = by_type[carrier_id.index() as usize] as usize;
+                let base = profiles[base_idx].clone();
+                if base.hits_air() {
+                    let idx = profiles.len() as u32;
+                    profiles.push(base.air_hull());
+                    set_slot(&mut air_hulls, carrier_id, idx);
+                }
+                let idx = profiles.len() as u32;
+                profiles.push(base.hull());
+                set_slot(&mut hulls, carrier_id, idx);
+            }
             for &(member_id, member) in &infantry {
                 if carrier.gunner
                     && let Some(profile) = Profile::with_gunner(carrier, member, rules)
                 {
-                    gunners.insert((carrier_id, member_id), profile);
+                    let idx = profiles.len() as u32;
+                    profiles.push(profile);
+                    gunners_map.insert((carrier_id, member_id), idx);
                 } else if carrier.open_topped
                     && !carrier.gunner
                     && let Some(profile) = Profile::riding(member, carrier, rules)
                 {
-                    riders.insert((carrier_id, member_id), profile);
+                    let idx = profiles.len() as u32;
+                    profiles.push(profile);
+                    riders_map.insert((carrier_id, member_id), idx);
                 }
             }
         }
@@ -828,69 +1138,366 @@ impl Profiles {
         for &(shell_id, shell) in objects.iter().filter(|(_, object)| {
             object.category == ObjectCategory::Building
                 && object.can_be_occupied
-                && object.can_occupy_fire
+                && object.occupants_fire()
                 && object.max_number_occupants > 0
         }) {
             for &(member_id, member) in &infantry {
                 if let Some(profile) = Profile::occupying(member, shell, rules) {
-                    riders.insert((shell_id, member_id), profile);
+                    let idx = profiles.len() as u32;
+                    profiles.push(profile);
+                    riders_map.insert((shell_id, member_id), idx);
                 }
             }
         }
-        let mut occupant_by_pip = BTreeMap::new();
-        for (id, object) in infantry {
+        let gunners: Vec<((InternedId, InternedId), u32)> = gunners_map.into_iter().collect();
+        let riders: Vec<((InternedId, InternedId), u32)> = riders_map.into_iter().collect();
+        let repair_kit = gunners
+            .iter()
+            .copied()
+            .find(|&(_, idx)| profiles[idx as usize].repairs())
+            .map(|((carrier, gunner), idx)| (carrier, gunner, idx));
+
+        let mut occupant_map = BTreeMap::new();
+        for &(id, object) in &infantry {
             if object.occupier {
-                let representative = occupant_by_pip.entry(object.occupy_pip()).or_insert(id);
+                let representative = occupant_map.entry(object.occupy_pip()).or_insert(id);
                 *representative = id.min(*representative);
             }
         }
+        let occupant_by_pip: Vec<(u32, InternedId)> = occupant_map.into_iter().collect();
+
+        // Pre-index rules lists used repeatedly during commander thinks.
+        let mut spy_infantry_ids = Vec::new();
+        let mut spy_infantry_rules_indices = Vec::new();
+        let mut spy_max_speed = None;
+        for (idx, id) in rules.type_array_ids(ObjectCategory::Infantry).iter().enumerate() {
+            let Some(object) = rules.object_in_category(ObjectCategory::Infantry, id) else {
+                continue;
+            };
+            if object.agent && object.infiltrate && object.can_disguise {
+                spy_infantry_rules_indices.push(idx);
+                spy_max_speed = Some(spy_max_speed.map_or(object.speed, |m: i32| m.max(object.speed)));
+                if let Some(type_id) = interner.get(&object.id) {
+                    let p_idx = by_type.get(type_id.index() as usize).copied().unwrap_or(MISSING_PROFILE);
+                    if p_idx != MISSING_PROFILE && profiles[p_idx as usize].spy {
+                        spy_infantry_ids.push(type_id);
+                    }
+                }
+            }
+        }
+
+        let mut detector_types = Vec::new();
+        for category in [ObjectCategory::Infantry, ObjectCategory::Vehicle] {
+            for (idx, id) in rules.type_array_ids(category).iter().enumerate() {
+                let Some(object) = rules.object_in_category(category, id) else {
+                    continue;
+                };
+                let Some(type_id) = interner.get(&object.id) else {
+                    continue;
+                };
+                let p_idx = by_type.get(type_id.index() as usize).copied().unwrap_or(MISSING_PROFILE);
+                if p_idx != MISSING_PROFILE {
+                    let p = &profiles[p_idx as usize];
+                    if p.detect_disguise
+                        && !p.flies
+                        && !p.naval
+                        && matches!(p.kind, Kind::Infantry | Kind::Vehicle)
+                    {
+                        detector_types.push((category, idx, type_id));
+                    }
+                }
+            }
+        }
+
+        let mut aa_defense_plan_indices = Vec::new();
+        let mut econ_multiplier_plan_indices = Vec::new();
+        let mut tactical_sw_plan_indices = Vec::new();
+        let mut offensive_sw_plan_indices = Vec::new();
+        let mut airfield_plan_indices = Vec::new();
+        for id in rules.type_array_ids(ObjectCategory::Building) {
+            let Some(building) = rules.object_in_category(ObjectCategory::Building, id) else {
+                continue;
+            };
+            let plan_idx = building.base_plan_type_index;
+            if building.is_base_defense && !building.wall && !building.gate
+                && let Some(type_id) = interner.get(&building.id)
+            {
+                let p_idx = by_type.get(type_id.index() as usize).copied().unwrap_or(MISSING_PROFILE);
+                if p_idx != MISSING_PROFILE && profiles[p_idx as usize].hits_air() {
+                    aa_defense_plan_indices.push(plan_idx);
+                }
+            }
+            if building.ore_purifier || building.factory_plant {
+                econ_multiplier_plan_indices.push(plan_idx);
+            }
+            if let Some(sw) = building
+                .super_weapon
+                .as_deref()
+                .and_then(|name| rules.super_weapon(name))
+            {
+                match sw.kind {
+                    SuperWeaponKind::IronCurtain
+                    | SuperWeaponKind::ChronoSphere
+                    | SuperWeaponKind::GeneticConverter => tactical_sw_plan_indices.push(plan_idx),
+                    SuperWeaponKind::PsychicDominator
+                    | SuperWeaponKind::MultiMissile
+                    | SuperWeaponKind::LightningStorm => offensive_sw_plan_indices.push(plan_idx),
+                    _ => {}
+                }
+            }
+            if building.factory_type() == Some(FactoryType::AircraftType) {
+                airfield_plan_indices.push(plan_idx);
+            }
+        }
+
+        let mut mcv_prereq_plan_indices = Vec::new();
+        for name in &rules.general.base_unit_types {
+            let Some(mcv) = rules.object_in_category(ObjectCategory::Vehicle, name) else {
+                continue;
+            };
+            for list in mcv.ares_prerequisite_lists() {
+                for entry in list {
+                    if let crate::rules::prerequisite::Prerequisite::Building(index) = *entry {
+                        mcv_prereq_plan_indices.push(index);
+                    }
+                }
+            }
+        }
+
+        let mut unit_candidates = Vec::new();
+        let mut naval_candidates = Vec::new();
+        let mut infantry_candidates = Vec::new();
+        let mut aircraft_candidates = Vec::new();
+        for category in [
+            ObjectCategory::Vehicle,
+            ObjectCategory::Infantry,
+            ObjectCategory::Aircraft,
+        ] {
+            for (idx, id) in rules.type_array_ids(category).iter().enumerate() {
+                let Some(object) = rules.object_in_category(category, id) else {
+                    continue;
+                };
+                let Some(type_id) = interner.get(&object.id) else {
+                    continue;
+                };
+                let p_idx = by_type
+                    .get(type_id.index() as usize)
+                    .copied()
+                    .unwrap_or(MISSING_PROFILE);
+                if p_idx == MISSING_PROFILE {
+                    continue;
+                }
+                match category {
+                    ObjectCategory::Vehicle if object.naval => {
+                        naval_candidates.push((idx, type_id, p_idx));
+                    }
+                    ObjectCategory::Vehicle => {
+                        unit_candidates.push((idx, type_id, p_idx));
+                    }
+                    ObjectCategory::Infantry => {
+                        infantry_candidates.push((idx, type_id, p_idx));
+                    }
+                    ObjectCategory::Aircraft => {
+                        aircraft_candidates.push((idx, type_id, p_idx));
+                    }
+                    ObjectCategory::Building => {}
+                }
+            }
+        }
+
         Self {
-            by_type,
-            gunners,
-            riders,
-            occupant_by_pip,
+            table: Arc::new(ProfilesTable {
+                profiles,
+                by_type,
+                gunners,
+                riders,
+                hulls,
+                air_hulls,
+                lifts,
+                repair_kit,
+                occupant_by_pip,
+                spy_infantry_ids,
+                spy_infantry_rules_indices,
+                spy_max_speed: spy_max_speed.unwrap_or(4),
+                detector_types,
+                aa_defense_plan_indices,
+                econ_multiplier_plan_indices,
+                tactical_sw_plan_indices,
+                offensive_sw_plan_indices,
+                airfield_plan_indices,
+                mcv_prereq_plan_indices,
+                unit_candidates,
+                naval_candidates,
+                infantry_candidates,
+                aircraft_candidates,
+            }),
             focus_fire: true,
+            own_fire: 100,
+            enemy_fire: 100,
         }
     }
 
+    /// Cheaply clones the handle with house-specific fire weighing settings.
+    #[inline]
+    pub(crate) fn with_settings(&self, focus_fire: bool, own_fire: i64, enemy_fire: i64) -> Self {
+        Self {
+            table: Arc::clone(&self.table),
+            focus_fire,
+            own_fire,
+            enemy_fire,
+        }
+    }
+
+    #[inline]
     pub(crate) fn get(&self, type_id: InternedId) -> Option<&Profile> {
-        self.by_type.get(&type_id)
+        let idx = *self.table.by_type.get(type_id.index() as usize)?;
+        (idx != MISSING_PROFILE).then(|| &self.table.profiles[idx as usize])
+    }
+
+    #[inline]
+    pub(crate) fn occupant_for_pip(&self, pip: u32) -> Option<InternedId> {
+        self.table
+            .occupant_by_pip
+            .binary_search_by_key(&pip, |&(p, _)| p)
+            .ok()
+            .map(|i| self.table.occupant_by_pip[i].1)
     }
 
     /// The flying transports ([`Kind::Transport`] that flies), by name.
     pub(crate) fn lifts(&self) -> impl Iterator<Item = (InternedId, &Profile)> {
-        self.by_type
+        self.table
+            .lifts
             .iter()
-            .filter(|(_, profile)| {
-                profile.kind == Kind::Transport && profile.flies && profile.passengers > 0
-            })
-            .map(|(&type_id, profile)| (type_id, profile))
+            .map(|&(type_id, idx)| (type_id, &self.table.profiles[idx as usize]))
     }
 
     /// Whether `gunner` aboard the `Gunner=` carrier `carrier` makes it mend
     /// vehicles (an engineer in an IFV).
+    #[inline]
     pub(crate) fn repairs_in(&self, carrier: InternedId, gunner: InternedId) -> bool {
-        self.gunners
-            .get(&(carrier, gunner))
-            .is_some_and(|profile| profile.repairs())
+        self.gunner_index(carrier, gunner)
+            .is_some_and(|idx| self.table.profiles[idx as usize].repairs())
     }
 
     /// A `Gunner=` carrier and the gunner that make it mend vehicles (an
     /// IFV with an engineer), and its profile so: the first such pair.
+    #[inline]
     pub(crate) fn repair_kit(&self) -> Option<(InternedId, InternedId, &Profile)> {
-        self.gunners
-            .iter()
-            .find(|(_, profile)| profile.repairs())
-            .map(|(&(carrier, gunner), profile)| (carrier, gunner, profile))
+        let (carrier, gunner, idx) = self.table.repair_kit?;
+        Some((carrier, gunner, &self.table.profiles[idx as usize]))
+    }
+
+    #[inline]
+    fn gunner_index(&self, carrier: InternedId, gunner: InternedId) -> Option<u32> {
+        self.table
+            .gunners
+            .binary_search_by_key(&(carrier, gunner), |&(k, _)| k)
+            .ok()
+            .map(|i| self.table.gunners[i].1)
+    }
+
+    #[inline]
+    fn rider_index(&self, carrier: InternedId, rider: InternedId) -> Option<u32> {
+        self.table
+            .riders
+            .binary_search_by_key(&(carrier, rider), |&(k, _)| k)
+            .ok()
+            .map(|i| self.table.riders[i].1)
+    }
+
+    #[inline]
+    fn part_index(&self, part: Part) -> Option<u32> {
+        match part {
+            Part::Plain(type_id) => {
+                let idx = *self.table.by_type.get(type_id.index() as usize)?;
+                (idx != MISSING_PROFILE).then_some(idx)
+            }
+            Part::Gunner(carrier, gunner) => self.gunner_index(carrier, gunner),
+            Part::Rider(carrier, rider) => self.rider_index(carrier, rider),
+            Part::Hull(carrier) => {
+                let idx = *self.table.hulls.get(carrier.index() as usize)?;
+                (idx != MISSING_PROFILE).then_some(idx)
+            }
+            Part::AirHull(carrier) => {
+                let idx = *self.table.air_hulls.get(carrier.index() as usize)?;
+                (idx != MISSING_PROFILE).then_some(idx)
+            }
+        }
     }
 
     /// The profile `part` fights with.
+    #[inline]
     pub(crate) fn part(&self, part: Part) -> Option<&Profile> {
-        match part {
-            Part::Plain(type_id) => self.by_type.get(&type_id),
-            Part::Gunner(carrier, gunner) => self.gunners.get(&(carrier, gunner)),
-            Part::Rider(carrier, rider) => self.riders.get(&(carrier, rider)),
+        let idx = self.part_index(part)?;
+        Some(&self.table.profiles[idx as usize])
+    }
+
+    #[inline]
+    pub(crate) fn spy_infantry_ids(&self) -> &[InternedId] {
+        &self.table.spy_infantry_ids
+    }
+
+    #[inline]
+    pub(crate) fn spy_infantry_rules_indices(&self) -> &[usize] {
+        &self.table.spy_infantry_rules_indices
+    }
+
+    #[inline]
+    pub(crate) fn spy_max_speed(&self) -> i32 {
+        self.table.spy_max_speed
+    }
+
+    #[inline]
+    pub(crate) fn detector_types(&self) -> &[(ObjectCategory, usize, InternedId)] {
+        &self.table.detector_types
+    }
+
+    #[inline]
+    pub(crate) fn aa_defense_plan_indices(&self) -> &[i32] {
+        &self.table.aa_defense_plan_indices
+    }
+
+    #[inline]
+    pub(crate) fn econ_multiplier_plan_indices(&self) -> &[i32] {
+        &self.table.econ_multiplier_plan_indices
+    }
+
+    #[inline]
+    pub(crate) fn tactical_sw_plan_indices(&self) -> &[i32] {
+        &self.table.tactical_sw_plan_indices
+    }
+
+    #[inline]
+    pub(crate) fn offensive_sw_plan_indices(&self) -> &[i32] {
+        &self.table.offensive_sw_plan_indices
+    }
+
+    #[inline]
+    pub(crate) fn airfield_plan_indices(&self) -> &[i32] {
+        &self.table.airfield_plan_indices
+    }
+
+    #[inline]
+    pub(crate) fn mcv_prereq_plan_indices(&self) -> &[i32] {
+        &self.table.mcv_prereq_plan_indices
+    }
+
+    #[inline]
+    pub(crate) fn production_candidates(
+        &self,
+        kind: crate::sim::ai_unit_choice::UnitChoiceKind,
+    ) -> &[(usize, InternedId, u32)] {
+        match kind {
+            crate::sim::ai_unit_choice::UnitChoiceKind::Unit => &self.table.unit_candidates,
+            crate::sim::ai_unit_choice::UnitChoiceKind::NavalUnit => &self.table.naval_candidates,
+            crate::sim::ai_unit_choice::UnitChoiceKind::Infantry => &self.table.infantry_candidates,
+            crate::sim::ai_unit_choice::UnitChoiceKind::Aircraft => &self.table.aircraft_candidates,
         }
+    }
+
+    #[inline]
+    pub(crate) fn profile_at(&self, idx: u32) -> &Profile {
+        &self.table.profiles[idx as usize]
     }
 }
 
@@ -909,6 +1516,15 @@ pub(crate) enum Part {
     /// its health: its health counts as long as the carrier's does, behind
     /// the carrier's armor.
     Rider(InternedId, InternedId),
+    /// A `Gunner=` carrier as a hull that fires nothing ([`Profile::hull`]):
+    /// where a gunner's place is weighed, the carrier counts for its armor
+    /// and health alone (`CrewPlan=`, `crew_plan`).
+    Hull(InternedId),
+    /// A `Gunner=` anti-aircraft carrier firing only at aircraft
+    /// ([`Profile::air_hull`]): kept beside a ground-only gunner so boarding
+    /// does not disarm an anti-aircraft carrier when the army needs its
+    /// anti-aircraft fire (`CrewPlan=`, `crew_plan`).
+    AirHull(InternedId),
 }
 
 /// What a force holds of one part: objects in hundredths, their health, and
@@ -920,14 +1536,480 @@ struct Share {
     value: i64,
 }
 
-/// A set of objects as one side of a fight: count and health by part.
+/// A set of objects as one side of a fight: count and health by part, stored
+/// sorted by `Part` in a compact contiguous buffer.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Force {
-    parts: BTreeMap<Part, Share>,
+    parts: Vec<(Part, Share)>,
     /// Their health together.
     pub hp: i64,
     /// Their cost by the health they have left.
     pub value: i64,
+}
+
+/// Reusable thread-local scratch buffers for zero-allocation Lanchester solves.
+#[derive(Default)]
+struct LanchesterScratch {
+    a_prof: Vec<u32>,
+    b_prof: Vec<u32>,
+    a_engaged: Vec<usize>,
+    b_engaged: Vec<usize>,
+    b_seen: Vec<bool>,
+    ab_rates: Vec<i64>,
+    ba_rates: Vec<i64>,
+    theirs_hp: Vec<i128>,
+    theirs_prof: Vec<u32>,
+    fire: Vec<i128>,
+    total: Vec<i128>,
+    left: Vec<i128>,
+    aimed: Vec<i128>,
+    alive: Vec<usize>,
+    all_a: Vec<usize>,
+    all_b: Vec<usize>,
+}
+
+thread_local! {
+    static LANCHESTER_SCRATCH: RefCell<LanchesterScratch> = RefCell::new(LanchesterScratch::default());
+}
+
+fn spread_rate_vs_indexed(
+    a_parts: &[(Part, Share)],
+    a_indices: &[usize],
+    b_parts: &[(Part, Share)],
+    b_indices: &[usize],
+    profiles: &Profiles,
+) -> i64 {
+    let mut all: i128 = 0;
+    for &j in b_indices {
+        if profiles.part_index(b_parts[j].0).is_some() {
+            all += i128::from(b_parts[j].1.hp);
+        }
+    }
+    if all <= 0 {
+        return 0;
+    }
+    let mut total: i128 = 0;
+    for &i in a_indices {
+        let (own_part, share) = a_parts[i];
+        let Some(own) = profiles.part(own_part) else {
+            continue;
+        };
+        let mut dealt: i128 = 0;
+        for &j in b_indices {
+            let (their_part, their_share) = b_parts[j];
+            let Some(their) = profiles.part(their_part) else {
+                continue;
+            };
+            let rate = outranged_rate(own, their);
+            if rate > 0 {
+                dealt += i128::from(rate) * i128::from(their_share.hp);
+            }
+        }
+        // `count` is in hundredths of an object.
+        total += dealt * i128::from(share.count) / all / 100;
+    }
+    i64::try_from(total).unwrap_or(i64::MAX)
+}
+
+fn focused_rate_vs_indexed(
+    a_parts: &[(Part, Share)],
+    a_indices: &[usize],
+    b_parts: &[(Part, Share)],
+    b_indices: &[usize],
+    profiles: &Profiles,
+    scratch: &mut LanchesterScratch,
+) -> i64 {
+    scratch.theirs_hp.clear();
+    scratch.theirs_prof.clear();
+    let mut all: i128 = 0;
+    for &j in b_indices {
+        let (their_part, share) = b_parts[j];
+        if share.hp > 0
+            && let Some(p_idx) = profiles.part_index(their_part)
+        {
+            let hp = i128::from(share.hp);
+            all += hp;
+            scratch.theirs_hp.push(hp);
+            scratch.theirs_prof.push(p_idx);
+        }
+    }
+    if all <= 0 {
+        return 0;
+    }
+    let m = scratch.theirs_hp.len();
+    scratch.fire.clear();
+    scratch.total.clear();
+    scratch.total.resize(m, 0);
+    let table = &profiles.table.profiles;
+    for &i in a_indices {
+        let (own_part, share) = a_parts[i];
+        let Some(own_idx) = profiles.part_index(own_part) else {
+            continue;
+        };
+        let own = &table[own_idx as usize];
+        let count = i128::from(share.count.max(0));
+        let row_start = scratch.fire.len();
+        let mut any_pos = false;
+        for col in 0..m {
+            let their = &table[scratch.theirs_prof[col] as usize];
+            let dealt = i128::from(outranged_rate(own, their).max(0)) * count;
+            scratch.fire.push(dealt);
+            if dealt > 0 {
+                any_pos = true;
+                scratch.total[col] += dealt;
+            }
+        }
+        if !any_pos {
+            scratch.fire.truncate(row_start);
+        }
+    }
+    let n_rows = scratch.fire.len() / m;
+    scratch.left.clear();
+    scratch.alive.clear();
+    let mut reachable: i128 = 0;
+    for col in 0..m {
+        if scratch.total[col] > 0 {
+            let hp = scratch.theirs_hp[col];
+            reachable += hp;
+            scratch.left.push(hp * 100 * FIRE_SCALE);
+            scratch.alive.push(col);
+        } else {
+            scratch.left.push(0);
+        }
+    }
+    if reachable <= 0 {
+        return 0;
+    }
+    scratch.aimed.clear();
+    scratch.aimed.resize(m, 0);
+    let mut time: i128 = 0;
+    // Each phase destroys at least one part. `total[part]` stays constant for
+    // every part that remains alive because `fire` never changes across phases.
+    while !scratch.alive.is_empty() {
+        for &part in &scratch.alive {
+            scratch.aimed[part] = 0;
+        }
+        for r in 0..n_rows {
+            let row = &scratch.fire[r * m..(r + 1) * m];
+            let mut best: Option<usize> = None;
+            for &part in &scratch.alive {
+                let r_part = row[part];
+                if r_part <= 0 {
+                    continue;
+                }
+                if best.is_none_or(|chosen| {
+                    r_part * scratch.total[chosen] > row[chosen] * scratch.total[part]
+                }) {
+                    best = Some(part);
+                }
+            }
+            if let Some(part) = best {
+                scratch.aimed[part] += row[part];
+            }
+        }
+        let mut min_step: Option<i128> = None;
+        for &part in &scratch.alive {
+            let aimed = scratch.aimed[part];
+            if aimed > 0 {
+                let step = (scratch.left[part] + aimed - 1) / aimed;
+                min_step = Some(match min_step {
+                    Some(cur) => cur.min(step),
+                    None => step,
+                });
+            }
+        }
+        let Some(step) = min_step else {
+            break;
+        };
+        scratch.alive.retain(|&part| {
+            let rem = (scratch.left[part] - scratch.aimed[part] * step).max(0);
+            scratch.left[part] = rem;
+            rem > 0
+        });
+        time += step;
+    }
+    if time <= 0 {
+        return 0;
+    }
+    let rate = (reachable * FIRE_SCALE * reachable + time * all / 2) / (time * all);
+    i64::try_from(rate).unwrap_or(i64::MAX)
+}
+
+fn rate_vs_indexed(
+    a_parts: &[(Part, Share)],
+    a_indices: &[usize],
+    b_parts: &[(Part, Share)],
+    b_indices: &[usize],
+    profiles: &Profiles,
+    scratch: &mut LanchesterScratch,
+) -> i64 {
+    if profiles.focus_fire {
+        focused_rate_vs_indexed(a_parts, a_indices, b_parts, b_indices, profiles, scratch)
+    } else {
+        spread_rate_vs_indexed(a_parts, a_indices, b_parts, b_indices, profiles)
+    }
+}
+
+#[inline]
+fn outranged_scale(own: &Profile, their: &Profile, rate: i64) -> i64 {
+    if own.kind == Kind::Defense
+        && !their.flies
+        && their.ground_range >= own.ground_range + OUTRANGE_CELLS
+    {
+        rate * OUTRANGED_PERCENT / 100
+    } else {
+        rate
+    }
+}
+
+fn spread_rate_vs_matrix(
+    a_parts: &[(Part, Share)],
+    a_indices: &[usize],
+    b_parts: &[(Part, Share)],
+    b_indices: &[usize],
+    rates: &[i64],
+    stride: usize,
+) -> i64 {
+    let mut all: i128 = 0;
+    for &j in b_indices {
+        all += i128::from(b_parts[j].1.hp);
+    }
+    if all <= 0 {
+        return 0;
+    }
+    let mut total: i128 = 0;
+    for &i in a_indices {
+        let share = a_parts[i].1;
+        let row = &rates[i * stride..(i + 1) * stride];
+        let mut dealt: i128 = 0;
+        for &j in b_indices {
+            let rate = row[j];
+            if rate > 0 {
+                dealt += i128::from(rate) * i128::from(b_parts[j].1.hp);
+            }
+        }
+        // `count` is in hundredths of an object.
+        total += dealt * i128::from(share.count) / all / 100;
+    }
+    i64::try_from(total).unwrap_or(i64::MAX)
+}
+
+fn focused_rate_vs_matrix(
+    a_parts: &[(Part, Share)],
+    a_indices: &[usize],
+    b_parts: &[(Part, Share)],
+    b_indices: &[usize],
+    rates: &[i64],
+    stride: usize,
+    scratch: &mut LanchesterScratch,
+) -> i64 {
+    scratch.theirs_hp.clear();
+    scratch.theirs_prof.clear();
+    let mut all: i128 = 0;
+    for &j in b_indices {
+        let share = b_parts[j].1;
+        if share.hp > 0 {
+            let hp = i128::from(share.hp);
+            all += hp;
+            scratch.theirs_hp.push(hp);
+            scratch.theirs_prof.push(j as u32);
+        }
+    }
+    if all <= 0 {
+        return 0;
+    }
+    let m = scratch.theirs_hp.len();
+    scratch.fire.clear();
+    scratch.total.clear();
+    scratch.total.resize(m, 0);
+    for &i in a_indices {
+        let share = a_parts[i].1;
+        let count = i128::from(share.count.max(0));
+        let row_rates = &rates[i * stride..(i + 1) * stride];
+        let row_start = scratch.fire.len();
+        let mut any_pos = false;
+        for col in 0..m {
+            let j = scratch.theirs_prof[col] as usize;
+            let dealt = i128::from(row_rates[j].max(0)) * count;
+            scratch.fire.push(dealt);
+            if dealt > 0 {
+                any_pos = true;
+                scratch.total[col] += dealt;
+            }
+        }
+        if !any_pos {
+            scratch.fire.truncate(row_start);
+        }
+    }
+    let n_rows = scratch.fire.len() / m;
+    scratch.left.clear();
+    scratch.alive.clear();
+    let mut reachable: i128 = 0;
+    for col in 0..m {
+        if scratch.total[col] > 0 {
+            let hp = scratch.theirs_hp[col];
+            reachable += hp;
+            scratch.left.push(hp * 100 * FIRE_SCALE);
+            scratch.alive.push(col);
+        } else {
+            scratch.left.push(0);
+        }
+    }
+    if reachable <= 0 {
+        return 0;
+    }
+    scratch.aimed.clear();
+    scratch.aimed.resize(m, 0);
+    let mut time: i128 = 0;
+    while !scratch.alive.is_empty() {
+        for &part in &scratch.alive {
+            scratch.aimed[part] = 0;
+        }
+        for r in 0..n_rows {
+            let row = &scratch.fire[r * m..(r + 1) * m];
+            let mut best: Option<usize> = None;
+            for &part in &scratch.alive {
+                let r_part = row[part];
+                if r_part <= 0 {
+                    continue;
+                }
+                if best.is_none_or(|chosen| {
+                    r_part * scratch.total[chosen] > row[chosen] * scratch.total[part]
+                }) {
+                    best = Some(part);
+                }
+            }
+            if let Some(part) = best {
+                scratch.aimed[part] += row[part];
+            }
+        }
+        let mut min_step: Option<i128> = None;
+        for &part in &scratch.alive {
+            let aimed = scratch.aimed[part];
+            if aimed > 0 {
+                let step = (scratch.left[part] + aimed - 1) / aimed;
+                min_step = Some(match min_step {
+                    Some(cur) => cur.min(step),
+                    None => step,
+                });
+            }
+        }
+        let Some(step) = min_step else {
+            break;
+        };
+        scratch.alive.retain(|&part| {
+            let rem = (scratch.left[part] - scratch.aimed[part] * step).max(0);
+            scratch.left[part] = rem;
+            rem > 0
+        });
+        time += step;
+    }
+    if time <= 0 {
+        return 0;
+    }
+    let rate = (reachable * FIRE_SCALE * reachable + time * all / 2) / (time * all);
+    i64::try_from(rate).unwrap_or(i64::MAX)
+}
+
+/// Computes `(a_strength, b_strength, b_engaged_empty)` on the engaged subsets
+/// of `a` and `b` without constructing intermediate `Force` collections,
+/// computing each pairwise combat rate once instead of twice.
+fn engaged_strengths(
+    a: &Force,
+    b: &Force,
+    profiles: &Profiles,
+    scratch: &mut LanchesterScratch,
+) -> (i128, i128, bool) {
+    let na = a.parts.len();
+    let nb = b.parts.len();
+    if na == 0 || nb == 0 {
+        return (0, 0, true);
+    }
+    scratch.a_prof.clear();
+    scratch.a_prof.extend(
+        a.parts
+            .iter()
+            .map(|&(p, _)| profiles.part_index(p).unwrap_or(MISSING_PROFILE)),
+    );
+    scratch.b_prof.clear();
+    scratch.b_prof.extend(
+        b.parts
+            .iter()
+            .map(|&(p, _)| profiles.part_index(p).unwrap_or(MISSING_PROFILE)),
+    );
+    scratch.a_engaged.clear();
+    scratch.b_engaged.clear();
+    scratch.b_seen.clear();
+    scratch.b_seen.resize(nb, false);
+    let cells = na * nb;
+    scratch.ab_rates.clear();
+    scratch.ab_rates.resize(cells, 0);
+    scratch.ba_rates.clear();
+    scratch.ba_rates.resize(cells, 0);
+    let table = &profiles.table.profiles;
+    let mut a_hp: i64 = 0;
+    for i in 0..na {
+        let a_idx = scratch.a_prof[i];
+        if a_idx == MISSING_PROFILE {
+            continue;
+        }
+        let own = &table[a_idx as usize];
+        let mut a_fights = false;
+        let row_ab = i * nb;
+        for j in 0..nb {
+            let b_idx = scratch.b_prof[j];
+            if b_idx == MISSING_PROFILE {
+                continue;
+            }
+            let their = &table[b_idx as usize];
+            let raw_ab = own.rate_vs(their);
+            let raw_ba = their.rate_vs(own);
+            if raw_ab > 0 || raw_ba > 0 {
+                a_fights = true;
+                scratch.b_seen[j] = true;
+                scratch.ab_rates[row_ab + j] = outranged_scale(own, their, raw_ab);
+                scratch.ba_rates[j * na + i] = outranged_scale(their, own, raw_ba);
+            }
+        }
+        if a_fights {
+            scratch.a_engaged.push(i);
+            a_hp += a.parts[i].1.hp;
+        }
+    }
+    let mut b_hp: i64 = 0;
+    for j in 0..nb {
+        if scratch.b_seen[j] {
+            scratch.b_engaged.push(j);
+            b_hp += b.parts[j].1.hp;
+        }
+    }
+    if scratch.a_engaged.is_empty() || scratch.b_engaged.is_empty() {
+        return (0, 0, b_hp <= 0);
+    }
+    let a_eng = std::mem::take(&mut scratch.a_engaged);
+    let b_eng = std::mem::take(&mut scratch.b_engaged);
+    let ab_rates = std::mem::take(&mut scratch.ab_rates);
+    let ba_rates = std::mem::take(&mut scratch.ba_rates);
+    let (a_rate, b_rate) = if profiles.focus_fire {
+        (
+            focused_rate_vs_matrix(&a.parts, &a_eng, &b.parts, &b_eng, &ab_rates, nb, scratch),
+            focused_rate_vs_matrix(&b.parts, &b_eng, &a.parts, &a_eng, &ba_rates, na, scratch),
+        )
+    } else {
+        (
+            spread_rate_vs_matrix(&a.parts, &a_eng, &b.parts, &b_eng, &ab_rates, nb),
+            spread_rate_vs_matrix(&b.parts, &b_eng, &a.parts, &a_eng, &ba_rates, na),
+        )
+    };
+    scratch.a_engaged = a_eng;
+    scratch.b_engaged = b_eng;
+    scratch.ab_rates = ab_rates;
+    scratch.ba_rates = ba_rates;
+    (
+        i128::from(a_rate) * i128::from(a_hp),
+        i128::from(b_rate) * i128::from(b_hp),
+        b_hp <= 0,
+    )
 }
 
 impl Force {
@@ -954,10 +2036,27 @@ impl Force {
             return;
         }
         let value = i64::from(profile.cost) * hp / i64::from(profile.hp.max(1));
-        let share = self.parts.entry(part).or_default();
-        share.count += percent;
-        share.hp += hp;
-        share.value += value;
+        match self.parts.binary_search_by_key(&part, |&(p, _)| p) {
+            Ok(idx) => {
+                let share = &mut self.parts[idx].1;
+                share.count += percent;
+                share.hp += hp;
+                share.value += value;
+            }
+            Err(idx) => {
+                self.parts.insert(
+                    idx,
+                    (
+                        part,
+                        Share {
+                            count: percent,
+                            hp,
+                            value,
+                        },
+                    ),
+                );
+            }
+        }
         self.hp += hp;
         self.value += value;
     }
@@ -1002,11 +2101,12 @@ impl Force {
 
     /// Takes out one object of `part` of `hp` health, as far as it holds it.
     pub(crate) fn remove(&mut self, part: Part, profile: &Profile, hp: i32) {
-        let Some(share) = self.parts.get_mut(&part) else {
+        let Ok(idx) = self.parts.binary_search_by_key(&part, |&(p, _)| p) else {
             return;
         };
         let hp = i64::from(hp.clamp(0, profile.hp));
         let value = i64::from(profile.cost) * hp / i64::from(profile.hp.max(1));
+        let share = &mut self.parts[idx].1;
         let taken = Share {
             count: share.count.min(100),
             hp: share.hp.min(hp),
@@ -1017,7 +2117,7 @@ impl Force {
         share.value -= taken.value;
         if share.count <= 0 {
             let rest = *share;
-            self.parts.remove(&part);
+            self.parts.remove(idx);
             self.hp -= rest.hp;
             self.value -= rest.value;
         }
@@ -1026,11 +2126,16 @@ impl Force {
     }
 
     pub(crate) fn merge(&mut self, other: &Force) {
-        for (&part, share) in &other.parts {
-            let own = self.parts.entry(part).or_default();
-            own.count += share.count;
-            own.hp += share.hp;
-            own.value += share.value;
+        for &(part, share) in &other.parts {
+            match self.parts.binary_search_by_key(&part, |&(p, _)| p) {
+                Ok(idx) => {
+                    let own = &mut self.parts[idx].1;
+                    own.count += share.count;
+                    own.hp += share.hp;
+                    own.value += share.value;
+                }
+                Err(idx) => self.parts.insert(idx, (part, share)),
+            }
         }
         self.hp += other.hp;
         self.value += other.value;
@@ -1040,26 +2145,39 @@ impl Force {
         self.hp <= 0
     }
 
+    /// Whether `attacker` deals positive damage to at least one living part
+    /// of this force.
+    pub(crate) fn hit_by(&self, attacker: &Profile, profiles: &Profiles) -> bool {
+        self.parts.iter().any(|&(part, share)| {
+            share.count > 0
+                && share.hp > 0
+                && profiles
+                    .part(part)
+                    .is_some_and(|their| attacker.rate_vs(their) > 0)
+        })
+    }
+
     /// The parts of it that take part in a fight with `other`: those that
     /// hurt some part of `other` or that some part of `other` hurts. A part
     /// that does neither, such as a submerged dolphin against tanks ashore,
     /// deals none of that fight's fire and soaks none of it; counted in, its
     /// health would add to its side's strength and thin the fire the other
     /// side seems to deal.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn engaged(&self, other: &Force, profiles: &Profiles) -> Force {
         let fights = |own: &Profile| {
-            other.parts.keys().any(|&their_part| {
+            other.parts.iter().any(|&(their_part, _)| {
                 profiles
                     .part(their_part)
                     .is_some_and(|their| own.rate_vs(their) > 0 || their.rate_vs(own) > 0)
             })
         };
         let mut force = Force::default();
-        for (&part, &share) in &self.parts {
+        for &(part, share) in &self.parts {
             if !profiles.part(part).is_some_and(&fights) {
                 continue;
             }
-            force.parts.insert(part, share);
+            force.parts.push((part, share));
             force.hp += share.hp;
             force.value += share.value;
         }
@@ -1069,76 +2187,224 @@ impl Force {
     /// The damage per 1000 frames it deals `other`, as `profiles` weighs
     /// fire (`FocusFire=`).
     pub(crate) fn rate_vs(&self, other: &Force, profiles: &Profiles) -> i64 {
-        if profiles.focus_fire {
-            self.focused_rate_vs(other, profiles)
-        } else {
-            self.spread_rate_vs(other, profiles)
-        }
-    }
-
-    /// Its damage per 1000 frames with each of its types spreading its fire
-    /// over `other` by health.
-    fn spread_rate_vs(&self, other: &Force, profiles: &Profiles) -> i64 {
-        let all: i128 = other
-            .parts
-            .iter()
-            .filter(|(their_part, _)| profiles.part(**their_part).is_some())
-            .map(|(_, share)| i128::from(share.hp))
-            .sum();
-        if all <= 0 {
+        if self.parts.is_empty() || other.parts.is_empty() {
             return 0;
         }
-        let mut total: i128 = 0;
-        for (&own_part, share) in &self.parts {
-            let Some(own) = profiles.part(own_part) else {
-                continue;
-            };
-            let dealt: i128 = other
-                .parts
-                .iter()
-                .filter_map(|(&their_part, their_share)| {
-                    let rate = outranged_rate(own, profiles.part(their_part)?);
-                    (rate > 0).then(|| i128::from(rate) * i128::from(their_share.hp))
-                })
-                .sum();
-            // `count` is in hundredths of an object.
-            total += dealt * i128::from(share.count) / all / 100;
-        }
-        i64::try_from(total).unwrap_or(i64::MAX)
+        LANCHESTER_SCRATCH.with(|cell| {
+            let mut scratch = cell.borrow_mut();
+            let mut all_a = std::mem::take(&mut scratch.all_a);
+            let mut all_b = std::mem::take(&mut scratch.all_b);
+            all_a.clear();
+            all_a.extend(0..self.parts.len());
+            all_b.clear();
+            all_b.extend(0..other.parts.len());
+            let rate = rate_vs_indexed(&self.parts, &all_a, &other.parts, &all_b, profiles, &mut scratch);
+            scratch.all_a = all_a;
+            scratch.all_b = all_b;
+            rate
+        })
     }
 
-    /// The damage per 1000 frames it deals `other`, over the time it takes to
-    /// destroy all of `other` it can hit. Each of its types fires at the part
-    /// of `other` where it does most next to the rest of the force (a flak
-    /// track at infantry while tanks take the tanks) and turns to what is
-    /// left once that part is destroyed, so a force that hardly hurts one
-    /// part of `other` is held up by it. It loses the share of `other` it
-    /// cannot hit at all, which fights on.
-    fn focused_rate_vs(&self, other: &Force, profiles: &Profiles) -> i64 {
-        let theirs: Vec<(i128, &Profile)> = other
-            .parts
+    /// Its Lanchester strength against `other`.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn strength_vs(&self, other: &Force, profiles: &Profiles) -> i128 {
+        i128::from(self.rate_vs(other, profiles)) * i128::from(self.hp)
+    }
+
+    /// Its anti-aircraft damage per 1000 frames against `air`.
+    pub(crate) fn anti_air_vs(&self, air: &Force, profiles: &Profiles) -> i64 {
+        if self.parts.is_empty() || air.parts.is_empty() {
+            return 0;
+        }
+        LANCHESTER_SCRATCH.with(|cell| {
+            let mut scratch = cell.borrow_mut();
+            let mut all_a = std::mem::take(&mut scratch.all_a);
+            let mut air_b = std::mem::take(&mut scratch.all_b);
+            all_a.clear();
+            all_a.extend(0..self.parts.len());
+            air_b.clear();
+            for (idx, &(part, _)) in air.parts.iter().enumerate() {
+                if profiles.part(part).is_some_and(|profile| profile.flies) {
+                    air_b.push(idx);
+                }
+            }
+            let rate = if air_b.is_empty() {
+                0
+            } else {
+                rate_vs_indexed(&self.parts, &all_a, &air.parts, &air_b, profiles, &mut scratch)
+            };
+            scratch.all_a = all_a;
+            scratch.all_b = air_b;
+            rate
+        })
+    }
+
+    /// The same mix of objects, `percent` as many.
+    pub(crate) fn scaled(&self, percent: i64) -> Force {
+        let percent = percent.max(0);
+        Force {
+            parts: self
+                .parts
+                .iter()
+                .map(|&(part, share)| {
+                    let scale = |amount: i64| amount * percent / 100;
+                    (
+                        part,
+                        Share {
+                            count: scale(share.count),
+                            hp: scale(share.hp),
+                            value: scale(share.value),
+                        },
+                    )
+                })
+                .filter(|(_, share)| share.count > 0 && share.hp > 0)
+                .collect(),
+            hp: self.hp * percent / 100,
+            value: self.value * percent / 100,
+        }
+    }
+
+    /// Its parts: count in hundredths of an object, and health.
+    pub(crate) fn parts(&self) -> impl Iterator<Item = (Part, i64, i64)> + '_ {
+        self.parts
             .iter()
-            .filter(|(_, share)| share.hp > 0)
-            .filter_map(|(&their_part, share)| {
-                Some((i128::from(share.hp), profiles.part(their_part)?))
-            })
+            .map(|&(part, share)| (part, share.count, share.hp))
+    }
+}
+
+/// Exact value of one loaded unit (equivalent to `Force::add_loaded().value`),
+/// without allocating a temporary `Force`.
+#[inline]
+pub(crate) fn unit_value(
+    profiles: &Profiles,
+    type_id: InternedId,
+    hp: i32,
+    cargo: &[InternedId],
+) -> i64 {
+    let Some(profile) = profiles.get(type_id) else {
+        return 0;
+    };
+    let part_val = |p: &Profile, part_hp: i32| {
+        let clamped = i64::from(part_hp.clamp(0, p.hp));
+        if clamped <= 0 {
+            0
+        } else {
+            i64::from(p.cost) * clamped / i64::from(p.hp.max(1))
+        }
+    };
+    if profile.gunner
+        && let Some(&gunner) = cargo.first()
+        && let Some(armed) = profiles.part(Part::Gunner(type_id, gunner))
+    {
+        return part_val(armed, carried_hp(armed, profile, hp));
+    }
+    let mut total = part_val(profile, hp);
+    if profile.open_topped || profile.occupy_fire {
+        for &rider in cargo {
+            if let Some(riding) = profiles.part(Part::Rider(type_id, rider)) {
+                total += part_val(riding, carried_hp(riding, profile, hp));
+            }
+        }
+    }
+    total
+}
+
+/// The health of a passenger fighting as `passenger` aboard a carrier of
+/// `carrier`'s type with `hp` health: its own by the carrier's share of its
+/// health (a gunner's [`Profile::hp`] counts the carrier's too).
+pub(crate) fn carried_hp(passenger: &Profile, carrier: &Profile, hp: i32) -> i32 {
+    let hp = i64::from(hp.clamp(0, carrier.hp));
+    i32::try_from(i64::from(passenger.hp) * hp / i64::from(carrier.hp.max(1))).unwrap_or(0)
+}
+
+/// `own`'s damage per 1000 frames to one `their`. A defense hardly answers
+/// a unit that outranges it: the unit fires from where the defense cannot
+/// reach.
+fn outranged_rate(own: &Profile, their: &Profile) -> i64 {
+    let rate = own.rate_vs(their);
+    if own.kind == Kind::Defense
+        && !their.flies
+        && their.ground_range >= own.ground_range + OUTRANGE_CELLS
+    {
+        rate * OUTRANGED_PERCENT / 100
+    } else {
+        rate
+    }
+}
+
+/// `a`'s strength over `b`'s, in percent, capped at 10000: `a` its own
+/// force, `b` the enemy's, each by its side's fire ([`Profiles::own_fire`]).
+pub(crate) fn ratio(a: &Force, b: &Force, profiles: &Profiles) -> i64 {
+    // Only the parts that fight each other count ([`Force::engaged`]).
+    let (a_str, b_str, b_empty) = LANCHESTER_SCRATCH.with(|cell| {
+        let mut scratch = cell.borrow_mut();
+        engaged_strengths(a, b, profiles, &mut scratch)
+    });
+    let ours = a_str * i128::from(profiles.own_fire.max(1));
+    let theirs = b_str * i128::from(profiles.enemy_fire.max(1));
+    if theirs <= 0 {
+        return if ours > 0 || b_empty { 10000 } else { 100 };
+    }
+    i64::try_from((ours * 100 / theirs).min(10000)).unwrap_or(10000)
+}
+
+/// The strength of `army` over `enemy` as a fraction, uncapped:
+/// millionths, each by its side's fire ([`Profiles::own_fire`]).
+pub(crate) fn edge(army: &Force, enemy: &Force, profiles: &Profiles) -> i128 {
+    // Only the parts that fight each other count ([`Force::engaged`]): a
+    // unit that neither hurts the enemy nor is hurt by it adds nothing.
+    let (a_str, b_str, _) = LANCHESTER_SCRATCH.with(|cell| {
+        let mut scratch = cell.borrow_mut();
+        engaged_strengths(army, enemy, profiles, &mut scratch)
+    });
+    let ours = a_str * i128::from(profiles.own_fire.max(1));
+    let theirs = b_str.max(1) * i128::from(profiles.enemy_fire.max(1));
+    ours * 1_000_000 / theirs
+}
+
+/// Whether a BuildingType takes in ore: `Refinery=`, or one of the
+/// `BuildRefinery=` buildings the AI builds as its refineries. Yuri's slave
+/// miner (YAREFN) is only the latter.
+pub(crate) use crate::sim::commander_bridge::is_refinery;
+pub(crate) use crate::sim::commander_state::{distance_sq, isqrt};
+
+/// The cell `steps` cells from `from` towards `to` (all of the way when
+/// closer).
+pub(crate) fn toward(from: (u16, u16), to: (u16, u16), steps: i32) -> (u16, u16) {
+    let distance = isqrt(distance_sq(from, to));
+    if distance <= steps || distance == 0 {
+        return to;
+    }
+    let dx = i32::from(to.0) - i32::from(from.0);
+    let dy = i32::from(to.1) - i32::from(from.1);
+    (
+        (i32::from(from.0) + dx * steps / distance).clamp(0, i32::from(u16::MAX)) as u16,
+        (i32::from(from.1) + dy * steps / distance).clamp(0, i32::from(u16::MAX)) as u16,
+    )
+}
+
+#[cfg(all(test, tests_sim_commander))]
+mod tests {
+    use super::*;
+
+    fn reference_focused_rate_vs(a: &Force, b: &Force, profiles: &Profiles) -> i64 {
+        let theirs: Vec<(i128, &Profile)> = b
+            .parts()
+            .filter(|&(_, _, hp)| hp > 0)
+            .filter_map(|(part, _, hp)| Some((i128::from(hp), profiles.part(part)?)))
             .collect();
         let all: i128 = theirs.iter().map(|&(hp, _)| hp).sum();
         if all <= 0 {
             return 0;
         }
-        // What each of its types deals each part of `other`, in hundredths
-        // of health per 1000 frames: `count` is in hundredths of an object.
-        let fire: Vec<Vec<i128>> = self
-            .parts
-            .iter()
-            .filter_map(|(&own_part, share)| {
+        let fire: Vec<Vec<i128>> = a
+            .parts()
+            .filter_map(|(own_part, count, _)| {
                 let own = profiles.part(own_part)?;
                 let row: Vec<i128> = theirs
                     .iter()
                     .map(|&(_, their)| {
-                        i128::from(outranged_rate(own, their).max(0))
-                            * i128::from(share.count.max(0))
+                        i128::from(outranged_rate(own, their).max(0)) * i128::from(count.max(0))
                     })
                     .collect();
                 row.iter().any(|&dealt| dealt > 0).then_some(row)
@@ -1150,25 +2416,21 @@ impl Force {
         let reachable: i128 = theirs
             .iter()
             .zip(&hit)
-            .filter(|&(_, &hit)| hit)
+            .filter(|&(_, &h)| h)
             .map(|(&(hp, _), _)| hp)
             .sum();
         if reachable <= 0 {
             return 0;
         }
-        // Health left, in hundredths, times `FIRE_SCALE`: a phase's time is
-        // counted in 1000 / `FIRE_SCALE` frames, so its damage stays whole.
         let mut left: Vec<i128> = theirs
             .iter()
             .zip(&hit)
-            .map(|(&(hp, _), &hit)| if hit { hp * 100 * FIRE_SCALE } else { 0 })
+            .map(|(&(hp, _), &h)| if h { hp * 100 * FIRE_SCALE } else { 0 })
             .collect();
         let mut time: i128 = 0;
         let mut aimed = vec![0_i128; theirs.len()];
-        // Each phase destroys at least one part.
         while left.iter().any(|&health| health > 0) {
             let alive = |part: usize| left[part] > 0;
-            // All of its fire on each part left.
             let total: Vec<i128> = (0..theirs.len())
                 .map(|part| {
                     if alive(part) {
@@ -1178,9 +2440,8 @@ impl Force {
                     }
                 })
                 .collect();
-            aimed.iter_mut().for_each(|dealt| *dealt = 0);
+            aimed.fill(0);
             for row in &fire {
-                // The part where this type's share of the fire is largest.
                 let mut best: Option<usize> = None;
                 for part in (0..theirs.len()).filter(|&part| alive(part) && row[part] > 0) {
                     if best
@@ -1208,143 +2469,122 @@ impl Force {
         if time <= 0 {
             return 0;
         }
-        // Health destroyed over the time, rounded, by the share it can hit.
         let rate = (reachable * FIRE_SCALE * reachable + time * all / 2) / (time * all);
         i64::try_from(rate).unwrap_or(i64::MAX)
     }
 
-    /// Its Lanchester strength against `other`.
-    pub(crate) fn strength_vs(&self, other: &Force, profiles: &Profiles) -> i128 {
-        i128::from(self.rate_vs(other, profiles)) * i128::from(self.hp)
-    }
+    #[test]
+    fn scratch_lanchester_matches_reference_across_mixed_forces() {
+        let ini = crate::rules::ini_parser::IniFile::from_str(
+            "[Warheads]\n0=AP\n1=SA\n2=FLAK\n3=TORP\n\
+             [AP]\nVerses=30%,30%,30%,100%,100%,100%,80%,80%,80%,100%,100%\n\
+             [SA]\nVerses=100%,100%,100%,25%,25%,10%,30%,30%,30%,100%,100%\n\
+             [FLAK]\nVerses=80%,80%,80%,60%,60%,40%,40%,40%,40%,100%,100%\n\
+             [TORP]\nVerses=0%,0%,0%,100%,100%,100%,100%,100%,100%,100%,100%\n\
+             [SHELL]\nAG=yes\n\
+             [AAONLY]\nAA=yes\nAG=no\n\
+             [BOTH]\nAA=yes\nAG=yes\n\
+             [Cannon]\nDamage=90\nROF=60\nRange=5\nWarhead=AP\nProjectile=SHELL\n\
+             [SiegeGun]\nDamage=160\nROF=80\nRange=11\nWarhead=AP\nProjectile=SHELL\n\
+             [Rifle]\nDamage=25\nROF=15\nRange=4\nWarhead=SA\nProjectile=SHELL\n\
+             [FlakGun]\nDamage=35\nROF=25\nRange=7\nWarhead=FLAK\nProjectile=BOTH\n\
+             [SamMissile]\nDamage=80\nROF=35\nRange=9\nWarhead=FLAK\nProjectile=AAONLY\n\
+             [Torpedo]\nDamage=110\nROF=65\nRange=6\nWarhead=TORP\nProjectile=SHELL\n\
+             [InfantryTypes]\n0=E1\n1=GGI\n\
+             [E1]\nStrength=125\nCost=200\nArmor=none\nSpeed=4\nSize=1\nCrushable=yes\nIFVMode=2\nPrimary=Rifle\n\
+             [GGI]\nStrength=130\nCost=400\nArmor=flak\nSpeed=4\nSize=1\nCrushable=yes\nIFVMode=1\nPrimary=FlakGun\n\
+             [VehicleTypes]\n0=MTNK\n1=ARTY\n2=FV\n3=BFRT\n4=FLAKT\n5=JET\n6=SUB\n\
+             [MTNK]\nStrength=300\nCost=700\nArmor=heavy\nSpeed=6\nCrusher=yes\nPrimary=Cannon\n\
+             [ARTY]\nStrength=220\nCost=1200\nArmor=light\nSpeed=5\nPrimary=SiegeGun\n\
+             [FV]\nStrength=200\nCost=600\nArmor=light\nSpeed=10\nPassengers=1\nSizeLimit=1\nGunner=yes\nWeaponCount=3\nWeapon1=FlakGun\nWeapon2=FlakGun\nWeapon3=Rifle\n\
+             [BFRT]\nStrength=900\nCost=2000\nArmor=heavy\nSpeed=4\nPassengers=5\nSizeLimit=2\nOpenTopped=yes\nCrusher=yes\nPrimary=Cannon\n\
+             [FLAKT]\nStrength=180\nCost=500\nArmor=light\nSpeed=8\nPrimary=FlakGun\n\
+             [JET]\nStrength=200\nCost=1200\nArmor=light\nSpeed=12\nJumpJet=yes\nPrimary=Cannon\n\
+             [SUB]\nStrength=600\nCost=950\nArmor=heavy\nSpeed=5\nNaval=yes\nUnderwater=yes\nLandTargeting=1\nNavalTargeting=2\nPrimary=Torpedo\n\
+             [BuildingTypes]\n0=PILL\n1=SAM\n\
+             [PILL]\nStrength=400\nCost=500\nArmor=steel\nIsBaseDefense=yes\nPrimary=Rifle\n\
+             [SAM]\nStrength=500\nCost=1000\nArmor=steel\nIsBaseDefense=yes\nPrimary=SamMissile\n",
+        );
+        let rules = RuleSet::from_ini(&ini).unwrap();
+        let mut interner = StringInterner::new();
+        let names = [
+            "E1", "GGI", "MTNK", "ARTY", "FV", "BFRT", "FLAKT", "JET", "SUB", "PILL", "SAM",
+        ];
+        let ids: Vec<InternedId> = names.iter().map(|n| interner.intern(n)).collect();
+        let base_profiles = Profiles::new(&interner, &rules);
 
-    /// Its anti-aircraft damage per 1000 frames against `air`.
-    pub(crate) fn anti_air_vs(&self, air: &Force, profiles: &Profiles) -> i64 {
-        let only_air = Force {
-            parts: air
-                .parts
-                .iter()
-                .filter(|(part, _)| profiles.part(**part).is_some_and(|profile| profile.flies))
-                .map(|(&part, &share)| (part, share))
-                .collect(),
-            hp: 0,
-            value: 0,
+        let mut seed = 0x1234_5678_u64;
+        let mut next = || {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (seed >> 33) as usize
         };
-        self.rate_vs(&only_air, profiles)
-    }
 
-    /// The same mix of objects, `percent` as many.
-    pub(crate) fn scaled(&self, percent: i64) -> Force {
-        let percent = percent.max(0);
-        Force {
-            parts: self
-                .parts
-                .iter()
-                .map(|(&part, share)| {
-                    let scale = |amount: i64| amount * percent / 100;
-                    (
-                        part,
-                        Share {
-                            count: scale(share.count),
-                            hp: scale(share.hp),
-                            value: scale(share.value),
-                        },
-                    )
-                })
-                .filter(|(_, share)| share.count > 0 && share.hp > 0)
-                .collect(),
-            hp: self.hp * percent / 100,
-            value: self.value * percent / 100,
+        for focus_fire in [true, false] {
+            let profiles = base_profiles.with_settings(focus_fire, 110, 95);
+            for _ in 0..40 {
+                let mut a = Force::default();
+                let mut b = Force::default();
+                let a_n = 1 + next() % 12;
+                let b_n = 1 + next() % 12;
+                for _ in 0..a_n {
+                    let tid = ids[next() % ids.len()];
+                    if let Some(p) = profiles.get(tid) {
+                        let hp = 1 + (next() as i32) % p.hp.max(1);
+                        let cargo = if p.gunner {
+                            vec![ids[next() % 2]]
+                        } else if p.open_topped {
+                            vec![ids[0], ids[1]]
+                        } else {
+                            Vec::new()
+                        };
+                        let mut single = Force::default();
+                        single.add_loaded(&profiles, tid, hp, &cargo);
+                        assert_eq!(single.value, unit_value(&profiles, tid, hp, &cargo));
+                        a.add_loaded(&profiles, tid, hp, &cargo);
+                    }
+                }
+                for _ in 0..b_n {
+                    let tid = ids[next() % ids.len()];
+                    if let Some(p) = profiles.get(tid) {
+                        let hp = 1 + (next() as i32) % p.hp.max(1);
+                        b.add(tid, p, hp);
+                    }
+                }
+                if focus_fire {
+                    assert_eq!(
+                        a.rate_vs(&b, &profiles),
+                        reference_focused_rate_vs(&a, &b, &profiles)
+                    );
+                    assert_eq!(
+                        b.rate_vs(&a, &profiles),
+                        reference_focused_rate_vs(&b, &a, &profiles)
+                    );
+                }
+                let ea = a.engaged(&b, &profiles);
+                let eb = b.engaged(&a, &profiles);
+                let ref_ours =
+                    ea.strength_vs(&eb, &profiles) * i128::from(profiles.own_fire.max(1));
+                let ref_theirs =
+                    eb.strength_vs(&ea, &profiles) * i128::from(profiles.enemy_fire.max(1));
+                let ref_ratio = if ref_theirs <= 0 {
+                    if ref_ours > 0 || eb.is_empty() {
+                        10000
+                    } else {
+                        100
+                    }
+                } else {
+                    i64::try_from((ref_ours * 100 / ref_theirs).min(10000)).unwrap_or(10000)
+                };
+                assert_eq!(ratio(&a, &b, &profiles), ref_ratio);
+                let ref_edge_theirs = eb.strength_vs(&ea, &profiles).max(1)
+                    * i128::from(profiles.enemy_fire.max(1));
+                assert_eq!(
+                    edge(&a, &b, &profiles),
+                    ref_ours * 1_000_000 / ref_edge_theirs
+                );
+            }
         }
     }
-
-    /// Its parts: count in hundredths of an object, and health.
-    pub(crate) fn parts(&self) -> impl Iterator<Item = (Part, i64, i64)> + '_ {
-        self.parts
-            .iter()
-            .map(|(&part, share)| (part, share.count, share.hp))
-    }
-}
-
-/// The health of a passenger fighting as `passenger` aboard a carrier of
-/// `carrier`'s type with `hp` health: its own by the carrier's share of its
-/// health (a gunner's [`Profile::hp`] counts the carrier's too).
-pub(crate) fn carried_hp(passenger: &Profile, carrier: &Profile, hp: i32) -> i32 {
-    let hp = i64::from(hp.clamp(0, carrier.hp));
-    i32::try_from(i64::from(passenger.hp) * hp / i64::from(carrier.hp.max(1))).unwrap_or(0)
-}
-
-/// `own`'s damage per 1000 frames to one `their`. A defense hardly answers
-/// a unit that outranges it: the unit fires from where the defense cannot
-/// reach.
-fn outranged_rate(own: &Profile, their: &Profile) -> i64 {
-    let rate = own.rate_vs(their);
-    if own.kind == Kind::Defense
-        && !their.flies
-        && their.ground_range >= own.ground_range + OUTRANGE_CELLS
-    {
-        rate * OUTRANGED_PERCENT / 100
-    } else {
-        rate
-    }
-}
-
-/// `a`'s strength over `b`'s, in percent, capped at 10000.
-pub(crate) fn ratio(a: &Force, b: &Force, profiles: &Profiles) -> i64 {
-    // Only the parts that fight each other count ([`Force::engaged`]).
-    let (a, b) = (&a.engaged(b, profiles), &b.engaged(a, profiles));
-    let ours = a.strength_vs(b, profiles);
-    let theirs = b.strength_vs(a, profiles);
-    if theirs <= 0 {
-        return if ours > 0 || b.is_empty() { 10000 } else { 100 };
-    }
-    i64::try_from((ours * 100 / theirs).min(10000)).unwrap_or(10000)
-}
-
-/// The strength of `army` over `enemy` as a fraction, uncapped:
-/// millionths.
-pub(crate) fn edge(army: &Force, enemy: &Force, profiles: &Profiles) -> i128 {
-    // Only the parts that fight each other count ([`Force::engaged`]): a
-    // unit that neither hurts the enemy nor is hurt by it adds nothing.
-    let (army, enemy) = (
-        &army.engaged(enemy, profiles),
-        &enemy.engaged(army, profiles),
-    );
-    let ours = army.strength_vs(enemy, profiles);
-    let theirs = enemy.strength_vs(army, profiles).max(1);
-    ours * 1_000_000 / theirs
-}
-
-/// Whether a BuildingType takes in ore: `Refinery=`, or one of the
-/// `BuildRefinery=` buildings the AI builds as its refineries. Yuri's slave
-/// miner (YAREFN) is only the latter.
-pub(crate) fn is_refinery(rules: &RuleSet, building: &ObjectType) -> bool {
-    building.refinery || rules.build_refinery_types.contains(&building.id)
-}
-
-/// Squared distance between two cells.
-pub(crate) fn distance_sq(a: (u16, u16), b: (u16, u16)) -> i32 {
-    let dx = i64::from(a.0) - i64::from(b.0);
-    let dy = i64::from(a.1) - i64::from(b.1);
-    i32::try_from(dx * dx + dy * dy).unwrap_or(i32::MAX)
-}
-
-/// Integer square root, for distances in cells.
-pub(crate) fn isqrt(value: i32) -> i32 {
-    value.max(0).isqrt()
-}
-
-/// The cell `steps` cells from `from` towards `to` (all of the way when
-/// closer).
-pub(crate) fn toward(from: (u16, u16), to: (u16, u16), steps: i32) -> (u16, u16) {
-    let distance = isqrt(distance_sq(from, to));
-    if distance <= steps || distance == 0 {
-        return to;
-    }
-    let dx = i32::from(to.0) - i32::from(from.0);
-    let dy = i32::from(to.1) - i32::from(from.1);
-    (
-        (i32::from(from.0) + dx * steps / distance).clamp(0, i32::from(u16::MAX)) as u16,
-        (i32::from(from.1) + dy * steps / distance).clamp(0, i32::from(u16::MAX)) as u16,
-    )
 }

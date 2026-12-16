@@ -10,12 +10,35 @@ use super::{HvaFile, Vec3, VxlFile, VxlRenderParams, VxlSprite};
 use crate::util::native_affine::{ftol, load, matrix_product, store, transform_point};
 use crate::util::native_x87::X87Chop53 as Fpu;
 
-pub(crate) fn supported(vxl: &VxlFile, params: &VxlRenderParams) -> bool {
-    params.scale == 1.0
-        && params.frame == 0
-        && params.slope_type < 17
-        && params.slope_blend.is_none()
-        && !vxl.limbs.is_empty()
+pub fn supported(vxl: &VxlFile, params: &VxlRenderParams) -> bool {
+    raster_gate(params) && params.frame == 0 && !vxl.limbs.is_empty()
+}
+
+/// One VXL section whose stencil belongs to a shadow.
+///
+/// `ShadowIndex=` draws one section at HVA frame 0; Phobos `ShadowIndices=`
+/// lists several, each at its own `ShadowIndices.Frame=` entry, and
+/// `ShadowIndex.Frame=` moves the single section's frame.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ShadowSection {
+    /// The section (VXL limb) index the stencil samples.
+    pub index: i32,
+    /// The HVA frame, or `None` for the frame the shadow is baked for: the
+    /// body's frame where its cache key carries one (an aircraft's), and frame
+    /// zero for a unit's, which is what the native shadow sampled.
+    /// `ShadowIndices.Frame=-1`, the Phobos default, is `None`.
+    pub frame: Option<u32>,
+}
+
+impl ShadowSection {
+    /// The stock single-section shadow: `index` at HVA frame 0, which is what
+    /// the native shadow draw always sampled before Phobos moved the frame.
+    pub fn single(index: i32) -> Self {
+        Self {
+            index,
+            frame: Some(0),
+        }
+    }
 }
 
 #[cfg(all(test, tests_render_s_z))]
@@ -24,15 +47,112 @@ mod tests;
 
 /// Native clear visibility buffer and crop. ShadowIndex selects one section
 /// at HVA frame zero; ConsideredAircraft selects the original half-size viewer.
-pub(crate) fn render(
+pub fn render(
     vxl: &VxlFile,
     hva: Option<&HvaFile>,
     params: &VxlRenderParams,
     shadow_index: i32,
     considered_aircraft: bool,
 ) -> Option<VxlSprite> {
-    let matrix = draw_matrix(vxl, hva, params, shadow_index)?;
-    render_matrix(vxl, matrix, shadow_index, considered_aircraft)
+    if !supported(vxl, params) {
+        return None;
+    }
+    render_sections(
+        vxl,
+        hva,
+        params,
+        &[ShadowSection::single(shadow_index)],
+        if considered_aircraft { 0.5 } else { 1.0 },
+    )
+}
+
+/// Phobos `ShadowIndices=`: every listed section's stencil at its own frame,
+/// composed into one sprite over the union of their crops. `scale` replaces
+/// the native half viewer the way `AirShadowBaseScale=` does.
+pub fn render_sections(
+    vxl: &VxlFile,
+    hva: Option<&HvaFile>,
+    params: &VxlRenderParams,
+    sections: &[ShadowSection],
+    scale: f32,
+) -> Option<VxlSprite> {
+    if !raster_gate(params) {
+        return None;
+    }
+    let mut composed: Option<VxlSprite> = None;
+    for section in sections {
+        // A mod's `ShadowIndices=` may name a section the VXL does not have.
+        // Outside data must not erase the shadows it does have, so an entry
+        // that cannot be drawn is skipped.
+        let Some(matrix) = draw_matrix(
+            vxl,
+            hva,
+            params,
+            section.index,
+            section.frame.or(Some(params.frame)),
+        ) else {
+            continue;
+        };
+        let Some(raster) = prepare_matrix(vxl, matrix, section.index, scale) else {
+            continue;
+        };
+        let Some(sprite) = render_raster(vxl, &raster) else {
+            continue;
+        };
+        composed = Some(match composed {
+            None => sprite,
+            Some(current) => compose(current, sprite),
+        });
+    }
+    composed
+}
+
+/// What the stencil rasteriser needs from the draw state, shared by
+/// [`supported`] and [`render_sections`] so the two gates cannot drift apart.
+fn raster_gate(params: &VxlRenderParams) -> bool {
+    params.scale == 1.0 && params.slope_type < 17 && params.slope_blend.is_none()
+}
+
+/// Union of two stencil sprites, in the 256-buffer coordinates their offsets
+/// measure, keeping one opaque byte per marked pixel.
+fn compose(mut left: VxlSprite, right: VxlSprite) -> VxlSprite {
+    let [lx, ly] = [left.offset_x as i32, left.offset_y as i32];
+    let [rx, ry] = [right.offset_x as i32, right.offset_y as i32];
+    let x = lx.min(rx);
+    let y = ly.min(ry);
+    // Two small crops can be arbitrarily far apart in a modded HVA.
+    // Reject a combined stencil outside the original buffer before allocating.
+    let extent = |a: i32, size_a: u32, b: i32, size_b: u32| {
+        let end = (i64::from(a) + i64::from(size_a)).max(i64::from(b) + i64::from(size_b));
+        let size = end - i64::from(a.min(b));
+        (1..=256).contains(&size).then_some(size as u32)
+    };
+    let (Some(width), Some(height)) = (
+        extent(lx, left.width, rx, right.width),
+        extent(ly, left.height, ry, right.height),
+    ) else {
+        return left;
+    };
+    let mut pixels = vec![0u8; (width * height) as usize];
+    for (sprite, ox, oy) in [(&left, lx, ly), (&right, rx, ry)] {
+        for row in 0..sprite.height as i32 {
+            for column in 0..sprite.width as i32 {
+                let source = (row as usize) * (sprite.width as usize) + column as usize;
+                if sprite.palette_indices[source] == 0 {
+                    continue;
+                }
+                let target =
+                    ((oy - y + row) as usize) * (width as usize) + (ox - x + column) as usize;
+                pixels[target] = 1;
+            }
+        }
+    }
+    left.palette_indices = pixels;
+    left.width = width;
+    left.height = height;
+    left.offset_x = x as f32;
+    left.offset_y = y as f32;
+    left
 }
 
 fn draw_matrix(
@@ -40,10 +160,8 @@ fn draw_matrix(
     hva: Option<&HvaFile>,
     params: &VxlRenderParams,
     shadow_index: i32,
+    frame: Option<u32>,
 ) -> Option<super::Mat4> {
-    if !supported(vxl, params) {
-        return None;
-    }
     let limb_index = usize::try_from(shadow_index).ok()?;
     vxl.limbs.get(limb_index)?;
     let draw = super::voxel_draw_rotation_for_state(
@@ -52,7 +170,7 @@ fn draw_matrix(
         super::voxel_facing_step(params.facing),
     );
     if let Some(hva) = hva {
-        let mut raw = *hva.get_transform(0, limb_index as u32)?;
+        let mut raw = *hva.get_transform(frame.unwrap_or(0), limb_index as u32)?;
         // The native HVA loader scales every section's translation by the
         // first VXL tailer's scale (5BD730), even for a different ShadowIndex.
         let scale = vxl.limbs.first()?.scale;
@@ -66,16 +184,19 @@ fn draw_matrix(
 }
 
 /// Fractional center retained by 754510 for 756860's body-surface queries.
-pub(crate) fn center(
+pub fn center(
     vxl: &VxlFile,
     hva: Option<&HvaFile>,
     params: &VxlRenderParams,
     index: i32,
-    aircraft: bool,
+    scale: f32,
 ) -> Option<[f32; 2]> {
-    let matrix = draw_matrix(vxl, hva, params, index)?;
+    if !supported(vxl, params) {
+        return None;
+    }
+    let matrix = draw_matrix(vxl, hva, params, index, None)?;
     let limb = vxl.limbs.get(usize::try_from(index).ok()?)?;
-    let (_, lo, hi) = projected_quad(matrix, limb.bounds, aircraft)?;
+    let (_, lo, hi) = projected_quad(matrix, limb.bounds, scale)?;
     center_of_bounds(lo, hi)
 }
 
@@ -92,7 +213,7 @@ fn center_of_bounds(lo: Vec3, hi: Vec3) -> Option<[f32; 2]> {
 
 ///7568ED..756905 adds the caller's integer offset BEFORE ftol. Truncation
 /// across zero is not translation-invariant (e.g. center -0.5, offset 1).
-pub(crate) fn body_sample_offset(center: [f32; 2], offset: [i32; 2]) -> Option<[i32; 2]> {
+pub fn body_sample_offset(center: [f32; 2], offset: [i32; 2]) -> Option<[i32; 2]> {
     let mut result = [0; 2];
     for axis in 0..2 {
         let c = load(center[axis])?;
@@ -104,7 +225,7 @@ pub(crate) fn body_sample_offset(center: [f32; 2], offset: [i32; 2]) -> Option<[
 /// 756860's raster of one section's stencil before its stores: the 8.8
 /// origin and column steps, and the crop.
 #[derive(Debug, Clone)]
-pub(crate) struct StencilRaster {
+pub struct StencilRaster {
     pub limb: usize,
     pub origin: [u16; 2],
     pub step_x: [u16; 2],
@@ -116,11 +237,11 @@ pub(crate) struct StencilRaster {
 /// crop the 256-square buffer holds.
 /// `VoxelAnimClass::DrawIt` passes 753F90 the bounce body's drawing matrix
 /// directly, with the identity viewer and no HVA (`0x00749CE8`).
-pub(crate) fn prepare_matrix(
+pub fn prepare_matrix(
     vxl: &VxlFile,
     matrix: super::Mat4,
     shadow_index: i32,
-    considered_aircraft: bool,
+    scale: f32,
 ) -> Option<StencilRaster> {
     let limb_index = usize::try_from(shadow_index).ok()?;
     let limb = vxl.limbs.get(limb_index)?;
@@ -129,7 +250,7 @@ pub(crate) fn prepare_matrix(
     if nx == 0 || ny == 0 {
         return None;
     }
-    let (corners, lo, hi) = projected_quad(matrix, limb.bounds, considered_aircraft)?;
+    let (corners, lo, hi) = projected_quad(matrix, limb.bounds, scale)?;
     let center = center_of_bounds(lo, hi)?;
     let mut rect = [0i32; 6];
     let mut origin = [0u16; 2];
@@ -139,7 +260,7 @@ pub(crate) fn prepare_matrix(
         let extent = ftol(Fpu::sub(load(hi[axis])?, load(lo[axis])?))?;
         rect[axis + 4] = extent.checked_add(8)?;
         rect[axis + 2] = 124 - extent / 2;
-        rect[axis] = ftol(load(center[axis])?)? - rect[axis + 4] / 2;
+        rect[axis] = ftol(load(center[axis])?)?.checked_sub(rect[axis + 4] / 2)?;
         origin[axis] = ftol(Fpu::mul(
             Fpu::sub(
                 Fpu::add(load(corners[2][axis])?, load(128.0)?),
@@ -181,7 +302,7 @@ pub(crate) fn prepare_matrix(
 /// The columns 756860 marks, those whose start offset is not -1, as
 /// `x | y << 8` in its order. None when an offset cannot be read, which
 /// fails its raster.
-pub(crate) fn stencil_columns(limb: &super::VxlLimb) -> Option<Vec<u32>> {
+pub fn stencil_columns(limb: &super::VxlLimb) -> Option<Vec<u32>> {
     let spans = limb.native_spans.as_ref()?;
     let nx = usize::from(limb.size_x);
     let mut columns = Vec::new();
@@ -201,7 +322,7 @@ pub(crate) fn stencil_columns(limb: &super::VxlLimb) -> Option<Vec<u32>> {
 
 /// The visibility-map byte 756860 marks first for `column` (`x | y << 8`):
 /// the high bytes of its separately wrapped 8.8 Y and X words.
-pub(crate) fn stencil_address(raster: &StencilRaster, column: u32) -> u16 {
+pub fn stencil_address(raster: &StencilRaster, column: u32) -> u16 {
     let (x, y) = ((column & 0xff) as u16, (column >> 8) as u16);
     let [word_x, word_y]: [u16; 2] = std::array::from_fn(|axis| {
         raster.origin[axis]
@@ -214,7 +335,7 @@ pub(crate) fn stencil_address(raster: &StencilRaster, column: u32) -> u16 {
 /// `raster`'s stencil: two adjacent bytes at each marked column. None when
 /// a column's offset cannot be read or its second byte falls past the
 /// buffer.
-pub(crate) fn render_raster(vxl: &VxlFile, raster: &StencilRaster) -> Option<VxlSprite> {
+pub fn render_raster(vxl: &VxlFile, raster: &StencilRaster) -> Option<VxlSprite> {
     let mut visibility = vec![0u8; 65536];
     for column in stencil_columns(vxl.limbs.get(raster.limb)?)? {
         let address = usize::from(stencil_address(raster, column));
@@ -240,33 +361,30 @@ pub(crate) fn render_raster(vxl: &VxlFile, raster: &StencilRaster) -> Option<Vxl
 }
 
 /// [`prepare_matrix`]'s stencil, rasterized.
-pub(crate) fn render_matrix(
+pub fn render_matrix(
     vxl: &VxlFile,
     matrix: super::Mat4,
     shadow_index: i32,
-    considered_aircraft: bool,
+    scale: f32,
 ) -> Option<VxlSprite> {
-    render_raster(
-        vxl,
-        &prepare_matrix(vxl, matrix, shadow_index, considered_aircraft)?,
-    )
+    render_raster(vxl, &prepare_matrix(vxl, matrix, shadow_index, scale)?)
 }
 
 /// [`render_matrix`] as an image for the GPU raster.
-pub(crate) fn matrix_image(
+pub fn matrix_image(
     vxl: &VxlFile,
     matrix: super::Mat4,
     shadow_index: i32,
-    considered_aircraft: bool,
+    scale: f32,
 ) -> Option<super::VoxelImage<'_>> {
-    let raster = prepare_matrix(vxl, matrix, shadow_index, considered_aircraft)?;
+    let raster = prepare_matrix(vxl, matrix, shadow_index, scale)?;
     Some(super::VoxelImage::Stencil { vxl, raster })
 }
 
 fn projected_quad(
     matrix: super::Mat4,
     bounds: [f32; 6],
-    considered_aircraft: bool,
+    scale: f32,
 ) -> Option<([Vec3; 4], Vec3, Vec3)> {
     let [lx, ly, lz, hx, hy, _hz] = bounds;
     let mut corners = [Vec3::ZERO; 4];
@@ -275,6 +393,9 @@ fn projected_quad(
     // 754C00's original startup light transformation stores 0x403ffff1 at
     // 887420. The rounded decimal 3.0 changes fixed-point column boundaries.
     let light_x = f32::from_bits(0x403f_fff1);
+    // Phobos `AirShadowBaseScale=` and `HeightShadowScaling=` submit the same
+    // multiplication with their own factor; 1.0 keeps native bits.
+    let scale = (scale != 1.0).then(|| load(scale)).flatten();
     for (i, point) in [
         Vec3::new(hx, hy, lz),
         Vec3::new(hx, ly, lz),
@@ -290,9 +411,9 @@ fn projected_quad(
         //707319..70732C scales the viewer. 753F90 applies its light
         //translation afterward; the light itself is not halved. Executed
         //half-viewer controls in aircraft_shadow.json catch this ordering.
-        if considered_aircraft {
-            p.x = store(Fpu::mul(load(p.x)?, load(0.5)?))?;
-            p.y = store(Fpu::mul(load(p.y)?, load(0.5)?))?;
+        if let Some(scale) = scale {
+            p.x = store(Fpu::mul(load(p.x)?, scale))?;
+            p.y = store(Fpu::mul(load(p.y)?, scale))?;
         }
         p.x = store(Fpu::add(load(p.x)?, load(light_x)?))?;
         for axis in 0..2 {
@@ -314,7 +435,7 @@ fn projected_quad(
 /// crop_origin + trunc(center) == 128 + output_offset.
 /// Thus the exact sample for each cropped stencil byte uses this shared
 /// Unit-surface coordinate, including the second horizontal pixel.
-pub(crate) fn mask_body(
+pub fn mask_body(
     pixels: &mut [u8],
     width: u32,
     offset: [i32; 2],

@@ -1,4 +1,5 @@
 use super::*;
+use crate::app::input::commands::{PlaceAction, special_place_type};
 use crate::rules::{ini_parser::IniFile, ruleset::RuleSet};
 use crate::sim::superweapon::{SuperWeaponInstance, superweapon_views_for_owner};
 use crate::sim::world::Simulation;
@@ -120,9 +121,7 @@ fn native_superweapon_cameo_controls_match_modes_and_requests() {
             if prior == -1 {
                 input.begin_building_placement("BUILDING", 7, owner);
             } else {
-                input.targeting_mode = Some(TargetingMode::SuperWeapon(
-                    if prior == 0 { "SUPER" } else { "OTHER" }.to_owned(),
-                ));
+                input.arm_super_weapon(if prior == 0 { "SUPER" } else { "OTHER" });
             }
             let mut gadgets = SidebarGadgetState::default();
             gadgets.repair_mode_on = supplied["repair"].as_bool().unwrap_or(true);
@@ -136,8 +135,7 @@ fn native_superweapon_cameo_controls_match_modes_and_requests() {
                 right,
             );
             let selected = input
-                .targeting_mode
-                .as_ref()
+                .targeting_mode()
                 .and_then(TargetingMode::as_super_weapon)
                 .map_or(-1, |section| if section == "SUPER" { 0 } else { 5 });
             let expected = &row["expected"];
@@ -159,8 +157,7 @@ fn native_superweapon_cameo_controls_match_modes_and_requests() {
             if prior == -1 {
                 assert_eq!(
                     input
-                        .targeting_mode
-                        .as_ref()
+                        .targeting_mode()
                         .and_then(TargetingMode::as_building_placement)
                         .is_some(),
                     expected["placement"][0] != 0,
@@ -185,6 +182,38 @@ fn native_superweapon_cameo_controls_match_modes_and_requests() {
             );
         }
     }
+}
+
+#[test]
+fn npatch_action_name_names_the_armed_type_and_drops_when_off() {
+    let ini = IniFile::from_str(
+        "[SuperWeaponTypes]\n0=IronCurtainSpecial\n\
+         [IronCurtainSpecial]\nType=IronCurtain\nAction=NewIronCurtain\n",
+    );
+    let rules = RuleSet::from_ini(&ini).unwrap();
+    assert_eq!(
+        special_place_type(
+            &rules,
+            "IronCurtainSpecial",
+            PlaceAction::Stock("NewIronCurtain"),
+        ),
+        Some("IronCurtainSpecial")
+    );
+
+    let off = RuleSet::from_ini(&IniFile::from_str(
+        "[General]\nNPatch=no\n\
+         [SuperWeaponTypes]\n0=IronCurtainSpecial\n\
+         [IronCurtainSpecial]\nType=IronCurtain\nAction=NewIronCurtain\n",
+    ))
+    .unwrap();
+    assert_eq!(
+        special_place_type(
+            &off,
+            "IronCurtainSpecial",
+            PlaceAction::Stock("NewIronCurtain"),
+        ),
+        None
+    );
 }
 
 #[path = "superweapon_cameo_retail_tests.rs"]

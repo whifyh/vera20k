@@ -24,19 +24,32 @@ pub(super) fn mission_repair(
 ) -> i32 {
     let now = sim.session.binary_frame();
     //44BA44 reads the live BuildingType+684 Ammo, not an instance cache.
-    let type_ammo = sim
+    // Phobos' 0x44B8F1 hook replaces the stock Rules+0x16F0 load at44B8F1,
+    // so the same threshold consumes the building's Units.RepairRate.
+    let (type_ammo, repair_rate) = sim
         .substrate
         .entities
         .get(hospital)
         .and_then(|building| sim.object_type(building.type_ref(), rules))
-        .map_or(-1, |object| object.ammo);
-    let Some(building) = sim.substrate.entities.get_mut(hospital) else {
+        .map_or((-1, rules.general.infantry_repair_rate), |object| {
+            (
+                object.ammo,
+                if rules.phobos() {
+                    object
+                        .phobos_units_repair_rate
+                        .unwrap_or(rules.general.infantry_repair_rate)
+                } else {
+                    rules.general.infantry_repair_rate
+                },
+            )
+        });
+    let Some((building, mission)) = sim.substrate.entities.get_mut_with_mission(hospital) else {
         return 1;
     };
-    let state = building.mission.handler_state();
+    let state = mission.handler_state();
     if state == 0 {
         //44BA0B: status2, ready0, progress0, stage rate/increment1.
-        building.mission.set_handler_state(2);
+        mission.set_handler_state(2);
         building.mission_leaf.set_building_ready_latch(0);
         building
             .mission_leaf
@@ -54,9 +67,7 @@ pub(super) fn mission_repair(
         //44B8E6: compare the unrounded double rate*900 with the signed
         //Stage value, including the native unordered branch.
         let threshold = X87::mul(
-            X87::load_f64(NativeF64Bits::from_bits(
-                rules.general.infantry_repair_rate.to_bits(),
-            )),
+            X87::load_f64(NativeF64Bits::from_bits(repair_rate.to_bits())),
             X87::load_i32(900),
         );
         if X87::compare(threshold, X87::load_i32(progress)) == Ordering::Greater {
@@ -128,6 +139,7 @@ pub(super) fn mission_repair(
                 let _ = mission_queue_exact(
                     &sim.substrate.occupancy,
                     &mut sim.substrate.entities,
+                    &mut sim.substrate.miners,
                     &sim.interner,
                     &sim.houses,
                     sim.map.resolved_terrain.as_ref(),
@@ -144,13 +156,12 @@ pub(super) fn mission_repair(
     }
     //44C819: initial/other states use this mission's configured Rate;
     //subsequent state2 visits return literal1, without random draws.
-    sim.substrate.entities.get(hospital).map_or(1, |building| {
-        rules.mission_control.rate_frames(
-            building
-                .mission
-                .current()
-                .known()
-                .unwrap_or(MissionType::Repair),
-        )
-    })
+    sim.substrate
+        .entities
+        .mission(hospital)
+        .map_or(1, |mission| {
+            rules
+                .mission_control
+                .rate_frames(mission.current().known().unwrap_or(MissionType::Repair))
+        })
 }

@@ -18,6 +18,7 @@
 //! | `lookup` | `Notify` | [`crate::sim::ext_modules::notify_id`] |
 //! | `lookup` | `Hotkey` | [`LocalState::hotkey_id`] |
 //! | `lookup` | any other kind | [`super::reads::lookup`] |
+//! | `rules_get` | non-scenario merged rules | [`super::reads::rules_get`] |
 //! | `storage_*` | — | the source's [`Storage`] |
 
 use vera20k_gui::Gui;
@@ -113,6 +114,9 @@ pub(crate) struct FrameHost<'a, 'v> {
     pub inputs: &'a LocalInputs,
     pub gui: &'a mut Gui,
     pub tree: &'a mut UiTree,
+    /// The picture files the nodes name, whose animations `ArtFrame`,
+    /// `ArtFrames` and `ArtLoop` read (`render::ui_pictures`).
+    pub pictures: &'a crate::render::ui_pictures::UiPictures,
     pub status: &'a mut super::status::ModuleStatus,
     pub local: &'a mut LocalState,
     pub storage: &'a mut Storage,
@@ -170,7 +174,9 @@ impl ClientHost for FrameHost<'_, '_> {
 
     fn get(&mut self, reference: i64, prop: i32) -> Result<(i64, Status), Invalid> {
         match ref_route(reference) {
-            RefRoute::Tree => self.tree.get(self.gui, reference, prop),
+            RefRoute::Tree => self
+                .tree
+                .get_with(self.gui, reference, prop, Some(self.pictures)),
             RefRoute::LocalGlobal => {
                 self.local
                     .global_get(self.inputs, self.view.viewer, reference, prop)
@@ -190,10 +196,15 @@ impl ClientHost for FrameHost<'_, '_> {
 
     fn set(&mut self, reference: i64, prop: i32, value: i64) -> Result<Status, Invalid> {
         match ref_route(reference) {
-            RefRoute::Tree => {
-                self.tree
-                    .set(self.gui, self.source, self.map_ui, reference, prop, value)
-            }
+            RefRoute::Tree => self.tree.set_with(
+                self.gui,
+                self.source,
+                self.map_ui,
+                reference,
+                prop,
+                value,
+                Some(self.pictures),
+            ),
             RefRoute::LocalGlobal => self.local.global_set(self.effects, reference, prop, value),
             RefRoute::UnknownClientGlobal => Ok(Status::NotFound),
             // Clients never write simulation state (RFC 10, "Client reads").
@@ -255,8 +266,13 @@ impl ClientHost for FrameHost<'_, '_> {
 
     fn send_order(&mut self, order: &Order) -> Result<Status, Invalid> {
         let automation_allowed = self.automation_allowed();
-        self.local
-            .send_order(self.effects, self.view, automation_allowed, order)
+        self.local.send_order(
+            self.effects,
+            self.view,
+            self.source,
+            automation_allowed,
+            order,
+        )
     }
 
     fn send_message(&mut self, data: &[u8]) -> Result<Status, Invalid> {
@@ -288,9 +304,13 @@ impl ClientHost for FrameHost<'_, '_> {
             }
         })
     }
+
+    fn rules_get(&mut self, section: &str, key: &str) -> Result<(Option<String>, Status), Invalid> {
+        reads::rules_get(self.view, section, key)
+    }
 }
 
-#[cfg(all(test, tests_app))]
+#[cfg(all(test, any(tests_app_presentation_chrome, tests_app_presentation)))]
 mod tests {
     use super::*;
 

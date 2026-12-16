@@ -217,6 +217,7 @@ pub(crate) fn generate_from_game(
         // The game's files decide, whatever the player's own setting.
         crate::util::ares_launch::AresSetting::Auto,
         crate::util::kratos_launch::KratosSetting::Auto,
+        crate::util::phobos_launch::PhobosSetting::Auto,
         false,
     )?;
     let (assets, rules, _) = process.manager_and_rules_with_tile_cache();
@@ -229,8 +230,8 @@ pub(crate) fn generate_from_game(
     )
 }
 
-/// Desktop `--generate-map`: the game folder comes from config.toml as for
-/// play, the mod from config.toml unless `--mod` or `--no-mod` chooses. The
+/// Desktop `--generate-map`: the game folder comes from VERA.INI as for
+/// play, the mod from VERA.INI unless `--mod` or `--no-mod` chooses. The
 /// file is written beside `output` first and then renamed over it, so no
 /// reader sees part of one.
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
@@ -296,12 +297,8 @@ mod tests {
         let root = std::env::temp_dir().join(format!("vera-random-map-{}", std::process::id()));
         std::fs::create_dir_all(&root).unwrap();
         std::fs::write(
-            root.join("config.toml"),
-            format!(
-                "[paths]\nra2_dir = '{}'\nsettings_dir = '{}'\n",
-                retail.display(),
-                root.display()
-            ),
+            root.join("VERA.INI"),
+            format!("[Paths]\nGameDir={}\n", retail.display()),
         )
         .unwrap();
         let config =
@@ -314,6 +311,7 @@ mod tests {
             None,
             crate::util::ares_launch::AresSetting::Auto,
             crate::util::kratos_launch::KratosSetting::Auto,
+            crate::util::phobos_launch::PhobosSetting::Auto,
             false,
         )
         .unwrap();
@@ -393,13 +391,8 @@ mod tests {
         )
         .unwrap();
         root.write(
-            "config.toml",
-            format!(
-                "[paths]\nra2_dir='{}'\nsettings_dir='{}'\nmod='Catalog'\n",
-                retail.display(),
-                root.path().display()
-            )
-            .as_bytes(),
+            "VERA.INI",
+            format!("[Paths]\nGameDir={}\nMod=Catalog\n", retail.display()).as_bytes(),
         );
         let config =
             crate::util::config::GameConfig::load_from(root.path(), &root.path().join("vera20k"))
@@ -412,6 +405,7 @@ mod tests {
                 crate::app::mods::launch_mod(&config.paths, None).unwrap(),
                 crate::util::ares_launch::AresSetting::Auto,
                 crate::util::kratos_launch::KratosSetting::Auto,
+                crate::util::phobos_launch::PhobosSetting::Auto,
                 false,
             )
             .unwrap()

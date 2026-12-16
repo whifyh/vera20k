@@ -20,7 +20,6 @@
 
 use std::collections::BTreeMap;
 use std::fs;
-use std::path::Path;
 
 use super::{
     blank_comments_and_literals, closing, count_identifier, engine_production_files, source_files,
@@ -51,6 +50,7 @@ const OUTSIDE_DATA_FILES: &[&str] = &[
     "assets/mix_archive.rs",
     "assets/mix_archive/external.rs",
     "assets/mix_crypto.rs",
+    "assets/mod_definition.rs",
     "assets/pal_file.rs",
     "assets/pcx_file.rs",
     "assets/shp_decode.rs",
@@ -107,10 +107,12 @@ const OUTSIDE_DATA_FILES: &[&str] = &[
     "sim/world/world_commands/records.rs",
     "util/base64.rs",
     "util/config.rs",
+    "util/config/legacy.rs",
+    "util/config/profile.rs",
     "util/lcw.rs",
     "util/lzo.rs",
-    "util/mod_definition.rs",
     "util/mod_package.rs",
+    "util/play_profiles.rs",
     "util/read_helpers.rs",
     "util/save_codec.rs",
     "util/save_codec/layout.rs",
@@ -351,8 +353,8 @@ const PANIC_PINS: &[(&str, &str, usize, &str)] = &[
     (
         "map/overlay.rs",
         "index",
-        2,
-        "coordinates checked against the grid side; the identity has one byte per cell",
+        1,
+        "the data pack writes one byte per cell inside the grid side it checked",
     ),
     (
         "map/preview.rs",
@@ -697,12 +699,6 @@ const PANIC_PINS: &[(&str, &str, usize, &str)] = &[
         "6-bit masked lookups into the 64-character alphabet",
     ),
     (
-        "util/config.rs",
-        "index",
-        2,
-        "a line index from its own search, and a slice after an ASCII quote it found",
-    ),
-    (
         "util/lcw.rs",
         "index",
         32,
@@ -742,7 +738,7 @@ const PANIC_PINS: &[(&str, &str, usize, &str)] = &[
 
 #[test]
 fn outside_data_readers_pin_every_way_they_can_panic() {
-    let src_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let src_root = super::src_root();
     let files = source_files(&src_root);
     let gated = test_gated_files(files);
     let mut scanned: Vec<(String, String)> = Vec::new();
@@ -763,7 +759,7 @@ fn outside_data_readers_pin_every_way_they_can_panic() {
             .expect("listed files are not test files");
         scanned.push((rel.to_string(), production.to_string()));
     }
-    let relay_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("services/relay-protocol/src");
+    let relay_root = super::repo_root().join("services/relay-protocol/src");
     for &rel in RELAY_WIRE_FILES {
         let path = relay_root.join(rel);
         let source = fs::read_to_string(&path)

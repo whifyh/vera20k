@@ -12,10 +12,33 @@ use crate::rules::weapon_type::WeaponType;
 use super::{RuleSet, TypeHandle};
 
 impl RuleSet {
+    /// Whether Kratos plays once the fixed ART snapshot `art` is installed:
+    /// the same ART-only automatic switch [`Self::install_art_data`] applies
+    /// when the match binds ART, evaluated before that for startup settings
+    /// (multiplayer rules digest and rules parts).
+    pub fn kratos_with_art_ini(&self, art: &crate::rules::ini_parser::IniFile) -> bool {
+        self.kratos
+            || (self.kratos_auto_from_art
+                && crate::rules::art_data::ArtRegistry::kratos_anim_damage_key_in_ini(
+                    art,
+                    &self.anim_type_names,
+                )
+                .is_some())
+    }
+
     /// Bind ART metadata and project QueueingCell/DockingOffset and presentation.
     /// Building Foundation already came from the ordered native rules processor;
     /// binding assets cannot execute a ReadINI for a constructor-only type.
     pub fn install_art_data(&mut self, art: crate::rules::art_data::ArtRegistry) {
+        let kratos_art_key = if self.kratos_auto_from_art && !self.kratos {
+            art.kratos_anim_damage_key(&self.anim_type_names)
+        } else {
+            None
+        };
+        if let Some((section, key)) = kratos_art_key {
+            self.kratos = true;
+            log::info!("Kratos plays in this game: [{section}] {key} is a Kratos key");
+        }
         self.art_registry = art;
         self.art_registry
             .apply_anim_type_read_states(&self.anim_type_art_read_states);
@@ -36,6 +59,7 @@ impl RuleSet {
         let mut buildings_checked: u32 = 0;
         for obj in self.object_list.iter_mut() {
             obj.project_silo_damage(art);
+            obj.project_refinery_use_normal_active_anim(art);
             // Resolve the art.ini section: use Image= override if present,
             // otherwise fall back to the object ID itself.
             let art_key: &str = &obj.image;
@@ -50,6 +74,7 @@ impl RuleSet {
             }
             buildings_checked += 1;
             obj.hidden_occupancy = art.building_hidden_occupancy_profile(&obj.id, art_key);
+            obj.project_phobos_aircraft_docking_dir_default_to_pose_dir(art);
             // +EF0 and ToOverlay are supplied by the sole pass owner in
             // from_processed_rules. Repeating461225 here changes late
             // constructor-only types and loses retained state when
@@ -112,8 +137,10 @@ impl RuleSet {
     /// Registered AnimType identities selected by Phobos' gather overlay.
     /// Keep the type identity: its existing image owner resolves retained load
     /// requests, Image aliases and theater filenames.
-    #[cfg(feature = "phobos")]
     pub fn harvest_overlay_anim_types(&self) -> Vec<&str> {
+        if !self.phobos() {
+            return Vec::new();
+        }
         let mut anims = Vec::new();
         for object in &self.object_list {
             if object.category != ObjectCategory::Vehicle {
@@ -151,7 +178,7 @@ impl RuleSet {
     }
 
     #[cfg(any(test, feature = "test-support"))]
-    pub(crate) fn anim_type_art_read_states(&self) -> &[(String, bool)] {
+    pub fn anim_type_art_read_states(&self) -> &[(String, bool)] {
         &self.anim_type_art_read_states
     }
 
@@ -242,7 +269,7 @@ impl RuleSet {
 
     /// The SHP header height `+4` asset binding would read for `name`.
     #[cfg(any(test, feature = "test-support"))]
-    pub(crate) fn bind_anim_shp_height_for_test(&mut self, name: &str, raw_height: i32) {
+    pub fn bind_anim_shp_height_for_test(&mut self, name: &str, raw_height: i32) {
         self.art_registry
             .bind_anim_shp_height_for_test(name, raw_height);
     }
@@ -250,7 +277,7 @@ impl RuleSet {
     /// A weapon's stored speed (after Process's postpass), as a native
     /// fixture writes it.
     #[cfg(any(test, feature = "test-support"))]
-    pub(crate) fn set_weapon_speed_for_test(&mut self, id: &str, speed: i32) {
+    pub fn set_weapon_speed_for_test(&mut self, id: &str, speed: i32) {
         if let Some(weapon) = self.weapon_mut_for_test(id) {
             weapon.speed = speed;
         }
@@ -259,7 +286,7 @@ impl RuleSet {
     /// The weapon [`Self::weapon`] answers for `id`, to rewrite. Its handle
     /// stays the same, so the types' resolved records stay current.
     #[cfg(any(test, feature = "test-support"))]
-    pub(super) fn weapon_mut_for_test(&mut self, id: &str) -> Option<&mut WeaponType> {
+    pub fn weapon_mut_for_test(&mut self, id: &str) -> Option<&mut WeaponType> {
         let handle = self.weapon_handle(id)?;
         Some(&mut self.weapon_types[handle.0 as usize])
     }
@@ -286,7 +313,7 @@ impl RuleSet {
     /// Write a BuildingType's three defense values (air, armor, infantry), as
     /// a native fixture writes `+0x11D8..+0x11E0` past the derivation.
     #[cfg(any(test, feature = "test-support"))]
-    pub(crate) fn set_base_defense_values_for_test(&mut self, type_id: &str, values: [i32; 3]) {
+    pub fn set_base_defense_values_for_test(&mut self, type_id: &str, values: [i32; 3]) {
         let handle = self
             .type_handle(type_id)
             .expect("native fixture type exists");
@@ -312,7 +339,7 @@ impl RuleSet {
     /// Write a type's slot-9 names (`BuildingType +0x11B0`, `+0x11C0`) as the
     /// native slot corpora do, past ReadINI's empty-damaged copy.
     #[cfg(any(test, feature = "test-support"))]
-    pub(crate) fn set_turret_anim_names_for_test(&mut self, id: &str, normal: &str, damaged: &str) {
+    pub fn set_turret_anim_names_for_test(&mut self, id: &str, normal: &str, damaged: &str) {
         let name = |name: &str| (!name.is_empty()).then(|| name.to_owned());
         let object = self
             .object_list
@@ -324,7 +351,7 @@ impl RuleSet {
     }
 
     #[cfg(any(test, feature = "test-support"))]
-    pub(crate) fn art_entry_mut_for_test(
+    pub fn art_entry_mut_for_test(
         &mut self,
         name: &str,
     ) -> Option<&mut crate::rules::art_data::ArtEntry> {
@@ -339,7 +366,7 @@ impl RuleSet {
         assets: &crate::assets::asset_manager::AssetManager,
         theater_ext: &str,
         theater_name: &str,
-    ) -> std::collections::BTreeSet<u8> {
+    ) -> std::collections::BTreeSet<crate::rules::overlay_types::OverlayId> {
         crate::rules::effect_asset_catalog::resolved_overlay_shp_ids(
             self.overlay_registry(),
             &self.effect_assets,
@@ -444,21 +471,21 @@ impl RuleSet {
     /// Techno6F9E10's loaded-main-VXL predicate for the type `object` names,
     /// never an ART declaration or renderer-cache query. Unbound/missing/
     /// malformed models answer false.
-    pub(crate) fn object_has_loaded_voxel(&self, object: TypeHandle) -> bool {
+    pub fn object_has_loaded_voxel(&self, object: TypeHandle) -> bool {
         self.voxel_assets.contains(object)
     }
 
     /// Original main-VXL half sizes retained by the same immutable binding as
     /// IsVoxel6F9E10. Draw_Matrix and GetFLH consume this input independently
     /// of the renderer's model or pose caches.
-    pub(crate) fn object_voxel_half_sizes(&self, type_id: &str) -> Option<[f32; 2]> {
+    pub fn object_voxel_half_sizes(&self, type_id: &str) -> Option<[f32; 2]> {
         self.voxel_assets.half_sizes(type_id)
     }
 
     /// Explicit loaded model prior for headless component fixtures. Production
     /// callers bind immutable admission from the active physical assets.
     #[cfg(any(test, feature = "test-support"))]
-    pub(crate) fn supply_loaded_voxel_for_test(&mut self, type_id: &str) {
+    pub fn supply_loaded_voxel_for_test(&mut self, type_id: &str) {
         let object = self
             .type_handle(type_id)
             .expect("loaded type fixture must exist");
@@ -583,7 +610,9 @@ impl RuleSet {
         self.buildup_assets.insert_sell_rate_for_test(type_id, rate);
     }
 
-    /// Raw SHP header count used by `TerrainClass::AI` midpoint timing.
+    /// Raw SHP header count `TerrainClass::AI` reads: stock's spawner
+    /// midpoint, Phobos's animated `Stage` reset and the `Frames / 2`
+    /// collapse end.
     pub fn terrain_spawner_frame_count(&self, name: &str) -> Option<u16> {
         self.terrain_assets.frame_count(name)
     }
@@ -633,10 +662,17 @@ impl RuleSet {
             .collect();
     }
 
-    pub(crate) fn animation_sequences(
+    pub fn animation_sequences(
         &self,
     ) -> &BTreeMap<String, crate::rules::animation_sequence::SequenceSet> {
         &self.animation_sequences
+    }
+
+    /// Whether the retained native AnimType registry contains `name`.
+    pub fn has_anim_type(&self, name: &str) -> bool {
+        self.anim_type_names
+            .iter()
+            .any(|candidate| candidate.eq_ignore_ascii_case(name))
     }
 
     pub fn animation_sequence(
@@ -665,7 +701,7 @@ impl RuleSet {
         self.animation_sequence_by_handle[handle.0 as usize].as_ref()
     }
 
-    pub(crate) fn unit_shp_read_state(
+    pub fn unit_shp_read_state(
         &self,
         type_id: &str,
     ) -> Option<&crate::rules::shp_vehicle_sequence::UnitShpReadState> {
@@ -681,16 +717,12 @@ impl RuleSet {
     }
 
     #[cfg(any(test, feature = "test-support"))]
-    pub(crate) fn set_effect_frame_count_for_test(&mut self, name: &str, raw: u16, available: u16) {
+    pub fn set_effect_frame_count_for_test(&mut self, name: &str, raw: u16, available: u16) {
         self.effect_assets.set_for_test(name, raw, available);
     }
 
     #[cfg(any(test, feature = "test-support"))]
-    pub(crate) fn set_terrain_spawner_frame_count_for_test(
-        &mut self,
-        name: &str,
-        frame_count: u16,
-    ) {
+    pub fn set_terrain_spawner_frame_count_for_test(&mut self, name: &str, frame_count: u16) {
         self.terrain_assets.set_for_test(name, frame_count);
     }
 }

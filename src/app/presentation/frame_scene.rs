@@ -30,7 +30,7 @@ impl SceneFacts {
                 at.rules(),
                 at.cells.as_ref(),
                 at.binary_frame,
-                at.observer_id,
+                at.player_viewer_id,
             ),
         }
     }
@@ -53,6 +53,10 @@ pub(crate) struct SceneFrame {
     /// The planning graph the current house draws, without a hovered or
     /// highlighted node (`render::planning_lines`).
     pub(crate) planning: Option<PlanningGraph>,
+    /// The alpha-image light glows drawn into the tactical shroud plane,
+    /// resolved against live objects at capture so lent-tick draws never
+    /// read the detached entity store.
+    pub(crate) alpha_shapes: Vec<crate::render::shroud_buffer::AlphaShapeDraw>,
 }
 
 /// `Simulation::planning_draw_graph` for `viewer`, with no hovered or
@@ -70,15 +74,33 @@ impl SceneFrame {
             spotlights: spotlights(at),
             psi_warnings_detected: psi_warnings_detected(at),
             planning: at
-                .sim
-                .session()
-                .current_house()
+                .capture_planning
+                .then(|| at.sim.session().current_house())
+                .flatten()
                 .map(|viewer| PlanningGraph {
                     viewer,
                     graph: at.sim.planning_draw_graph(viewer, None, None),
                 }),
+            alpha_shapes: alpha_shapes(at),
         }
     }
+}
+
+/// The alpha-image glows drawn into the tactical shroud plane, resolved
+/// against the live objects at capture (including Ares visibility filtering
+/// and facing-frame selection).
+fn alpha_shapes(at: &Capture<'_>) -> Vec<crate::render::shroud_buffer::AlphaShapeDraw> {
+    let rules = at.rules();
+    at.sim
+        .alpha_shape_draws(rules)
+        .filter_map(|shape| {
+            Some(crate::render::shroud_buffer::AlphaShapeDraw {
+                origin: shape.origin,
+                image: rules.alpha_image(shape.image)?.clone(),
+                frame: shape.frame,
+            })
+        })
+        .collect()
 }
 
 /// The spotlights among the Display members, with what drawing reads of
@@ -88,7 +110,12 @@ fn spotlights(at: &Capture<'_>) -> HashMap<u64, crate::sim::world::BuildingSpotl
     let sim = at.sim;
     sim.spotlight_ids()
         .filter(|&id| sim.display_layers().layer_of(id).is_some())
-        .filter_map(|id| Some((id, sim.building_spotlight(id, at.observer_id, at.rules())?)))
+        .filter_map(|id| {
+            Some((
+                id,
+                sim.building_spotlight(id, at.player_viewer_id, at.rules())?,
+            ))
+        })
         .collect()
 }
 
@@ -96,7 +123,7 @@ fn spotlights(at: &Capture<'_>) -> HashMap<u64, crate::sim::world::BuildingSpotl
 fn psi_warnings_detected(at: &Capture<'_>) -> HashSet<u64> {
     let sim = at.sim;
     let rules = at.rules();
-    let Some(viewer) = at.observer_id else {
+    let Some(viewer) = at.player_viewer_id else {
         return HashSet::new();
     };
     // Each type's `PsiWarning=` is asked once, not once per Anim by name.

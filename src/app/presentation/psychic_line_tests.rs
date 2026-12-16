@@ -43,11 +43,12 @@ fn captured_lines(
 }
 
 fn host_lines(host: &mut SimHost) -> Vec<SurfaceStroke> {
-    host.ensure_frame();
+    let cache = crate::app::presentation::frame_cache::PresentationFrameCache::default();
+    let frame = cache.frame(host).unwrap();
     let runtime = host.presentation().unwrap();
     captured_lines(
         &runtime.simulation,
-        host.frame().unwrap(),
+        &frame,
         &runtime.resources.rules,
         false,
         0x200,
@@ -99,9 +100,9 @@ fn an_enemy_tank_sensed_by_a_psychic_sensor_draws_its_detection_line() {
     house.set_is_human_for_test(false);
     house.set_player_control_for_test(false);
 
-    sim.entity_mut_for_test(tank)
+    sim.entities_mut_for_test()
+        .attack_target_mut_for_test(tank)
         .unwrap()
-        .attack_target
         .set_for_test(Some(crate::sim::combat::TargetKind::Cell(30, 30)));
     assert!(lines(&sim, &rules, false, 0x200).is_empty(), "out of range");
 }
@@ -112,11 +113,11 @@ fn battlefield_assist_extends_psychic_lines_beyond_sensor_range() {
         return;
     };
     let (mut sim, tank, _) = crate::sim::psychic_detection::psychic_sensor_watch_fixture(&rules);
-    let mut host = SimHost::default();
+    let mut host = SimHost::without_drivers_for_test();
     let resources = Arc::new(SimResources::new(rules));
-    sim.entity_mut_for_test(tank)
+    sim.entities_mut_for_test()
+        .attack_target_mut_for_test(tank)
         .unwrap()
-        .attack_target
         .set_for_test(Some(TargetKind::Cell(29, 30)));
     host.install(Some(SimRuntime {
         simulation: sim,
@@ -149,9 +150,9 @@ fn battlefield_assist_extends_psychic_lines_beyond_sensor_range() {
     assert_eq!(extended[2].gate(), StoreGate::ANonzero);
 
     let sim = &mut host.write_sim(SimWrite::Debug).unwrap().simulation;
-    sim.entity_mut_for_test(tank)
+    sim.entities_mut_for_test()
+        .attack_target_mut_for_test(tank)
         .unwrap()
-        .attack_target
         .set_for_test(Some(TargetKind::Cell(18, 18)));
     let assisted_in_range = host_lines(&mut host);
     host.toggle_enemy_actions_for(
@@ -192,11 +193,11 @@ fn battlefield_assist_shows_attacks_on_live_terrain_objects() {
     let (&tree, terrain) = sim.terrain_objects().objects().first_key_value().unwrap();
     let coord = terrain.world_coord();
     let tree_point = crate::util::lepton::absolute_leptons_to_screen(coord.x, coord.y, coord.z);
-    sim.entity_mut_for_test(tank)
+    sim.entities_mut_for_test()
+        .attack_target_mut_for_test(tank)
         .unwrap()
-        .attack_target
         .set_for_test(Some(TargetKind::Entity(tree)));
-    let mut host = SimHost::default();
+    let mut host = SimHost::without_drivers_for_test();
     let owner = sim.interner().get("Russians").unwrap();
     host.install(Some(SimRuntime {
         simulation: sim,
@@ -207,7 +208,11 @@ fn battlefield_assist_shows_attacks_on_live_terrain_objects() {
 
     host.toggle_enemy_actions();
     assert_eq!(host_lines(&mut host).len(), 3);
-    let line = host.frame().unwrap().enemy_action_line(tank).unwrap();
+    let line = crate::app::presentation::frame_cache::PresentationFrameCache::default()
+        .frame(&host)
+        .unwrap()
+        .enemy_action_line(tank)
+        .unwrap();
     assert_eq!(line.kind, SelectedLineKind::Attack);
     assert_eq!(line.end, ScreenPoint::from(tree_point));
 }
@@ -237,13 +242,16 @@ fn battlefield_assist_shows_a_human_enemys_move_over_its_old_attack_target() {
     ));
     let due = sim.take_due_commands();
     sim.advance_tick(&due, Some(&rules), None, None, 33);
-    let actor = sim.entity_mut_for_test(tank).unwrap();
-    assert_eq!(actor.mission.current().known(), Some(MissionType::Move));
-    actor
-        .attack_target
+    assert_eq!(
+        sim.entities().mission(tank).unwrap().current().known(),
+        Some(MissionType::Move)
+    );
+    sim.entities_mut_for_test()
+        .attack_target_mut_for_test(tank)
+        .unwrap()
         .set_for_test(Some(TargetKind::Cell(18, 18)));
 
-    let mut host = SimHost::default();
+    let mut host = SimHost::without_drivers_for_test();
     host.install(Some(SimRuntime {
         simulation: sim,
         resources: Arc::new(SimResources::new(rules)),
@@ -259,7 +267,9 @@ fn battlefield_assist_shows_a_human_enemys_move_over_its_old_attack_target() {
             .unwrap(),
     );
     assert_eq!(host_lines(&mut host).len(), 3);
-    let frame = host.frame().unwrap();
+    let frame = crate::app::presentation::frame_cache::PresentationFrameCache::default()
+        .frame(&host)
+        .unwrap();
     let line = frame.enemy_action_line(tank).unwrap();
     assert_eq!(line.kind, SelectedLineKind::Move);
 

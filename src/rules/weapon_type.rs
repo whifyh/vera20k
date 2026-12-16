@@ -21,6 +21,38 @@
 
 use crate::rules::ini_parser::IniSection;
 use crate::rules::phobos_shields::AffectedHouse;
+use crate::rules::phobos_switch::phobos_read;
+
+/// Phobos `PositionFollow` (`Utilities/Enum.h`): which endpoint a laser
+/// re-reads every frame. `LaserPositionUpdate=` is `Valueable`, default none.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum PhobosLaserPositionUpdate {
+    #[default]
+    None,
+    Firer,
+    Target,
+    All,
+}
+
+impl PhobosLaserPositionUpdate {
+    pub const fn includes_firer(self) -> bool {
+        matches!(self, Self::Firer | Self::All)
+    }
+
+    pub const fn includes_target(self) -> bool {
+        matches!(self, Self::Target | Self::All)
+    }
+
+    fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "none" => Some(Self::None),
+            "firer" => Some(Self::Firer),
+            "target" => Some(Self::Target),
+            "all" => Some(Self::All),
+            _ => None,
+        }
+    }
+}
 
 /// A weapon definition parsed from a rules.ini section.
 ///
@@ -133,8 +165,8 @@ pub struct WeaponType {
     pub rad_level: i32,
     /// Phobos `RadType=`: the `[RadiationTypes]` entry this weapon's
     /// radiation field uses (`WeaponTypeExt::RadType`, default the
-    /// `Radiation` type). Only read in Phobos builds; `None` binds the
-    /// default type.
+    /// `Radiation` type). Read in every build; the simulation honours it only
+    /// while the game's Phobos switch is on.
     pub rad_type: Option<String>,
 
     // ── String/reference fields ──────────────────────────────────────
@@ -166,6 +198,10 @@ pub struct WeaponType {
     pub use_spark_particles: bool,
     /// Fires in all directions regardless of facing (+0x12b).
     pub omni_fire: bool,
+    /// Phobos `OmniFire.TurnToTarget=`: for an `OmniFire=yes` weapon, turn
+    /// the hull toward the target when firing while stationary. `None`
+    /// inherits `[General] OmniFire.TurnToTarget=`.
+    pub omni_fire_turn_to_target: Option<bool>,
     /// `DistributedWeaponFire=` (`+0x12C`, constructor default false at
     /// `WeaponTypeClass::Constructor @ 0x00771C70`); `ReadBool` is called by
     /// `WeaponTypeClass::ReadINI @ 0x00772080` at `0x0077271D`.
@@ -271,31 +307,111 @@ pub struct WeaponType {
     /// `AttachEffect.SameSourceOnly`: only instances from the shot's exact
     /// invoker and source match.
     pub attach_effect_same_source_only: bool,
-    /// Phobos `ROF.RandomDelay` (`WeaponType/Body.cpp:134`,
+    /// Phobos `WeaponTypeExt::AttachEffects`: the attach/remove list a hit
+    /// applies (`AttachEffect.AttachTypes`, `RemoveTypes`, `RemoveGroups`, the
+    /// cumulative counts and `DurationOverrides`).
+    pub attach_effect: crate::rules::attach_effect::AttachEffectAttachInfo,
+    /// Phobos `ROF.RandomDelay` (`Ext/WeaponType/Body.cpp:134`,
     /// `Nullable<PartialVector2D<int>>`): this weapon's full-rearm jitter
     /// range; `None` inherits `[CombatDamage]`.
-    #[cfg(feature = "phobos")]
     pub rof_random_delay: Option<crate::rules::ini_value::PartialIntPair>,
     /// Phobos `WeaponTypeExt::CanTargetHouses` (`AffectedHouse::All` default),
     /// read for `Splits.UseWeaponTargeting`.
-    #[cfg(feature = "phobos")]
     pub(crate) phobos_can_target_houses: crate::rules::phobos_shields::AffectedHouse,
+    /// Phobos `CanTarget.DriverKilled` (`Valueable<bool>`, default **yes**):
+    /// when `no`, `SkipWeaponPicking` cannot be taken even though the
+    /// shrapnel/Splits hooks test no driver-killed state themselves.
+    pub(crate) phobos_can_target_driver_killed: bool,
     /// Phobos `CanTarget`, `CanTarget.MinHealth`/`MaxHealth` and
     /// `CanTargetVeterancy`, read for `Splits.UseWeaponTargeting`.
-    #[cfg(feature = "phobos")]
     pub(crate) phobos_weapon_targeting: crate::rules::phobos_airburst::PhobosWeaponTargeting,
     /// Phobos `WeaponTypeExt::Laser_IsSingleColor` (`IsSingleColor=`): a
     /// simulated child laser draws one color instead of the inner/outer pair.
-    #[cfg(feature = "phobos")]
     pub phobos_laser_is_single_color: bool,
     /// Phobos `WeaponTypeExt::LaserThickness` (`LaserThickness=`,
     /// constructor default 3): a simulated child laser's line count.
-    #[cfg(feature = "phobos")]
     pub phobos_laser_thickness: i32,
+    /// Phobos `LaserPositionUpdate=`: update a live laser's firer or target
+    /// endpoint every frame (`Misc/Hooks.LaserDraw.cpp`).
+    pub phobos_laser_position_update: PhobosLaserPositionUpdate,
+    /// Phobos `LaserPositionUpdate.StopOnFirerConvert=`: when set, a firer
+    /// whose type changes stops being tracked; `None` inherits `[AudioVisual]`.
+    pub phobos_laser_position_update_stop_on_firer_convert: Option<bool>,
     /// Phobos `WeaponTypeExt::Beam_IsHouseColor` (`Beam.IsHouseColor=`): a
     /// simulated child radiation beam takes the firing House's laser color.
-    #[cfg(feature = "phobos")]
     pub phobos_beam_is_house_color: bool,
+    /// Phobos `TurretRecoil.Suppress=` (`Ext/WeaponType/Body.cpp:138`,
+    /// `Valueable<bool>` default `false`): the shot skips the Techno recoil
+    /// arm (`Ext/Techno/Hooks.Firing.cpp:820-833`, hook `0x6FF0DD`), so the
+    /// firer's turret and barrel stay at rest. Only a Phobos game honors it.
+    pub phobos_turret_recoil_suppress: bool,
+    /// Phobos `DiskLaser.Radius=` (`Ext/WeaponType/Body.cpp:82`);
+    /// `Valueable<double>`, constructor default 240.0): the radius of the
+    /// rotating disk-laser ring (`Ext/WeaponType/Hooks.DiskLaserRadius.cpp`,
+    /// hook `0x4A757B`).
+    pub phobos_disk_laser_radius: f64,
+    /// Phobos `Bolt.Disable1..3=` (`Ext/WeaponType/Body.cpp:93-97`,
+    /// `Valueable<bool>` default `false`): each entry skips drawing that
+    /// EBolt strand (`Ext/EBolt/Hooks.cpp:67-95`, hooks `0x4C24BE`, `0x4C25CB`
+    /// and `0x4C26CF`).
+    pub phobos_bolt_disable: [bool; 3],
+    /// Phobos `Bolt.Arcs=` (`Ext/WeaponType/Body.cpp:100`,
+    /// `Valueable<int>` default 8): the EBolt subdivision depth compared at
+    /// `Ext/EBolt/Hooks.cpp:57-65` (hook `0x4C20BC`).
+    pub phobos_bolt_arcs: i32,
+    /// Phobos `Bolt.Duration=` (`Ext/WeaponType/Body.cpp:101`,
+    /// `Valueable<int>` default 17): clamped to `1..=31` and turned into an
+    /// EBolt lifetime of `1 << (duration - 1)` at bolt creation
+    /// (`Ext/EBolt/Body.cpp:30`).
+    pub phobos_bolt_duration: i32,
+    /// Phobos `Bolt.FollowFLH=` (`Ext/WeaponType/Body.cpp:102`,
+    /// `Nullable<bool>`): when set, overrides whether the bolt follows its
+    /// firer's FLH; otherwise a Unit defaults to true and other units to
+    /// false (`Ext/EBolt/Hooks.cpp:106-145`, hooks `0x4C2BD0`, `0x6FD5D6`).
+    pub phobos_bolt_follow_flh: Option<bool>,
+    /// Phobos `EBoltZAdjust=` (`Ext/WeaponType/Body.cpp:131`,
+    /// `Nullable<int>`): overrides `[AudioVisual] EBoltZAdjust` for this
+    /// weapon's bolts (`Ext/EBolt/Hooks.cpp:208-218`, hook `0x6FD4ED`).
+    pub phobos_ebolt_z_adjust: Option<i32>,
+    /// Phobos `EBoltZAdjust.ClampInitialDepthForBuilding=`
+    /// (`Ext/WeaponType/Body.cpp:132`, `Nullable<bool>`): overrides the global
+    /// clamp of a building's positive initial EBolt depth (`Ext/EBolt/Hooks.cpp:189-205`,
+    /// hook `0x6FD4E4`).
+    pub phobos_ebolt_z_adjust_clamp_initial_depth_for_building: Option<bool>,
+    /// Phobos `WeaponTypeExt::AmbientDamage_Warhead` (`AmbientDamage.Warhead=`,
+    /// `Nullable<WarheadTypeClass*>`, default unset): the warhead ambient
+    /// damage uses instead of `Warhead=` (`Ext/Techno/Hooks.WeaponEffects.cpp`,
+    /// hooks `0x70CBDA` and `0x75F39D`).
+    pub phobos_ambient_damage_warhead: Option<String>,
+    /// Phobos `WeaponTypeExt::AmbientDamage_IgnoreTarget`
+    /// (`AmbientDamage.IgnoreTarget=`, `Nullable<bool>`): `Some(true)` keeps
+    /// the ambient damage off the weapon's main target; `None` inherits
+    /// `[General] AmbientDamage.IgnoreTarget`.
+    pub phobos_ambient_damage_ignore_target: Option<bool>,
+    /// Phobos `FireOnce.ResetSequence=` (`Ext/WeaponType/Body.cpp:137`,
+    /// `Valueable<bool>` default `true`): a `FireOnce=` shot by an infantryman
+    /// with a team clears its target without `Do_Action` resetting the firing
+    /// sequence (`Ext/Infantry/Body.h` `SkipTargetChangeResetSequence`,
+    /// hook `0x6FF905` -> `0x51B20E`). Only a Phobos game honors it.
+    pub phobos_fire_once_reset_sequence: bool,
+    /// Phobos `ChargeTurret.Delays=` (`Ext/WeaponType/Body.cpp:135`,
+    /// `ValueableVector<int>` default empty): per-burst-slot intervals in
+    /// frames replacing the `IsChargeTurret=` rearm timer; a zero or negative
+    /// entry leaves the rearm interval in place. Only a Phobos game honors it.
+    pub phobos_charge_turret_delays: Vec<i32>,
+    /// Phobos `KickOutPassengers=` (`Ext/WeaponType/Body.cpp:193`,
+    /// `Nullable<bool>`): whether an aircraft firing this weapon drops a
+    /// passenger first; `None` inherits
+    /// `[General] AircraftWeapon.KickOutPassengers`.
+    pub phobos_kick_out_passengers: Option<bool>,
+    /// Phobos `LaserZAdjust=` (`Ext/WeaponType/Body.cpp:130`,
+    /// `Nullable<int>`): leptons added to this weapon's laser ZAdjust;
+    /// `None` inherits `[AudioVisual] LaserZAdjust`.
+    pub phobos_laser_z_adjust: Option<i32>,
+    /// Phobos `Anim.Update=` (`Ext/WeaponType/Body.cpp:218`,
+    /// `Nullable<bool>`): whether this weapon's firing anim follows the
+    /// firer every frame; `None` inherits `[AudioVisual] FiringAnim.Update`.
+    pub phobos_anim_update: Option<bool>,
     /// Kratos `NoMoneyNoTalk` (`WeaponTypeExt::TypeData`): the shot needs this
     /// much available money (`can_fire` in `sim::combat::fire_error`); a
     /// negative value refuses while the house holds more than its magnitude.
@@ -309,7 +425,7 @@ impl WeaponType {
     /// reads go through `RuleSet::weapon_warhead`/`weapon_projectile`, which
     /// check the resolving set.
     #[inline]
-    pub(crate) fn parts(&self) -> crate::rules::ruleset::WeaponParts {
+    pub fn parts(&self) -> crate::rules::ruleset::WeaponParts {
         self.parts
     }
 
@@ -323,7 +439,7 @@ impl WeaponType {
     /// particles hurt instead. Ares TechnoClass_Fire_AllowDamage (1004A370,
     /// hook 0x6FE31C) lets `ApplyDamage=` decide, defaulting to that test;
     /// a stock-way read leaves it unset.
-    pub(crate) fn fire_damage_zeroed(&self) -> bool {
+    pub fn fire_damage_zeroed(&self) -> bool {
         let stock = self.is_sonic || self.use_fire_particles;
         !self.ares_apply_damage.unwrap_or(!stock)
     }
@@ -338,21 +454,146 @@ impl WeaponType {
     }
 
     /// Phobos `CanTargetHouses=`, default `AffectedHouse::All`.
-    #[cfg(feature = "phobos")]
-    pub(crate) const fn can_target_houses(&self) -> crate::rules::phobos_shields::AffectedHouse {
+    pub const fn can_target_houses(&self) -> crate::rules::phobos_shields::AffectedHouse {
         self.phobos_can_target_houses
     }
 
     /// Phobos `CanTarget`, health range and `CanTargetVeterancy`, defaults
     /// `All`/`0.0`/`1.0`/`All`.
-    #[cfg(feature = "phobos")]
-    pub(crate) const fn weapon_targeting(
-        &self,
-    ) -> crate::rules::phobos_airburst::PhobosWeaponTargeting {
+    pub const fn weapon_targeting(&self) -> crate::rules::phobos_airburst::PhobosWeaponTargeting {
         self.phobos_weapon_targeting
     }
 
-    pub(crate) fn ammo_cost(&self) -> i32 {
+    /// Phobos `LaserZAdjust=`, `[AudioVisual] LaserZAdjust` as its default;
+    /// zero unless Phobos plays.
+    pub fn laser_z_adjust(&self, phobos: bool, global: i32) -> i32 {
+        if phobos {
+            self.phobos_laser_z_adjust.unwrap_or(global)
+        } else {
+            0
+        }
+    }
+
+    /// Phobos `Anim.Update=`, `[AudioVisual] FiringAnim.Update` as its
+    /// default; off unless Phobos plays.
+    pub fn anim_update(&self, phobos: bool, global: bool) -> bool {
+        if phobos {
+            self.phobos_anim_update.unwrap_or(global)
+        } else {
+            false
+        }
+    }
+
+    /// Phobos `WeaponTypeExt::SkipWeaponPicking`
+    /// (`Ext/WeaponType/Body.cpp:224-237`): `CanTarget`, `CanTargetHouses`,
+    /// the health range, `CanTargetVeterancy`, the AttachEffect lists and
+    /// `CanTarget.DriverKilled` all hold their defaults, so
+    /// `Splits.UseWeaponTargeting` and `Shrapnel.UseWeaponTargeting` can skip
+    /// the per-Techno picking pass and only keep `LegalTarget`/`Verses`.
+    pub fn skip_weapon_picking(&self) -> bool {
+        let targeting = self.weapon_targeting();
+        targeting.can_target.bits() == crate::rules::phobos_crit::AffectedTarget::ALL.bits()
+            && self.can_target_houses().bits()
+                == crate::rules::phobos_shields::AffectedHouse::ALL.bits()
+            && targeting.min_health <= 0.0
+            && targeting.max_health >= 1.0
+            && targeting.veterancy == crate::rules::phobos_airburst::AffectedVeterancy::ALL
+            && !self.has_attach_effect_gates()
+            && self.phobos_can_target_driver_killed
+    }
+
+    /// Phobos `CanTarget.DriverKilled=`, constructor default **yes**.
+    pub const fn can_target_driver_killed(&self) -> bool {
+        self.phobos_can_target_driver_killed
+    }
+
+    /// Phobos `LaserPositionUpdate=`; the switch gates the extension read.
+    pub fn laser_position_update(&self, phobos: bool) -> PhobosLaserPositionUpdate {
+        if phobos {
+            self.phobos_laser_position_update
+        } else {
+            PhobosLaserPositionUpdate::None
+        }
+    }
+
+    /// Phobos `LaserPositionUpdate.StopOnFirerConvert=`, falling back to the
+    /// `[AudioVisual]` global.
+    pub fn laser_position_update_stop_on_firer_convert(&self, global: bool) -> bool {
+        self.phobos_laser_position_update_stop_on_firer_convert
+            .unwrap_or(global)
+    }
+
+    /// Phobos `TurretRecoil.Suppress=`: the shot leaves the firer's recoil
+    /// state clear. Only a Phobos game reads it.
+    pub const fn turret_recoil_suppressed(&self, phobos: bool) -> bool {
+        phobos && self.phobos_turret_recoil_suppress
+    }
+
+    /// Phobos `DiskLaser.Radius=` (`Ext/WeaponType/Body.cpp:82`); the stock
+    /// ring radius 240.0 when the switch is off.
+    pub fn disk_laser_radius(&self, phobos: bool) -> f64 {
+        if phobos {
+            self.phobos_disk_laser_radius
+        } else {
+            240.0
+        }
+    }
+
+    /// Phobos `AmbientDamage_Warhead.Get(weapon.Warhead)`, read by the
+    /// railgun hook `0x70CBDA` and the wave hook `0x75F39D`. Its
+    /// `Nullable<WarheadTypeClass*>::Read` uses `Find` (not `FindOrAllocate`),
+    /// so a name that is no parsed `[Warheads]` entry fails the read and keeps
+    /// the nullable unset: the weapon falls back to its own `Warhead=`.
+    pub fn ambient_damage_warhead<'a>(
+        &'a self,
+        rules: &'a crate::rules::ruleset::RuleSet,
+    ) -> Option<&'a str> {
+        if rules.phobos()
+            && let Some(name) = self.phobos_ambient_damage_warhead.as_deref()
+            && rules.warhead(name).is_some()
+        {
+            return Some(name);
+        }
+        self.warhead.as_deref()
+    }
+
+    /// Phobos `AmbientDamage_IgnoreTarget.Get([General] default)`: keeps the
+    /// weapon's own target out of the ambient damage. Off without Phobos.
+    pub const fn ambient_damage_ignore_target(&self, phobos: bool, global: bool) -> bool {
+        phobos
+            && match self.phobos_ambient_damage_ignore_target {
+                Some(value) => value,
+                None => global,
+            }
+    }
+
+    /// Phobos `FireOnce.ResetSequence=`: default `true`; only a Phobos game
+    /// honors `no`.
+    pub const fn fire_once_reset_sequence(&self, phobos: bool) -> bool {
+        !phobos || self.phobos_fire_once_reset_sequence
+    }
+
+    /// Phobos `ChargeTurret.Delays=`: empty unless Phobos is on.
+    pub fn charge_turret_delays(&self, phobos: bool) -> &[i32] {
+        if phobos {
+            &self.phobos_charge_turret_delays
+        } else {
+            &[]
+        }
+    }
+
+    /// Phobos `KickOutPassengers=`: unset inherits `global`
+    /// (`[General] AircraftWeapon.KickOutPassengers`), and a stock game keeps
+    /// the original drop.
+    pub fn kick_out_passengers(&self, phobos: bool, global: bool) -> bool {
+        if phobos {
+            self.phobos_kick_out_passengers.unwrap_or(global)
+        } else {
+            true
+        }
+    }
+
+    pub fn ammo_cost(&self) -> i32 {
         self.ares_ammo_cost
     }
 
@@ -375,15 +616,14 @@ impl WeaponType {
     /// (`0x007729F0`), and `RuleSet` builds each weapon with its retained
     /// values.
     pub fn from_ini_section(id: &str, section: &IniSection) -> Self {
-        // Phobos `WeaponTypeExt::RadType` read; absent (and every build
-        // without the capability) binds the default radiation type.
-        #[cfg(feature = "phobos")]
-        let rad_type = section.read_name("RadType", 0x80).map(str::to_owned);
-        #[cfg(not(feature = "phobos"))]
-        let rad_type = None;
+        // Phobos `WeaponTypeExt::RadType` read; absent (and every game with
+        // the switch off) binds the default radiation type, while the read
+        // itself registers the key with the Phobos switch.
+        let rad_type = phobos_read(|| section.read_name("RadType", 0x80).map(str::to_owned));
         // `WeaponTypeExt::LoadFromINIFile`'s AttachEffect gates. A missing key
-        // keeps the constructor's empty list / false.
-        #[cfg(feature = "phobos")]
+        // keeps the constructor's empty list / false. Every key here belongs to
+        // Phobos AttachEffect, so a weapon carrying one turns the switch on.
+        let _phobos = crate::rules::ares_switch::phobos_reads();
         let (
             attach_effect_required_types,
             attach_effect_disallowed_types,
@@ -395,7 +635,6 @@ impl WeaponType {
             name_list(section, "AttachEffect.RequiredGroups"),
             name_list(section, "AttachEffect.DisallowedGroups"),
         );
-        #[cfg(feature = "phobos")]
         let (
             attach_effect_required_min_counts,
             attach_effect_required_max_counts,
@@ -415,12 +654,9 @@ impl WeaponType {
                 .read_int_list("AttachEffect.DisallowedMaxCounts")
                 .unwrap_or_default(),
         );
-        #[cfg(feature = "phobos")]
         let attach_effect_check_on_firer = section.read_bool("AttachEffect.CheckOnFirer", false);
-        #[cfg(feature = "phobos")]
         let attach_effect_ignore_from_same_source =
             section.read_bool("AttachEffect.IgnoreFromSameSource", false);
-        #[cfg(feature = "phobos")]
         let (
             attach_effect_required_any,
             attach_effect_disallowed_any,
@@ -444,38 +680,9 @@ impl WeaponType {
             ),
             section.read_bool("AttachEffect.SameSourceOnly", false),
         );
-        #[cfg(not(feature = "phobos"))]
-        let (
-            attach_effect_required_any,
-            attach_effect_disallowed_any,
-            attach_effect_required_houses,
-            attach_effect_disallowed_houses,
-            attach_effect_same_source_only,
-        ) = (false, true, AffectedHouse::ALL, AffectedHouse::ALL, false);
-        #[cfg(not(feature = "phobos"))]
-        let (
-            attach_effect_required_types,
-            attach_effect_disallowed_types,
-            attach_effect_required_groups,
-            attach_effect_disallowed_groups,
-            attach_effect_required_min_counts,
-            attach_effect_required_max_counts,
-            attach_effect_disallowed_min_counts,
-            attach_effect_disallowed_max_counts,
-            attach_effect_check_on_firer,
-            attach_effect_ignore_from_same_source,
-        ) = (
-            Vec::new(),
-            Vec::new(),
-            Vec::new(),
-            Vec::new(),
-            Vec::new(),
-            Vec::new(),
-            Vec::new(),
-            Vec::new(),
-            false,
-            false,
-        );
+        let attach_effect =
+            crate::rules::attach_effect::AttachEffectAttachInfo::from_section(section);
+        drop(_phobos);
         Self {
             id: id.to_string(),
             damage: 0,
@@ -534,27 +741,105 @@ impl WeaponType {
             laser_duration: i32::from(section.read_int("LaserDuration", 10) as i8),
             rad_level: section.read_int("RadLevel", 0),
             rad_type,
-            #[cfg(feature = "phobos")]
-            phobos_can_target_houses: crate::rules::phobos_shields::read_affected_house(
-                section,
-                "CanTargetHouses",
-                crate::rules::phobos_shields::AffectedHouse::ALL,
-            ),
-            #[cfg(feature = "phobos")]
-            phobos_weapon_targeting: crate::rules::phobos_airburst::read_weapon_targeting(section),
+            phobos_can_target_houses: crate::rules::phobos_switch::phobos_read(|| {
+                crate::rules::phobos_shields::read_affected_house(
+                    section,
+                    "CanTargetHouses",
+                    crate::rules::phobos_shields::AffectedHouse::ALL,
+                )
+            }),
+            phobos_can_target_driver_killed: crate::rules::phobos_switch::phobos_read(|| {
+                section.read_ares_bool("CanTarget.DriverKilled", true)
+            }),
+            phobos_weapon_targeting: crate::rules::phobos_switch::phobos_read(|| {
+                crate::rules::phobos_airburst::read_weapon_targeting(section)
+            }),
             // Phobos `Valueable<T>` reads through the shared Ares parser: a
             // failed conversion keeps the constructor's value.
-            #[cfg(feature = "phobos")]
-            phobos_laser_is_single_color: crate::rules::ares_switch::not_ares_read(|| {
-                section.read_ares_bool("IsSingleColor", false)
+            phobos_laser_is_single_color: crate::rules::phobos_switch::phobos_read(|| {
+                crate::rules::ares_switch::not_ares_read(|| {
+                    section.read_ares_bool("IsSingleColor", false)
+                })
             }),
-            #[cfg(feature = "phobos")]
-            phobos_laser_thickness: crate::rules::ares_switch::not_ares_read(|| {
-                section.read_ares_int("LaserThickness", 3)
+            phobos_laser_thickness: crate::rules::phobos_switch::phobos_read(|| {
+                crate::rules::ares_switch::not_ares_read(|| {
+                    section.read_ares_int("LaserThickness", 3)
+                })
             }),
-            #[cfg(feature = "phobos")]
-            phobos_beam_is_house_color: crate::rules::ares_switch::not_ares_read(|| {
-                section.read_ares_bool("Beam.IsHouseColor", false)
+            phobos_laser_position_update: crate::rules::phobos_switch::phobos_read(|| {
+                section.read_string_with(
+                    "LaserPositionUpdate",
+                    32,
+                    PhobosLaserPositionUpdate::None,
+                    |current, raw| PhobosLaserPositionUpdate::parse(raw).unwrap_or(current),
+                )
+            }),
+            phobos_laser_position_update_stop_on_firer_convert:
+                crate::rules::phobos_switch::phobos_read(|| {
+                    section
+                        .read_phobos_nullable_bool("LaserPositionUpdate.StopOnFirerConvert", None)
+                }),
+            phobos_beam_is_house_color: crate::rules::phobos_switch::phobos_read(|| {
+                crate::rules::ares_switch::not_ares_read(|| {
+                    section.read_ares_bool("Beam.IsHouseColor", false)
+                })
+            }),
+            phobos_turret_recoil_suppress: crate::rules::phobos_switch::phobos_read(|| {
+                section.read_bool("TurretRecoil.Suppress", false)
+            }),
+            phobos_disk_laser_radius: crate::rules::phobos_switch::phobos_read(|| {
+                section.read_phobos_double("DiskLaser.Radius", 240.0)
+            }),
+            phobos_bolt_disable: crate::rules::phobos_switch::phobos_read(|| {
+                [
+                    section.read_bool("Bolt.Disable1", false),
+                    section.read_bool("Bolt.Disable2", false),
+                    section.read_bool("Bolt.Disable3", false),
+                ]
+            }),
+            phobos_bolt_arcs: crate::rules::phobos_switch::phobos_read(|| {
+                section.read_phobos_int("Bolt.Arcs", 8)
+            }),
+            phobos_bolt_duration: crate::rules::phobos_switch::phobos_read(|| {
+                section.read_phobos_int("Bolt.Duration", 17)
+            }),
+            phobos_bolt_follow_flh: crate::rules::phobos_switch::phobos_read(|| {
+                section.read_phobos_nullable_bool("Bolt.FollowFLH", None)
+            }),
+            phobos_ebolt_z_adjust: crate::rules::phobos_switch::phobos_read(|| {
+                section.read_phobos_nullable_int("EBoltZAdjust", None)
+            }),
+            phobos_ebolt_z_adjust_clamp_initial_depth_for_building:
+                crate::rules::phobos_switch::phobos_read(|| {
+                    section.read_phobos_nullable_bool(
+                        "EBoltZAdjust.ClampInitialDepthForBuilding",
+                        None,
+                    )
+                }),
+            phobos_ambient_damage_warhead: crate::rules::phobos_switch::phobos_read(|| {
+                section.read_phobos_nullable_with("AmbientDamage.Warhead", None, |raw| {
+                    Some(raw.to_owned())
+                })
+            }),
+            phobos_ambient_damage_ignore_target: crate::rules::phobos_switch::phobos_read(|| {
+                section.read_phobos_nullable_bool("AmbientDamage.IgnoreTarget", None)
+            }),
+            phobos_fire_once_reset_sequence: crate::rules::phobos_switch::phobos_read(|| {
+                section.read_phobos_bool("FireOnce.ResetSequence", true)
+            }),
+            phobos_charge_turret_delays: crate::rules::phobos_switch::phobos_read(|| {
+                section
+                    .read_phobos_int_list("ChargeTurret.Delays")
+                    .unwrap_or_default()
+            }),
+            phobos_kick_out_passengers: crate::rules::phobos_switch::phobos_read(|| {
+                section.read_phobos_nullable_bool("KickOutPassengers", None)
+            }),
+            phobos_laser_z_adjust: crate::rules::phobos_switch::phobos_read(|| {
+                section.read_phobos_nullable_int("LaserZAdjust", None)
+            }),
+            phobos_anim_update: crate::rules::phobos_switch::phobos_read(|| {
+                section.read_phobos_nullable_bool("Anim.Update", None)
             }),
 
             // The constructor's nulls and empty list (`0x00771C70`); the
@@ -576,6 +861,9 @@ impl WeaponType {
             use_fire_particles: section.read_bool("UseFireParticles", false),
             use_spark_particles: section.read_bool("UseSparkParticles", false),
             omni_fire: section.read_bool("OmniFire", false),
+            omni_fire_turn_to_target: phobos_read(|| {
+                section.read_phobos_nullable_bool("OmniFire.TurnToTarget", None)
+            }),
             distributed_weapon_fire: section.read_bool("DistributedWeaponFire", false),
             is_railgun: section.read_bool("IsRailgun", false),
             lobber: section.read_bool("Lobber", false),
@@ -629,18 +917,10 @@ impl WeaponType {
             attach_effect_required_houses,
             attach_effect_disallowed_houses,
             attach_effect_same_source_only,
-            #[cfg(feature = "phobos")]
-            rof_random_delay: Some(crate::rules::ares_switch::not_ares_read(|| {
-                section.read_ares_partial_int_pair(
-                    "ROF.RandomDelay",
-                    crate::rules::ini_value::PartialIntPair {
-                        low: 0,
-                        high: 0,
-                        values: 0,
-                    },
-                )
-            }))
-            .filter(|range| range.values > 0),
+            attach_effect,
+            rof_random_delay: crate::rules::phobos_switch::phobos_read(|| {
+                section.read_phobos_nullable_partial_int_pair("ROF.RandomDelay", None)
+            }),
             no_money_no_talk: crate::rules::kratos_switch::kratos_read(|| {
                 section.read_int("NoMoneyNoTalk", 0)
             }),
@@ -653,7 +933,6 @@ impl WeaponType {
 
 /// A Phobos name list: `ReadString(2048)`, `strtok(",")`, tokens kept as the
 /// factory would resolve them. Absent keys leave the constructor's empty list.
-#[cfg(feature = "phobos")]
 fn name_list(section: &IniSection, key: &str) -> Vec<String> {
     section
         .read_list(key, 0x800)
@@ -670,328 +949,4 @@ fn sound_list(section: &IniSection, key: &str) -> Vec<String> {
         .into_iter()
         .map(str::to_string)
         .collect()
-}
-
-#[cfg(all(test, tests_rules_o_z))]
-mod tests {
-    use super::*;
-    use crate::rules::ini_parser::IniFile;
-
-    fn laser_corpus() -> &'static serde_json::Value {
-        crate::test_fixture::json("tools/rules_oracle/weapon_laser.json")
-    }
-
-    fn laser_state(weapon: &WeaponType) -> serde_json::Value {
-        serde_json::json!({
-            "is_laser": weapon.is_laser,
-            "is_house_color": weapon.is_house_color,
-            "is_big_laser": weapon.is_big_laser,
-            "duration": weapon.laser_duration,
-            "inner": weapon.laser_inner_color,
-            "outer": weapon.laser_outer_color,
-            "spread": weapon.laser_outer_spread,
-        })
-    }
-
-    fn cached_laser_sections(sections: &serde_json::Value) -> IniFile {
-        let mut ini = IniFile::empty();
-        for (name, keys) in sections.as_object().unwrap() {
-            let mut section = IniSection::new(name.clone());
-            for (key, value) in keys.as_object().unwrap() {
-                section.set(key, value.as_str().unwrap());
-            }
-            ini.replace_first_section(section);
-        }
-        ini
-    }
-
-    #[test]
-    fn laser_constructor_and_signed_duration_match_original_reader() {
-        let native = laser_corpus();
-        let controls = &native["controls"];
-        let defaults = WeaponType::from_ini_section("LaserProbe", IniSection::empty());
-        assert_eq!(laser_state(&defaults), controls["constructor"]);
-        let rows = controls["duration_controls"].as_array().unwrap();
-        assert_eq!(rows.len(), 24);
-        for row in rows {
-            let ini = cached_laser_sections(&row["sections"]);
-            let weapon =
-                WeaponType::from_ini_section("LaserProbe", ini.section("LaserProbe").unwrap());
-            assert_eq!(laser_state(&weapon), row["state"], "{}", row["raw"]);
-        }
-    }
-
-    #[test]
-    fn retained_laser_fields_participate_in_configuration_identity() {
-        use crate::rules::native_processing::RulesLayerStack;
-        use crate::rules::ruleset::RuleSet;
-
-        let common = RulesLayerStack::new(IniFile::from_str(
-            "[LaserProbe]\nIsLaser=junk\nIsHouseColor=junk\nIsBigLaser=junk\n",
-        ));
-        let mut identities = Vec::new();
-        for initial in ["yes", "no"] {
-            let first = RulesLayerStack::new(IniFile::from_str(&format!(
-                "[BuildingTypes]\n0=Tower\n[Tower]\nPrimary=LaserProbe\n\
-                 [LaserProbe]\nIsLaser={initial}\nIsHouseColor={initial}\nIsBigLaser={initial}\n",
-            )))
-            .process()
-            .unwrap();
-            let (_, trace) = first.into_ini_and_native_type_construction_trace();
-            let processed = common
-                .process_with_fixed_art_and_registry_state(
-                    &IniFile::empty(),
-                    trace.into_registry_state_discarding_events(),
-                )
-                .unwrap();
-            let rules = RuleSet::from_processed_rules(&processed).unwrap();
-            assert_eq!(
-                rules.weapon("LaserProbe").unwrap().is_laser,
-                initial == "yes"
-            );
-            identities.push((rules.source_ini_hash(), rules.simulation_config_hash()));
-        }
-        assert_eq!(
-            identities[0].0, identities[1].0,
-            "same current rules source"
-        );
-        assert_ne!(
-            identities[0].1, identities[1].1,
-            "different retained laser admission"
-        );
-    }
-
-    /// Phobos `WeaponTypeExt` AttachEffect gates: the constructor's empty
-    /// lists and false switches, then every key through the production reader.
-    #[cfg(feature = "phobos")]
-    #[test]
-    fn attach_effect_gate_keys_read_with_their_defaults() {
-        use crate::rules::native_processing::{RulesLayerKind, RulesLayerStack};
-        use crate::rules::ruleset::RuleSet;
-
-        let mut layers = RulesLayerStack::new(IniFile::from_str(
-            "[VehicleTypes]\n0=UNIT\n[UNIT]\nPrimary=Plain\nSecondary=Gated\n\
-             [Plain]\nDamage=1\n\
-             [Gated]\nDamage=1\nAttachEffect.RequiredTypes=AE1,AE2\n\
-             AttachEffect.DisallowedTypes=AE3\n\
-             AttachEffect.RequiredGroups=tag\nAttachEffect.DisallowedGroups=bad\n\
-             AttachEffect.RequiredMinCounts=2,3\nAttachEffect.RequiredMaxCounts=4\n\
-             AttachEffect.DisallowedMinCounts=1\nAttachEffect.DisallowedMaxCounts=5,6\n\
-             AttachEffect.CheckOnFirer=yes\nAttachEffect.IgnoreFromSameSource=yes\n\
-             AttachEffect.Required.Any=yes\nAttachEffect.Required.Houses=enemies\n\
-             AttachEffect.Disallowed.Any=no\nAttachEffect.Disallowed.Houses=allies\n\
-             AttachEffect.SameSourceOnly=yes\n\
-             [AttachEffectTypes]\n0=AE1\n1=AE2\n2=AE3\n\
-             [AE1]\n[AE2]\n[AE3]\n",
-        ));
-        layers.push(
-            RulesLayerKind::GameMode,
-            IniFile::from_str("[Gated]\nAttachEffect.RequiredGroups=other\n"),
-        );
-        let rules = RuleSet::from_rules_layers(&layers).unwrap();
-        let plain = rules.weapon("Plain").unwrap();
-        assert!(!plain.has_attach_effect_gates());
-        assert!(plain.attach_effect_required_types.is_empty());
-        assert!(plain.attach_effect_disallowed_types.is_empty());
-        assert!(plain.attach_effect_required_groups.is_empty());
-        assert!(plain.attach_effect_disallowed_groups.is_empty());
-        assert!(plain.attach_effect_required_min_counts.is_empty());
-        assert!(plain.attach_effect_required_max_counts.is_empty());
-        assert!(plain.attach_effect_disallowed_min_counts.is_empty());
-        assert!(plain.attach_effect_disallowed_max_counts.is_empty());
-        assert!(!plain.attach_effect_check_on_firer);
-        assert!(!plain.attach_effect_ignore_from_same_source);
-        // `AEAttachInfoTypeClass`'s `requireAll = !Any` defaults.
-        assert!(!plain.attach_effect_required_any);
-        assert!(plain.attach_effect_disallowed_any);
-        assert_eq!(
-            plain.attach_effect_required_houses,
-            crate::rules::phobos_shields::AffectedHouse::ALL
-        );
-        assert_eq!(
-            plain.attach_effect_disallowed_houses,
-            crate::rules::phobos_shields::AffectedHouse::ALL
-        );
-        assert!(!plain.attach_effect_same_source_only);
-
-        let gated = rules.weapon("Gated").unwrap();
-        assert!(gated.has_attach_effect_gates());
-        assert_eq!(gated.attach_effect_required_types, vec!["AE1", "AE2"]);
-        assert_eq!(gated.attach_effect_disallowed_types, vec!["AE3"]);
-        assert_eq!(
-            gated.attach_effect_required_groups,
-            vec!["other"],
-            "the later pass replaces the list"
-        );
-        assert_eq!(gated.attach_effect_disallowed_groups, vec!["bad"]);
-        assert_eq!(gated.attach_effect_required_min_counts, vec![2, 3]);
-        assert_eq!(gated.attach_effect_required_max_counts, vec![4]);
-        assert_eq!(gated.attach_effect_disallowed_min_counts, vec![1]);
-        assert_eq!(gated.attach_effect_disallowed_max_counts, vec![5, 6]);
-        assert!(gated.attach_effect_check_on_firer);
-        assert!(gated.attach_effect_ignore_from_same_source);
-        assert!(gated.attach_effect_required_any);
-        assert!(!gated.attach_effect_disallowed_any);
-        assert!(
-            gated
-                .attach_effect_required_houses
-                .contains(crate::rules::phobos_shields::AffectedHouse::ENEMIES)
-        );
-        assert!(
-            gated
-                .attach_effect_disallowed_houses
-                .contains(crate::rules::phobos_shields::AffectedHouse::ALLIES)
-        );
-        assert!(gated.attach_effect_same_source_only);
-    }
-
-    #[test]
-    fn test_parse_weapon() {
-        // Damage, Speed, Range, Projectile and Warhead come from the ordered
-        // Rules owner. A nonzero ROT keeps the ballistic postpass off
-        // ReadSpeed's value.
-        let rules = crate::rules::ruleset::RuleSet::from_ini(&IniFile::from_str(
-            "[VehicleTypes]\n0=MTNK\n[MTNK]\nPrimary=105mm\n\
-             [105mm]\nDamage=65\nROF=50\nRange=5.75\nSpeed=40\n\
-             Projectile=InvisibleLow\nWarhead=AP\n\
-             [InvisibleLow]\nROT=1\n",
-        ))
-        .unwrap();
-        let weapon = rules.weapon("105mm").unwrap();
-
-        assert_eq!(weapon.id, "105mm");
-        assert_eq!(weapon.damage, 65);
-        assert_eq!(weapon.range_leptons, 1472, "5.75 cells * 256");
-        assert_eq!(weapon.rof, 50);
-        assert_eq!(weapon.speed, 102);
-        assert_eq!(weapon.projectile, Some("InvisibleLow".to_string()));
-        assert_eq!(weapon.warhead, Some("AP".to_string()));
-    }
-
-    #[test]
-    fn test_weapon_defaults() {
-        let ini: IniFile = IniFile::from_str("[Empty]\nFixtureOnly=1\n");
-        let section: &IniSection = ini.section("Empty").unwrap();
-        let weapon: WeaponType = WeaponType::from_ini_section("Empty", section);
-
-        assert_eq!(weapon.damage, 0);
-        assert_eq!(weapon.range_leptons, 0);
-        assert_eq!(weapon.rof, 0);
-        assert_eq!(weapon.projectile, None);
-        assert_eq!(weapon.warhead, None);
-        // New fields should all default correctly
-        assert_eq!(weapon.ambient_damage, 0);
-        assert_eq!(weapon.laser_duration, 10);
-        assert_eq!(weapon.rad_level, 0);
-        assert!(!weapon.is_sonic);
-        assert!(!weapon.is_laser);
-        assert!(!weapon.is_electric_bolt);
-        assert!(!weapon.distributed_weapon_fire);
-        assert!(!weapon.disguise_fire_only);
-        assert!(weapon.anim.is_empty());
-        assert_eq!(weapon.laser_inner_color, [0, 0, 0]);
-        assert!(weapon.decloak_to_fire, "native omitted-key default is yes");
-    }
-
-    #[test]
-    fn assault_anim_keeps_current_on_empty_and_uses_the_native_factory() {
-        use crate::rules::native_processing::{RulesLayerKind, RulesLayerStack};
-        use crate::rules::ruleset::RuleSet;
-
-        let mut layers = RulesLayerStack::new(IniFile::from_str(
-            "[VehicleTypes]\n0=KEEP_MISSING\n1=KEEP_EMPTY\n2=CLEAR\n3=CREATE\n\
-             [KEEP_MISSING]\nPrimary=KeepMissing\n[KEEP_EMPTY]\nPrimary=KeepEmpty\n\
-             [CLEAR]\nPrimary=Clear\n[CREATE]\nPrimary=Create\n\
-             [KeepMissing]\nDamage=1\nAssaultAnim=UCFLASH\n\
-             [KeepEmpty]\nDamage=1\nAssaultAnim=UCFLASH\n\
-             [Clear]\nDamage=1\nAssaultAnim=UCFLASH\n\
-             [Create]\nDamage=1\nAssaultAnim=UCFLASH\n",
-        ));
-        layers.push(
-            RulesLayerKind::Scenario,
-            IniFile::from_str(
-                "[KEEP_MISSING]\nSecondary=KeepMissing\n\
-                 [KeepMissing]\nDamage=1\n\
-                 [KeepEmpty]\nAssaultAnim=\n\
-                 [Clear]\nAssaultAnim=none\n\
-                 [Create]\nAssaultAnim=LateAnim\n",
-            ),
-        );
-        let processed = layers.process().unwrap();
-        let rules = RuleSet::from_processed_rules(&processed).unwrap();
-
-        assert_eq!(
-            rules.weapon("KeepMissing").unwrap().assault_anim.as_deref(),
-            Some("UCFLASH"),
-            "a later missing key retains the current animation"
-        );
-        assert_eq!(
-            rules.weapon("KeepEmpty").unwrap().assault_anim.as_deref(),
-            Some("UCFLASH"),
-            "an empty ReadString result retains the current animation"
-        );
-        assert_eq!(rules.weapon("Clear").unwrap().assault_anim, None);
-        assert_eq!(
-            rules.weapon("Create").unwrap().assault_anim.as_deref(),
-            Some("LateAnim"),
-            "the native factory allocates an unknown nonempty name"
-        );
-    }
-
-    #[test]
-    fn weapon_fire_flags_keep_read_bool_defaults_across_rules_passes() {
-        use crate::rules::native_processing::{RulesLayerKind, RulesLayerStack};
-        use crate::rules::ruleset::RuleSet;
-
-        let mut layers = RulesLayerStack::new(IniFile::from_str(
-            "[VehicleTypes]\n0=UNIT\n[UNIT]\nPrimary=Probe\nSecondary=Defaults\n\
-             [Probe]\nDistributedWeaponFire=yes\nDisguiseFireOnly=yes\n\
-             [Defaults]\nDamage=1\n",
-        ));
-        layers.push(
-            RulesLayerKind::GameMode,
-            IniFile::from_str("[Probe]\nDistributedWeaponFire=on\nDisguiseFireOnly=no\n"),
-        );
-        layers.push(
-            RulesLayerKind::Scenario,
-            IniFile::from_str("[Probe]\nDisguiseFireOnly=on\n"),
-        );
-
-        let rules = RuleSet::from_rules_layers(&layers).unwrap();
-        let probe = rules.weapon("Probe").unwrap();
-        assert!(
-            probe.distributed_weapon_fire,
-            "invalid 'on' keeps the current true value"
-        );
-        assert!(
-            !probe.disguise_fire_only,
-            "valid no followed by invalid 'on' keeps the current false value"
-        );
-        let defaults = rules.weapon("Defaults").unwrap();
-        assert!(!defaults.distributed_weapon_fire);
-        assert!(!defaults.disguise_fire_only);
-    }
-
-    #[test]
-    #[ignore = "slow; CI runs it"]
-    fn weapon_fire_flags_retail_battle_defaults_and_map_overrides() {
-        let Some(stock) = crate::rules::retail_ini_fixture::retail_battle_rules() else {
-            return;
-        };
-        for id in ["105mm", "MirageGun", "MirageGunE"] {
-            let weapon = stock.rules.weapon(id).expect("stock WeaponType");
-            assert!(!weapon.distributed_weapon_fire, "{id}");
-            assert!(!weapon.disguise_fire_only, "{id}");
-        }
-
-        let patch = IniFile::from_str("[105mm]\nDistributedWeaponFire=yes\nDisguiseFireOnly=yes\n");
-        let Some(patched) =
-            crate::rules::retail_ini_fixture::retail_battle_rules_with_map_patch(&patch)
-        else {
-            return;
-        };
-        let weapon = patched.rules.weapon("105mm").unwrap();
-        assert!(weapon.distributed_weapon_fire);
-        assert!(weapon.disguise_fire_only);
-    }
 }

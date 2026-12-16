@@ -21,14 +21,14 @@ use crate::map::resolved_terrain::{
     TerrainTileAnimation,
 };
 use crate::rules::locomotor_type::SpeedType;
-use crate::rules::overlay_types::OverlayTypeRegistry;
+use crate::rules::overlay_types::{OverlayId, OverlayTypeRegistry};
 use crate::rules::rule_policy::AuthoredCratePolicy;
 use crate::rules::tiberium_type::TiberiumTypeRegistry;
 
 pub(crate) const NO_OVERLAY_IDENTITY: i32 = -1;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct FinalizedOverlayCell {
+pub struct FinalizedOverlayCell {
     identity: i32,
     state: u8,
 }
@@ -43,23 +43,23 @@ impl Default for FinalizedOverlayCell {
 }
 
 impl FinalizedOverlayCell {
-    pub(crate) const fn from_parts(identity: i32, state: u8) -> Self {
+    pub const fn from_parts(identity: i32, state: u8) -> Self {
         Self { identity, state }
     }
 
-    pub(crate) const fn identity(self) -> i32 {
+    pub const fn identity(self) -> i32 {
         self.identity
     }
 
-    pub(crate) const fn overlay_id(self) -> Option<u8> {
-        if self.identity >= 0 && self.identity < u8::MAX as i32 {
-            Some(self.identity as u8)
+    pub const fn overlay_id(self) -> Option<OverlayId> {
+        if self.identity >= 0 && self.identity < u16::MAX as i32 {
+            Some(self.identity as OverlayId)
         } else {
             None
         }
     }
 
-    pub(crate) const fn state(self) -> u8 {
+    pub const fn state(self) -> u8 {
         self.state
     }
 }
@@ -67,7 +67,7 @@ impl FinalizedOverlayCell {
 /// Consumed-once final identity/state/authored-wall-count authority.
 /// Deliberately not `Clone`.
 #[derive(Debug)]
-pub(crate) struct FinalizedOverlayPayload {
+pub struct FinalizedOverlayPayload {
     width: u16,
     height: u16,
     cells: Vec<FinalizedOverlayCell>,
@@ -75,7 +75,7 @@ pub(crate) struct FinalizedOverlayPayload {
 }
 
 impl FinalizedOverlayPayload {
-    pub(crate) fn into_parts(self) -> (u16, u16, Vec<FinalizedOverlayCell>, Vec<u8>) {
+    pub fn into_parts(self) -> (u16, u16, Vec<FinalizedOverlayCell>, Vec<u8>) {
         (
             self.width,
             self.height,
@@ -85,7 +85,7 @@ impl FinalizedOverlayPayload {
     }
 
     #[cfg(any(test, feature = "test-support"))]
-    pub(crate) fn from_cells_for_test(
+    pub fn from_cells_for_test(
         width: u16,
         height: u16,
         cells: Vec<(i32, u8)>,
@@ -106,12 +106,12 @@ impl FinalizedOverlayPayload {
     }
 }
 
-pub(crate) use crate::map::cell_index::NativeCellIdentity as NativeOverlayCellTarget;
+pub use crate::map::cell_index::NativeCellIdentity as NativeOverlayCellTarget;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct AuthoredOverlayCellRef {
-    pub(crate) target: NativeOverlayCellTarget,
-    pub(crate) coord: (i16, i16),
+pub struct AuthoredOverlayCellRef {
+    pub target: NativeOverlayCellTarget,
+    pub coord: (i16, i16),
 }
 
 /// The synchronous effects of the load-time wall cleanup in native execution
@@ -127,19 +127,19 @@ pub(crate) enum AuthoredWallEffect {
 /// These are deliberately independent of the rectangular storage dimensions
 /// of `ResolvedTerrainGrid`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct NativeOverlayMapShape {
+pub struct NativeOverlayMapShape {
     width: i32,
     height: i32,
 }
 
 impl NativeOverlayMapShape {
-    pub(crate) const fn new(width: i32, height: i32) -> Self {
+    pub const fn new(width: i32, height: i32) -> Self {
         Self { width, height }
     }
 
     /// `MapClass::In_Bounds @ 0x00568300` after the caller has narrowed both
     /// coordinate words to signed 16-bit values.
-    pub(crate) const fn admits(self, x: i16, y: i16) -> bool {
+    pub const fn admits(self, x: i16, y: i16) -> bool {
         crate::map::playfield::size_diamond_contains(self.width, self.height, (x, y))
     }
 
@@ -148,7 +148,7 @@ impl NativeOverlayMapShape {
     /// ([`SizeDiamond::allocated_cells`](crate::map::playfield::SizeDiamond::allocated_cells)),
     /// which on a Size one cell wide ends after (1, 1). Dimensions must fit
     /// the selected cell grid.
-    pub(crate) fn recalc_cells(self) -> Vec<(i16, i16)> {
+    pub fn recalc_cells(self) -> Vec<(i16, i16)> {
         if !(1..=crate::map::cell_index::MAX_CELL_SIDE as i32).contains(&self.width)
             || !(1..=crate::map::cell_index::MAX_CELL_SIDE as i32).contains(&self.height)
         {
@@ -166,7 +166,7 @@ impl NativeOverlayMapShape {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum MapLoadDirtyKind {
+pub enum MapLoadDirtyKind {
     BaseMarkTactical,
     WallTactical,
     WallRadar,
@@ -176,14 +176,14 @@ pub(crate) enum MapLoadDirtyKind {
 /// reader. The map layer retains all cell/geometry/order authority; this host
 /// owns only lifecycle, native identity, RNG continuation, animation, dirty,
 /// and zone side effects.
-pub(crate) trait AuthoredOverlayLoadHost {
+pub trait AuthoredOverlayLoadHost {
     type Handle: Copy;
     type Error;
     type CellAnim;
 
     fn try_construct_overlay(
         &mut self,
-        overlay_id: u8,
+        overlay_id: OverlayId,
         cell: (u16, u16),
     ) -> Result<Option<Self::Handle>, Self::Error>;
 
@@ -252,15 +252,15 @@ pub enum AuthoredOverlayFinalizeError<E> {
         height: i32,
     },
     MalformedOverlayType {
-        overlay_id: u8,
+        overlay_id: OverlayId,
     },
     ConstructedUnallocatedAnchor {
-        overlay_id: u8,
+        overlay_id: OverlayId,
         cell: (u16, u16),
     },
     /// `Is_Clear_To_Build` refused a wall while ScenarioInit was raised.
     WallRefused {
-        overlay_id: u8,
+        overlay_id: OverlayId,
         cell: (u16, u16),
     },
     /// Mark reached a callback the load host does not provide; each one is
@@ -273,7 +273,7 @@ pub enum AuthoredOverlayFinalizeError<E> {
         identity: i32,
     },
     RecalcMissingOverlayType {
-        overlay_id: u8,
+        overlay_id: OverlayId,
     },
     RecalcCellIndexOutOfBounds {
         index: usize,
@@ -370,7 +370,7 @@ impl<H: AuthoredOverlayLoadHost> LoadCellRecalcEffects for TerrainAnimHostAdapte
 /// through the same Simulation-owned effect host used by the first sweep.
 /// The caller owns anti-diagonal traversal, the immediately preceding latch
 /// clear, and committing the returned identity/state into its live grid.
-pub(crate) fn recalc_final_authored_overlay_cell<H: AuthoredOverlayLoadHost>(
+pub fn recalc_final_authored_overlay_cell<H: AuthoredOverlayLoadHost>(
     terrain: &mut ResolvedTerrainGrid,
     recalc: &mut LoadCellRecalcState<'_>,
     index: usize,
@@ -454,27 +454,27 @@ impl<'load, 'resources> LoadRecalcOwner<'load, 'resources> {
     }
 }
 
-pub(crate) struct AuthoredOverlayFinalizer<'load, 'resources, H> {
+pub struct AuthoredOverlayFinalizer<'load, 'resources, H> {
     terrain: &'load mut ResolvedTerrainGrid,
     recalc: LoadRecalcOwner<'load, 'resources>,
     cells: LiveOverlayCells,
     shape: NativeOverlayMapShape,
     overlay_types: &'resources OverlayTypeRegistry,
     tiberium_types: &'resources TiberiumTypeRegistry,
-    overlay_shp_ids: &'resources BTreeSet<u8>,
+    overlay_shp_ids: &'resources BTreeSet<OverlayId>,
     signed_new_ini_format: i32,
     authored_crate_policy: AuthoredCratePolicy,
     host: &'load mut H,
 }
 
 impl<'load, 'resources, H: AuthoredOverlayLoadHost> AuthoredOverlayFinalizer<'load, 'resources, H> {
-    pub(crate) fn with_recalc(
+    pub fn with_recalc(
         terrain: &'load mut ResolvedTerrainGrid,
         recalc: &'load mut LoadCellRecalcState<'resources>,
         shape: NativeOverlayMapShape,
         overlay_types: &'resources OverlayTypeRegistry,
         tiberium_types: &'resources TiberiumTypeRegistry,
-        overlay_shp_ids: &'resources BTreeSet<u8>,
+        overlay_shp_ids: &'resources BTreeSet<OverlayId>,
         signed_new_ini_format: i32,
         authored_crate_policy: AuthoredCratePolicy,
         host: &'load mut H,
@@ -495,12 +495,12 @@ impl<'load, 'resources, H: AuthoredOverlayLoadHost> AuthoredOverlayFinalizer<'lo
     }
 
     #[cfg(any(test, feature = "test-support"))]
-    pub(crate) fn new(
+    pub fn new(
         terrain: &'load mut ResolvedTerrainGrid,
         shape: NativeOverlayMapShape,
         overlay_types: &'resources OverlayTypeRegistry,
         tiberium_types: &'resources TiberiumTypeRegistry,
-        overlay_shp_ids: &'resources BTreeSet<u8>,
+        overlay_shp_ids: &'resources BTreeSet<OverlayId>,
         signed_new_ini_format: i32,
         authored_crate_policy: AuthoredCratePolicy,
         host: &'load mut H,
@@ -521,7 +521,7 @@ impl<'load, 'resources, H: AuthoredOverlayLoadHost> AuthoredOverlayFinalizer<'lo
         }
     }
 
-    pub(crate) fn run(
+    pub fn run(
         mut self,
         packs: AuthoredOverlayPackReceipt,
     ) -> Result<FinalizedOverlayPayload, AuthoredOverlayFinalizeError<H::Error>> {
@@ -541,12 +541,13 @@ impl<'load, 'resources, H: AuthoredOverlayLoadHost> AuthoredOverlayFinalizer<'lo
                 crate::map::cell_index::CellGrid::for_map_size(self.shape.width, self.shape.height)
                     .side();
             let bridge_decks = self.authored_high_bridge_decks(&identity, side);
+            let no_overlay = identity.no_overlay_id();
             for y in 0..side {
                 for x in 0..side {
-                    let Some(overlay_id) = identity.read_byte(x, y) else {
+                    let Some(overlay_id) = identity.read_id(x, y) else {
                         continue;
                     };
-                    if overlay_id == u8::MAX {
+                    if overlay_id == no_overlay {
                         continue;
                     }
                     self.run_identity_row(x, y, overlay_id, bridge_decks.get(&(x, y)).copied())?;
@@ -598,7 +599,7 @@ impl<'load, 'resources, H: AuthoredOverlayLoadHost> AuthoredOverlayFinalizer<'lo
         let anchors = (0..side)
             .flat_map(|y| (0..side).map(move |x| (x, y)))
             .filter_map(|(x, y)| {
-                let id = identity.read_byte(x, y)?;
+                let id = identity.read_id(x, y)?;
                 let stamp = high_bridge_stamp_for_overlay(id)?;
                 let flags = self.overlay_types.flags(id)?;
                 (self.overlay_shp_ids.contains(&id) || flags.cell_anim.is_some())
@@ -614,7 +615,7 @@ impl<'load, 'resources, H: AuthoredOverlayLoadHost> AuthoredOverlayFinalizer<'lo
         &mut self,
         x: u16,
         y: u16,
-        overlay_id: u8,
+        overlay_id: OverlayId,
         span_deck: Option<i16>,
     ) -> Result<(), AuthoredOverlayFinalizeError<H::Error>> {
         // gamemd-derived: ReadMapOverlayPacks row corridor @
@@ -784,7 +785,7 @@ impl<H: AuthoredOverlayLoadHost> OverlayMarkHost for FinalizerMarkHost<'_, '_, H
     fn write_identity(
         &mut self,
         cell: NativeOverlayCellTarget,
-        overlay_id: u8,
+        overlay_id: OverlayId,
     ) -> Result<(), Self::Error> {
         self.cells.write_identity(cell, i32::from(overlay_id));
         Ok(())
@@ -928,7 +929,7 @@ impl<H: AuthoredOverlayLoadHost> OverlayMarkHost for FinalizerMarkHost<'_, '_, H
 /// Mutable, load-local native overlay cell surface. It cannot escape except by
 /// moving its real-cell values into `FinalizedOverlayPayload`.
 #[derive(Debug)]
-pub(crate) struct LiveOverlayCells {
+pub struct LiveOverlayCells {
     width: u16,
     height: u16,
     native_allocated: Option<Vec<bool>>,
@@ -955,7 +956,7 @@ impl LiveOverlayCells {
 
     /// `MapClass::Get_CellClass` narrows both operands to signed words before
     /// sign-extending `y * 512 + x`. A true miss stamps only dummy coordinates.
-    pub(crate) fn target(&self, x: i16, y: i16) -> NativeOverlayCellTarget {
+    pub fn target(&self, x: i16, y: i16) -> NativeOverlayCellTarget {
         let grid = crate::map::cell_index::CellGrid::for_extent(self.width, self.height);
         let real = grid
             .canonical_coord(i32::from(x), i32::from(y))
@@ -979,7 +980,7 @@ impl LiveOverlayCells {
         NativeOverlayCellTarget::Dummy
     }
 
-    pub(crate) fn read(&self, target: NativeOverlayCellTarget) -> FinalizedOverlayCell {
+    pub fn read(&self, target: NativeOverlayCellTarget) -> FinalizedOverlayCell {
         match target {
             NativeOverlayCellTarget::Real(index) => self.cells[index],
             NativeOverlayCellTarget::Dummy => {
@@ -989,7 +990,7 @@ impl LiveOverlayCells {
         }
     }
 
-    pub(crate) fn write_identity(&mut self, target: NativeOverlayCellTarget, identity: i32) {
+    pub fn write_identity(&mut self, target: NativeOverlayCellTarget, identity: i32) {
         match target {
             NativeOverlayCellTarget::Real(index) => self.cells[index].identity = identity,
             NativeOverlayCellTarget::Dummy => {
@@ -998,14 +999,14 @@ impl LiveOverlayCells {
         }
     }
 
-    pub(crate) fn write_state(&mut self, target: NativeOverlayCellTarget, state: u8) {
+    pub fn write_state(&mut self, target: NativeOverlayCellTarget, state: u8) {
         match target {
             NativeOverlayCellTarget::Real(index) => self.cells[index].state = state,
             NativeOverlayCellTarget::Dummy => self.shared_dummy.write_overlay_state(state),
         }
     }
 
-    pub(crate) fn write(&mut self, target: NativeOverlayCellTarget, identity: i32, state: u8) {
+    pub fn write(&mut self, target: NativeOverlayCellTarget, identity: i32, state: u8) {
         match target {
             NativeOverlayCellTarget::Real(index) => {
                 self.cells[index] = FinalizedOverlayCell { identity, state };
@@ -1131,7 +1132,7 @@ impl LiveOverlayCells {
         Ok(())
     }
 
-    pub(crate) fn finish(self) -> FinalizedOverlayPayload {
+    pub fn finish(self) -> FinalizedOverlayPayload {
         FinalizedOverlayPayload {
             width: self.width,
             height: self.height,
@@ -1141,7 +1142,7 @@ impl LiveOverlayCells {
     }
 
     #[cfg(any(test, feature = "test-support"))]
-    pub(crate) fn real_cell(&self, index: usize) -> FinalizedOverlayCell {
+    pub fn real_cell(&self, index: usize) -> FinalizedOverlayCell {
         self.cells[index]
     }
 }
@@ -1223,7 +1224,7 @@ mod tests {
         tiberium_types: &TiberiumTypeRegistry,
         host: &mut LoadHost,
         coord: (i16, i16),
-        overlay_id: u8,
+        overlay_id: OverlayId,
     ) -> Result<OverlayMarkOutcome, AuthoredOverlayFinalizeError<Infallible>> {
         let mut recalc = LoadCellRecalcState::synthetic(overlay_types, terrain.cells().len());
         let request = OverlayMarkRequest {
@@ -1256,7 +1257,7 @@ mod tests {
 
     #[derive(Debug, Clone, PartialEq, Eq)]
     enum LoadEvent {
-        Construct(u8, (u16, u16), u32),
+        Construct(OverlayId, (u16, u16), u32),
         Begin(u32, AuthoredOverlayCellRef),
         Dirty(MapLoadDirtyKind, AuthoredOverlayCellRef),
         Scenario(u32),
@@ -1287,7 +1288,7 @@ mod tests {
 
         fn try_construct_overlay(
             &mut self,
-            overlay_id: u8,
+            overlay_id: OverlayId,
             cell: (u16, u16),
         ) -> Result<Option<Self::Handle>, Self::Error> {
             if self.null_allocations.contains(&cell) {
@@ -1446,9 +1447,14 @@ mod tests {
         let shape = NativeOverlayMapShape::new(6, 6);
         let registry = registry_with_count(0xEF);
         let tiberium_types = TiberiumTypeRegistry::default();
-        let shp_ids = BTreeSet::from([0x18, 0x19, 0xED, 0xEE]);
+        let shp_ids = BTreeSet::from([
+            OverlayId::from(0x18u8),
+            OverlayId::from(0x19u8),
+            OverlayId::from(0xEDu8),
+            OverlayId::from(0xEEu8),
+        ]);
 
-        for (earlier_dir6, later_dir0, y) in [(0x19, 0x18, 5u16), (0xEE, 0xED, 6)] {
+        for (earlier_dir6, later_dir0, y) in [(0x19u8, 0x18u8, 5u16), (0xEEu8, 0xEDu8, 6u16)] {
             let mut terrain = flat_terrain(16, 16);
             let packs = raw_packs(&[(6, y, earlier_dir6), (7, y, later_dir0)], &[]);
             let mut host = LoadHost::default();
@@ -1476,7 +1482,7 @@ mod tests {
                 .find_map(|event| match event {
                     LoadEvent::Recalc(cell, value)
                         if cell.coord == (7, y as i16)
-                            && value.overlay_id() == Some(later_dir0) =>
+                            && value.overlay_id() == Some(OverlayId::from(later_dir0)) =>
                     {
                         Some(*value)
                     }
@@ -1487,7 +1493,10 @@ mod tests {
 
             let (_, _, cells, _) = payload.into_parts();
             let anchor_index = usize::from(y) * 16 + 7;
-            assert_eq!(cells[anchor_index].overlay_id(), Some(later_dir0));
+            assert_eq!(
+                cells[anchor_index].overlay_id(),
+                Some(OverlayId::from(later_dir0))
+            );
             assert_eq!(cells[anchor_index].state(), 9);
         }
     }

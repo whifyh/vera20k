@@ -246,7 +246,7 @@ pub(super) fn restore_object_references(
             .building_art
             .anim_slots()
             .iter()
-            .chain(entity.damage_fires.anim_ids().iter())
+            .chain(entity.damage_fires().anim_ids().iter())
             .enumerate()
         {
             let Some(anim_id) = *anim_id else { continue };
@@ -313,7 +313,7 @@ pub(super) fn restore_object_references(
             }
         }
         if let Some(anim_id) = entity
-            .parasite
+            .parasite()
             .class()
             .and_then(|class| class.grapple_anim())
         {
@@ -501,7 +501,7 @@ pub(super) fn restore_object_references(
             )?;
         }
 
-        if let Some(TargetKind::Entity(target_id)) = entity.attack_target.target() {
+        if let Some(TargetKind::Entity(target_id)) = sim.substrate.entities.attack_target_of(entity_id) {
             require_object_reference(
                 &entity_ids,
                 sim.terrain_objects.objects(),
@@ -579,7 +579,7 @@ pub(super) fn restore_object_references(
                 controller_id,
             )?;
         }
-        for target_id in entity.temporal.references() {
+        for target_id in entity.temporal().references() {
             require_resolved_reference(
                 entity_ids.contains(&target_id),
                 "EntityStore",
@@ -621,7 +621,7 @@ pub(super) fn restore_object_references(
                 master_id,
             )?;
         }
-        if let Some(manager) = entity.slave_manager() {
+        if let Some(manager) = sim.substrate.slave_managers.get(entity.stable_id()) {
             for slave_id in manager.slaves() {
                 require_resolved_reference(
                     entity_ids.contains(&slave_id),

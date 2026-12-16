@@ -141,6 +141,33 @@ impl Default for JumpjetParams {
     }
 }
 
+/// Phobos `[JumpjetControls]` defaults and the extension flags that inherit
+/// from that section. This is the TechnoType constructor's starting block
+/// after Phobos re-enables the obsolete section.
+#[derive(Debug, Clone)]
+pub struct JumpjetDefaults {
+    /// The seven stock `[JumpjetControls]` values plus Phobos' `Crash` and
+    /// `NoWobbles`.
+    pub params: JumpjetParams,
+    /// `[JumpjetControls] RotateOnCrash=`, default true.
+    pub rotate_on_crash: bool,
+    /// `[JumpjetControls] AllowLayerDeviation=`, default true.
+    pub allow_layer_deviation: bool,
+    /// `[General] JumpjetClimbIgnoreBuilding=`, default false.
+    pub climb_ignore_building: bool,
+}
+
+impl Default for JumpjetDefaults {
+    fn default() -> Self {
+        Self {
+            params: JumpjetParams::default(),
+            rotate_on_crash: true,
+            allow_layer_deviation: true,
+            climb_ignore_building: false,
+        }
+    }
+}
+
 impl JumpjetParams {
     /// Parse the nine jumpjet parameters from a rules.ini section.
     ///
@@ -148,7 +175,14 @@ impl JumpjetParams {
     /// one unconditional read per key over the constructor seed. Called for
     /// every section, jumpjet or not, exactly as the native run is.
     pub fn from_ini_section(section: &IniSection) -> Self {
-        let ctor = Self::default();
+        Self::from_ini_section_with_defaults(section, &JumpjetParams::default())
+    }
+
+    /// Phobos: `TechnoTypeClass::ReadINI` over `[JumpjetControls]` values
+    /// instead of the constructor seeds, so an absent per-type key inherits
+    /// the section's default.
+    pub fn from_ini_section_with_defaults(section: &IniSection, defaults: &JumpjetParams) -> Self {
+        let ctor = defaults.clone();
         Self {
             // `0x007150AF PUSH 0x8436D0` -> `0x007150C3 MOV [EBP+0xD70],EAX`.
             // Stock spells this `JumpJetTurnRate=`, which gamemd cannot see, so
@@ -157,7 +191,9 @@ impl JumpjetParams {
             // `0x007150D0 PUSH 0x8436C0` -> `0x007150E4 MOV [EBP+0xD74],EAX`:
             // ReadInt, so a fractional `JumpjetSpeed=16.5` reads as 16.
             // Saturating: SimFixed holds +-32767, ReadInt the full i32.
-            speed: SimFixed::saturating_from_num(section.read_int("JumpjetSpeed", CTOR_SPEED)),
+            speed: SimFixed::saturating_from_num(
+                section.read_int("JumpjetSpeed", ctor.speed.to_num::<i32>()),
+            ),
             // `0x007150F8 PUSH 0x8436B0` -> `0x0071510A FSTP [EBP+0xD78]`.
             climb: section.read_float("JumpjetClimb", ctor.climb),
             // `0x0071511E PUSH 0x8436A0` -> `0x00715130 FSTP [EBP+0xD7C]`.
@@ -182,7 +218,7 @@ impl JumpjetParams {
 /// inherits the target TechnoType's [`JumpjetParams`] value. Read for every
 /// warhead; only an `IsLocomotor=` shot whose installed locomotor is Jumpjet
 /// applies them.
-#[derive(Debug, Clone, Copy, Default, PartialEq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct JumpjetOverride {
     pub turn_rate: Option<i32>,
     pub speed: Option<i32>,
@@ -196,28 +232,41 @@ pub struct JumpjetOverride {
 }
 
 impl JumpjetOverride {
-    /// Phobos `WarheadTypeExt::LoadFromINIFile` (`Body.cpp:327..335`), in
+    /// Phobos `WarheadTypeExt::LoadFromINIFile` (`Body.cpp:355..363`), in
     /// native read order. `Nullable<int>` uses `ReadInteger`, `Nullable<float>`
     /// uses `read<float>` over `Parser<double>` (binary32 result), and
     /// `Nullable<bool>` uses `ReadBool`.
-    #[cfg(feature = "phobos")]
     pub fn from_section(section: &IniSection) -> Self {
-        let read_f32 = |key: &str, current: Option<f32>| {
-            section
-                .read_phobos_nullable_double(key, current.map(f64::from))
-                .map(|value| value as f32)
-        };
-        Self {
-            turn_rate: section.read_phobos_nullable_int("JumpjetTurnRate", None),
-            speed: section.read_phobos_nullable_int("JumpjetSpeed", None),
-            climb: read_f32("JumpjetClimb", None),
-            crash: read_f32("JumpjetCrash", None),
-            height: section.read_phobos_nullable_int("JumpjetHeight", None),
-            accel: read_f32("JumpjetAccel", None),
-            wobbles: read_f32("JumpjetWobbles", None),
-            no_wobbles: section.read_phobos_nullable_bool("JumpjetNoWobbles", None),
-            deviation: section.read_phobos_nullable_int("JumpjetDeviation", None),
-        }
+        Self::from_section_with_previous(section, Self::default())
+    }
+
+    /// Advance this type's retained Phobos `Jumpjet*` reads by one Rules pass.
+    /// Absent and rejected tokens keep the previous pass's live value;
+    /// `<default>`/`none` clears it to inherit the target type's block.
+    pub fn read_pass(&mut self, section: &IniSection) {
+        *self = Self::from_section_with_previous(section, *self);
+    }
+
+    fn from_section_with_previous(section: &IniSection, current: Self) -> Self {
+        crate::rules::phobos_switch::phobos_read(|| {
+            let read_f32 = |key: &str, previous: Option<f32>| {
+                section
+                    .read_phobos_nullable_double(key, previous.map(f64::from))
+                    .map(|value| value as f32)
+            };
+            Self {
+                turn_rate: section.read_phobos_nullable_int("JumpjetTurnRate", current.turn_rate),
+                speed: section.read_phobos_nullable_int("JumpjetSpeed", current.speed),
+                climb: read_f32("JumpjetClimb", current.climb),
+                crash: read_f32("JumpjetCrash", current.crash),
+                height: section.read_phobos_nullable_int("JumpjetHeight", current.height),
+                accel: read_f32("JumpjetAccel", current.accel),
+                wobbles: read_f32("JumpjetWobbles", current.wobbles),
+                no_wobbles: section
+                    .read_phobos_nullable_bool("JumpjetNoWobbles", current.no_wobbles),
+                deviation: section.read_phobos_nullable_int("JumpjetDeviation", current.deviation),
+            }
+        })
     }
 
     /// Copy each present key over the target type's block. `JumpjetHeight`
@@ -317,7 +366,85 @@ mod tests {
         assert_eq!(params.height, 750);
     }
 
-    #[cfg(feature = "phobos")]
+    #[test]
+    fn jumpjet_defaults_seed_absent_type_keys() {
+        let ini = IniFile::from_str("[ZEP]\nJumpjetHeight=750\n");
+        let defaults = JumpjetParams {
+            turn_rate: 8,
+            speed: SimFixed::from_num(20),
+            climb: 9.0,
+            crash: 6.0,
+            height: 700,
+            accel: 3.0,
+            wobbles: 0.4,
+            deviation: 60,
+            no_wobbles: true,
+        };
+        let params =
+            JumpjetParams::from_ini_section_with_defaults(ini.section("ZEP").unwrap(), &defaults);
+
+        assert_eq!(params.turn_rate, 8);
+        assert_eq!(params.speed, SimFixed::from_num(20));
+        assert_eq!(params.climb, 9.0);
+        assert_eq!(params.crash, 6.0);
+        assert_eq!(params.height, 750, "the section overrides the default");
+        assert_eq!(params.accel, 3.0);
+        assert_eq!(params.wobbles, 0.4);
+        assert_eq!(params.deviation, 60);
+        assert!(params.no_wobbles);
+    }
+
+    #[test]
+    fn jumpjet_controls_seed_the_global_defaults() {
+        use crate::rules::ruleset::general::GeneralRules;
+
+        let general = GeneralRules::from_ini(&IniFile::from_str(
+            "[General]\nPhobos=yes\n\
+             [JumpjetControls]\nSpeed=20\nClimb=9\nCrash=6\nNoWobbles=yes\n\
+             RotateOnCrash=no\nAllowLayerDeviation=no\n",
+        ));
+        assert_eq!(
+            general.jumpjet_defaults.params.speed,
+            SimFixed::from_num(20)
+        );
+        assert_eq!(general.jumpjet_defaults.params.climb, 9.0);
+        assert_eq!(general.jumpjet_defaults.params.crash, 6.0);
+        assert!(general.jumpjet_defaults.params.no_wobbles);
+        assert!(!general.jumpjet_defaults.rotate_on_crash);
+        assert!(!general.jumpjet_defaults.allow_layer_deviation);
+    }
+
+    #[test]
+    fn jumpjet_type_flags_inherit_the_section_defaults() {
+        use crate::rules::object_type::{ObjectCategory, ObjectType};
+
+        let ini = IniFile::from_str(
+            "[ZEP]\nStrength=100\nJumpJet=yes\nCrashROT=256\nNoTurret.TrackTarget=yes\n",
+        );
+        let mut defaults = JumpjetDefaults::default();
+        defaults.params.speed = SimFixed::from_num(20);
+        defaults.rotate_on_crash = false;
+        defaults.allow_layer_deviation = false;
+        defaults.climb_ignore_building = true;
+        let object = ObjectType::from_ini_section_with_defaults(
+            "ZEP",
+            ini.section("ZEP").unwrap(),
+            ObjectCategory::Vehicle,
+            &defaults,
+        );
+        assert_eq!(object.jumpjet_params.speed, SimFixed::from_num(20));
+        assert_eq!(
+            object.jumpjet_params_stock.speed,
+            SimFixed::from_num(14),
+            "the stock block keeps the constructor seed"
+        );
+        assert!(!object.jumpjet_rotate_on_crash);
+        assert!(!object.jumpjet_allow_layer_deviation);
+        assert!(object.jumpjet_climb_ignore_building);
+        assert_eq!(object.jumpjet_crash_rot, 256);
+        assert_eq!(object.no_turret_track_target, Some(true));
+    }
+
     #[test]
     fn warhead_jumpjet_overrides_read() {
         let ini = IniFile::from_str(

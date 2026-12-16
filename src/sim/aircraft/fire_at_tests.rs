@@ -150,8 +150,219 @@ fn fire_at_matches_the_original() {
             shroud_calls: 0,
             calls: Vec::new(),
         };
-        fire_at(&mut host);
+        fire_at(&mut host, None);
         assert_eq!(json!(host.calls), row["calls"], "{name}");
         assert_eq!(bits(host.velocity), row["velocity"], "{name}");
     }
+}
+
+/// Two clients, the second a Wasm module seat's map: each shroud probe
+/// stamps the Dummy off the map, as `NativeCellQuery::lookup` does, and
+/// nothing is shrouded, so every probe runs.
+struct SeatProbes {
+    dummy: crate::map::resolved_terrain::SharedCellDummy,
+    player: InternedId,
+    seat: InternedId,
+    probes: Vec<(InternedId, ProjectileCoord)>,
+    /// Each GetCoords of the target finds it one cell further on.
+    target_calls: i32,
+}
+
+impl FireAtHost for SeatProbes {
+    fn carries_passenger(&mut self) -> bool {
+        false
+    }
+    fn drop_payload(&mut self) {}
+    fn techno_fire_at(&mut self) -> Option<AircraftShot> {
+        let zero = NativeF64Bits::from_bits(0);
+        Some(AircraftShot::new(
+            2,
+            ProjectileVelocity::from_native([zero; 3]),
+        ))
+    }
+    fn apparent_speed(&mut self) -> i32 {
+        0
+    }
+    fn facing(&mut self) -> u16 {
+        0
+    }
+    fn coords(&mut self) -> ProjectileCoord {
+        ProjectileCoord::new(0, 0, 0)
+    }
+    fn target_coords(&mut self) -> ProjectileCoord {
+        self.target_calls += 1;
+        ProjectileCoord::new(0x10000 + 0x100 * self.target_calls, 0x10000, 0)
+    }
+    fn weapon0_speed(&mut self) -> i32 {
+        0
+    }
+    fn set_velocity(&mut self, _velocity: ProjectileVelocity) {}
+    fn player_clients(&mut self) -> HumanPlayerClients {
+        HumanPlayerClients::All([self.player, self.seat].into())
+    }
+    fn location(&mut self) -> ProjectileCoord {
+        ProjectileCoord::new(0x8000, 0x8000, 0)
+    }
+    fn is_shrouded(&mut self, client: InternedId, point: ProjectileCoord) -> bool {
+        self.dummy.stamp_coord(point.x / 256, point.y / 256);
+        self.probes.push((client, point));
+        false
+    }
+    fn reveal_area(&mut self, _client: InternedId, _final_pass: bool) {}
+    fn seat_map_walk(
+        &mut self,
+        client: InternedId,
+    ) -> Option<crate::map::resolved_terrain::DetachedRun> {
+        (client == self.seat).then(|| self.dummy.detach())
+    }
+    fn destroy_after_firing(&mut self) -> bool {
+        false
+    }
+    fn uninit(&mut self) {}
+}
+
+/// A seat's map is a client of its own house's shots (`Own(seat)`), but its
+/// shroud probes stamp a copy of the Dummy private to its walk
+/// (`FireAtHost::seat_map_walk`): the shared Dummy keeps the player's last
+/// probe, its target, where it would stand without the seat.
+#[test]
+fn a_seat_client_leaves_the_dummy_where_the_player_left_it() {
+    let mut interner = crate::sim::intern::StringInterner::new();
+    let mut host = SeatProbes {
+        dummy: crate::map::resolved_terrain::SharedCellDummy::fresh(),
+        player: interner.intern("Player"),
+        seat: interner.intern("Seat"),
+        probes: Vec::new(),
+        target_calls: 0,
+    };
+    fire_at(&mut host, None);
+    let per_client = SHROUD_PROBES.len() + 1;
+    assert_eq!(host.probes.len(), 2 * per_client);
+    assert!(
+        host.probes[per_client..]
+            .iter()
+            .all(|&(client, _)| client == host.seat)
+    );
+    let [player_target, seat_target] = [per_client - 1, 2 * per_client - 1].map(|i| {
+        let (_, point) = host.probes[i];
+        (point.x / 256, point.y / 256)
+    });
+    assert_ne!(player_target, seat_target);
+    assert_eq!(host.dummy.snapshot().coord, player_target);
+}
+
+/// Phobos `AircraftClass_Fire_KickOutPassengers @ 0x00415EEE`: a weapon that
+/// keeps its passengers does not take Fire_At's passenger branch and fires.
+#[test]
+fn passenger_kickout_switch_lets_the_shoot_run() {
+    struct Host {
+        passenger: bool,
+        kick: bool,
+        calls: Vec<&'static str>,
+        seen_weapon_index: Option<Option<i32>>,
+    }
+
+    impl FireAtHost for Host {
+        fn carries_passenger(&mut self) -> bool {
+            self.calls.push("carries");
+            self.passenger
+        }
+
+        fn kicks_out_passengers(&mut self, weapon_index: Option<i32>) -> bool {
+            self.seen_weapon_index = Some(weapon_index);
+            self.calls.push("kick");
+            self.kick
+        }
+
+        fn drop_payload(&mut self) {
+            self.calls.push("drop");
+        }
+
+        fn techno_fire_at(&mut self) -> Option<AircraftShot> {
+            self.calls.push("fire");
+            None
+        }
+
+        fn apparent_speed(&mut self) -> i32 {
+            unreachable!()
+        }
+
+        fn facing(&mut self) -> u16 {
+            unreachable!()
+        }
+
+        fn coords(&mut self) -> ProjectileCoord {
+            unreachable!()
+        }
+
+        fn target_coords(&mut self) -> ProjectileCoord {
+            unreachable!()
+        }
+
+        fn weapon0_speed(&mut self) -> i32 {
+            unreachable!()
+        }
+
+        fn set_velocity(&mut self, _velocity: ProjectileVelocity) {
+            unreachable!()
+        }
+
+        fn player_clients(&mut self) -> HumanPlayerClients {
+            HumanPlayerClients::None
+        }
+
+        fn location(&mut self) -> ProjectileCoord {
+            unreachable!()
+        }
+
+        fn is_shrouded(&mut self, _client: InternedId, _point: ProjectileCoord) -> bool {
+            unreachable!()
+        }
+
+        fn reveal_area(&mut self, _client: InternedId, _final_pass: bool) {
+            unreachable!()
+        }
+
+        fn destroy_after_firing(&mut self) -> bool {
+            false
+        }
+
+        fn uninit(&mut self) {
+            unreachable!()
+        }
+    }
+
+    let mut stock = Host {
+        passenger: true,
+        kick: true,
+        calls: Vec::new(),
+        seen_weapon_index: None,
+    };
+    fire_at(&mut stock, None);
+    assert_eq!(stock.calls, ["carries", "kick", "drop"]);
+    assert_eq!(stock.seen_weapon_index, Some(None));
+
+    let mut held = Host {
+        passenger: true,
+        kick: false,
+        calls: Vec::new(),
+        seen_weapon_index: None,
+    };
+    fire_at(&mut held, Some(1));
+    assert_eq!(held.calls, ["carries", "kick", "fire"]);
+    assert_eq!(
+        held.seen_weapon_index,
+        Some(Some(1)),
+        "the hook reads the shot's own SelectWeapon index"
+    );
+
+    let mut empty = Host {
+        passenger: false,
+        kick: false,
+        calls: Vec::new(),
+        seen_weapon_index: None,
+    };
+    fire_at(&mut empty, None);
+    assert_eq!(empty.calls, ["carries", "fire"]);
+    assert_eq!(empty.seen_weapon_index, None);
 }

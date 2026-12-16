@@ -167,14 +167,14 @@ pub enum TriggerEffect {
 /// Resolve once while Read6DD5B0 executes; later constructors cannot change the
 /// meaning of a short index or make a missing reference spring a new instance.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
-enum DefinitionReference {
+pub enum DefinitionReference {
     Team(usize),
     Trigger(usize),
     Tag(usize),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub(crate) struct RuntimeAction {
+pub struct RuntimeAction {
     entry: ActionEntry,
     reference: Option<DefinitionReference>,
     /// Original Read6DD5B0 materializes +90 once, including Vox753250.
@@ -187,6 +187,27 @@ pub(crate) struct RuntimeAction {
 }
 
 impl RuntimeAction {
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn entry_for_test(&self) -> &ActionEntry {
+        &self.entry
+    }
+
+    /// Sets the authored entry's waypoint.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn set_waypoint_index_for_test(&mut self, waypoint: Option<u32>) {
+        self.entry.waypoint_index = waypoint;
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn reference_for_test(&self) -> Option<DefinitionReference> {
+        self.reference
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn value_for_test(&self) -> Option<i32> {
+        self.value
+    }
+
     fn playback_operand(&self) -> bool {
         let kind = self.entry.kind;
         match self.entry.params.first().map_or(0, |value| crt_atoi(value)) {
@@ -250,9 +271,21 @@ impl Hash for RuntimeAction {
 /// condition; this Type-owned node retains the actual entering House across
 /// live instances, Reset726400 and Enable. EventRegister7264C0 forwards it.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
-struct RuntimeEvent {
+pub struct RuntimeEvent {
     condition: EventCondition,
     retained_house: Option<crate::sim::intern::InternedId>,
+}
+
+impl RuntimeEvent {
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn condition_for_test(&self) -> &EventCondition {
+        &self.condition
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn retained_house_for_test(&self) -> Option<crate::sim::intern::InternedId> {
+        self.retained_house
+    }
 }
 impl From<EventCondition> for RuntimeEvent {
     fn from(condition: EventCondition) -> Self {
@@ -264,7 +297,7 @@ impl From<EventCondition> for RuntimeEvent {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
-struct TriggerType {
+pub struct TriggerType {
     id: String,
     owner: Option<String>,
     linked: Option<usize>,
@@ -278,6 +311,21 @@ struct TriggerType {
 }
 
 impl TriggerType {
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn id_for_test(&self) -> &str {
+        &self.id
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn events_for_test(&self) -> &[RuntimeEvent] {
+        &self.events
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn actions_for_test(&self) -> &[RuntimeAction] {
+        &self.actions
+    }
+
     // Constructor726C80, not a header manufactured from retail defaults.
     fn new(id: String) -> Self {
         Self {
@@ -301,7 +349,7 @@ impl TriggerType {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
-struct TagType {
+pub struct TagType {
     id: String,
     /// TagType6E6080 stores a separate48-byte display name used by6E5E70.
     name: String,
@@ -309,8 +357,15 @@ struct TagType {
     trigger: Option<usize>,
 }
 
+impl TagType {
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn id_for_test(&self) -> &str {
+        &self.id
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
-pub(crate) struct RuntimeDefinitions {
+pub struct RuntimeDefinitions {
     team_types: Vec<String>,
     /// TeamType+D0 references resolved during physical Read6F1341. This is
     /// the sole owner; Team constructors consume the retained ordinal and
@@ -324,22 +379,23 @@ mod actions;
 mod definitions;
 mod dispatch;
 mod events;
-mod lifecycle;
+pub mod lifecycle;
 mod module_events;
 mod module_triggers;
 #[cfg(any(test, feature = "dev-overlays"))]
 mod trace;
 mod untriggered;
 
-pub(crate) use untriggered::{StockActionCall, StockReference, StockReferenceKind};
+pub use untriggered::{StockActionCall, StockReference, StockReferenceKind};
 
-pub(crate) use module_events::{
-    StockClass, StockInput, StockReading, stock_class, stock_poll_due, value_filters_actor_house,
-    value_names_house,
+pub use module_events::StockInput;
+pub use module_events::value_names_house;
+pub use module_events::{
+    StockClass, StockReading, stock_class, stock_poll_due, value_filters_actor_house,
 };
-pub(crate) use module_triggers::{
-    DeferredFiring, MAX_BACKLOG_RECORDS, MAX_QUEUED_RECORDS, MAX_RECORDS_PER_FRAME, ModuleTrigger,
-    ModuleTriggers, TriggerScope,
+pub use module_triggers::{
+    DeferredFiring, MAX_BACKLOG_RECORDS, MAX_DEFERRED, MAX_QUEUED_RECORDS, MAX_RECORDS_PER_FRAME,
+    ModuleTrigger, ModuleTriggers, ProductionAnswers, TriggerScope,
 };
 
 use crate::sim::entity_store::EntityStore;
@@ -352,43 +408,55 @@ pub(crate) use ares::raise_ares_super_event;
 #[cfg(test)]
 use definitions::event_classification;
 #[cfg(any(test, feature = "test-support"))]
-pub(crate) use dispatch::cell_trigger_tag_for_test;
+pub use dispatch::cell_trigger_tag_for_test;
 #[cfg(any(test, feature = "test-support"))]
-pub(crate) use dispatch::clear_tag_dispatch_trace_for_test;
+pub use dispatch::clear_tag_dispatch_trace_for_test;
 pub(crate) use dispatch::dispatch_airborne_cell_tag_event;
-pub(crate) use dispatch::global_variables;
+pub use dispatch::global_variables;
 #[cfg(any(test, feature = "test-support"))]
-pub(crate) use dispatch::tag_dispatch_trace_for_test;
+pub use dispatch::tag_dispatch_trace_for_test;
 #[cfg(any(test, feature = "test-support"))]
 pub(crate) use dispatch::trigger_local_is_set_for_test;
 pub(crate) use lifecycle::attach_object_trigger_tag;
-pub(crate) use lifecycle::attach_team_trigger_tag;
-pub(crate) use lifecycle::classify_map_triggers;
+pub use lifecycle::attach_team_trigger_tag;
+pub use lifecycle::classify_map_triggers;
 pub(crate) use lifecycle::delete_live_tag;
 #[cfg(test)]
 pub(crate) use lifecycle::inherit_local_variables_for_fresh_load;
-pub(crate) use lifecycle::initialize_trigger_definitions;
-pub(crate) use lifecycle::install_authored_cell_trigger_tags;
+pub use lifecycle::initialize_trigger_definitions;
+pub use lifecycle::install_authored_cell_trigger_tags;
 #[cfg(any(test, feature = "test-support"))]
-pub(crate) use lifecycle::install_team_ai_registry;
-pub(crate) use lifecycle::object_has_trigger_tag;
+pub use lifecycle::install_team_ai_registry;
+pub use lifecycle::object_has_trigger_tag;
 #[cfg(test)]
 pub(crate) use lifecycle::retain_local_variables_for_fresh_load;
 pub(crate) use lifecycle::trigger_definitions_prepared;
-pub(crate) use lifecycle::trigger_difficulty;
+pub use lifecycle::trigger_difficulty;
 pub(crate) use lifecycle::validate_restored_trigger_runtime;
-pub(crate) use module_events::module_stock_event_holds;
+pub use module_events::module_stock_event_holds;
 #[cfg(any(test, feature = "dev-overlays"))]
 use trace::TriggerTrace;
 #[cfg(any(test, feature = "dev-overlays"))]
-pub(crate) use trace::trace_placement_refused;
-#[cfg(any(test, feature = "dev-overlays"))]
 pub use trace::{TraceTag, TriggerSpringRecord, TriggerTraceEvent};
-pub(crate) use untriggered::stock_definition;
-pub(crate) use untriggered::stock_team_type_name;
+
+pub use untriggered::stock_definition;
+pub use untriggered::stock_team_type_name;
+
+/// Record a reinforcement member the placement could not place; nothing
+/// where the trigger trace is not built.
+pub(crate) fn trace_placement_refused(
+    triggers: &mut TriggerRuntime,
+    binary_frame: u32,
+    cell: (i16, i16),
+) {
+    #[cfg(any(test, feature = "dev-overlays"))]
+    trace::trace_placement_refused(triggers, binary_frame, cell);
+    #[cfg(not(any(test, feature = "dev-overlays")))]
+    let _ = (triggers, binary_frame, cell);
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
-struct LiveTrigger {
+pub struct LiveTrigger {
     type_index: usize,
     timer: CdTimer,
     completed: u32,
@@ -397,8 +465,31 @@ struct LiveTrigger {
     enabled: bool,
     pending: bool,
 }
+
+impl LiveTrigger {
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn type_index_for_test(&self) -> usize {
+        self.type_index
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn timer_for_test(&self) -> CdTimer {
+        self.timer
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn enabled_for_test(&self) -> bool {
+        self.enabled
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn retained_house_for_test(&self) -> Option<crate::sim::intern::InternedId> {
+        self.retained_house
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-struct LiveTag {
+pub struct LiveTag {
     type_index: usize,
     ///6E4F44 prepends instances, reversing definition-construction order.
     triggers: Vec<usize>,
@@ -409,6 +500,23 @@ struct LiveTag {
     attached_cell: (i16, i16),
     pending: bool,
     dispatch_guard: bool,
+}
+
+impl LiveTag {
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn type_index_for_test(&self) -> usize {
+        self.type_index
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn triggers_for_test(&self) -> &[usize] {
+        &self.triggers
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn refs_for_test(&self) -> i32 {
+        self.refs
+    }
 }
 // The derived fold, but with the trigger list as 64-bit words on every
 // target ([`hash_indices`]).
@@ -426,9 +534,26 @@ impl Hash for LiveTag {
 #[derive(
     Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize,
 )]
-enum TagAttachment {
+pub enum TagAttachment {
     Object(u64),
     Team(u64),
+}
+
+/// Derived runtime indexes for O(1) object/team tag lookups, tag detachment,
+/// and trigger deletion. Lazily populated on first mutation after construction
+/// or deserialization; never saved or hashed.
+#[derive(Debug, Clone, Default)]
+struct TriggerIndexes {
+    ready: bool,
+    object_attachments: crate::sim::paged_index::PagedIndex<usize>,
+    team_attachments: crate::sim::paged_index::PagedIndex<usize>,
+    tag_attachments: Vec<Vec<TagAttachment>>,
+    tag_cells: crate::util::lookup_hash::LookupMap<usize, Vec<NativeCellIdentity>>,
+    trigger_parent_tag: Vec<Option<usize>>,
+    team_type_tag_cache: (
+        usize,
+        crate::util::lookup_hash::LookupMap<crate::sim::intern::InternedId, Option<usize>>,
+    ),
 }
 
 #[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
@@ -457,6 +582,13 @@ pub struct TriggerRuntime {
     /// Triggers Wasm extension modules made, with their bindings and queued
     /// records (RFC 0001 section 7). Empty without modules.
     module: ModuleTriggers,
+    /// Derived cache: `(trigger_types.len(), any_has_event_24)` so cell arrivals
+    /// skip scanning `map_tags` when no trigger definition listens for zone entry.
+    #[serde(skip)]
+    has_event24_cache: Option<(usize, bool)>,
+    /// Derived runtime lookup and reverse indexes; never saved or hashed.
+    #[serde(skip)]
+    indexes: TriggerIndexes,
     /// The empty stand-in of a presentation copy of the world
     /// ([`Self::detached`]). Debug builds refuse reads of it.
     #[serde(skip)]
@@ -552,8 +684,119 @@ impl TriggerRuntime {
 
     /// `TeamTypeClass::Array[index]` (`0x00A8ECA4`) by ID, in constructor
     /// order. None past its end, where native reads out of bounds.
-    pub(crate) fn team_type_at(&self, index: usize) -> Option<&str> {
+    pub fn team_type_at(&self, index: usize) -> Option<&str> {
         self.definitions.team_types.get(index).map(String::as_str)
+    }
+
+    /// Populate transient lookup and reverse indexes from authoritative maps
+    /// once after construction or deserialization.
+    pub(super) fn ensure_indexes(&mut self) {
+        if self.indexes.ready
+            && self.indexes.tag_attachments.len() == self.tags.len()
+            && self.indexes.trigger_parent_tag.len() == self.triggers.len()
+        {
+            return;
+        }
+        self.indexes.object_attachments.clear();
+        self.indexes.team_attachments.clear();
+        self.indexes.tag_attachments.clear();
+        self.indexes.tag_attachments.resize_with(self.tags.len(), Vec::new);
+        for (&attachment, &tag) in &self.attachments {
+            match attachment {
+                TagAttachment::Object(id) => {
+                    self.indexes.object_attachments.insert(id, tag);
+                }
+                TagAttachment::Team(id) => {
+                    self.indexes.team_attachments.insert(id, tag);
+                }
+            }
+            if tag >= self.indexes.tag_attachments.len() {
+                self.indexes.tag_attachments.resize_with(tag + 1, Vec::new);
+            }
+            self.indexes.tag_attachments[tag].push(attachment);
+        }
+        self.indexes.tag_cells.clear();
+        for (&cell, &tag) in &self.cell_tags {
+            self.indexes.tag_cells.entry(tag).or_default().push(cell);
+        }
+        self.indexes.trigger_parent_tag.clear();
+        self.indexes.trigger_parent_tag.resize(self.triggers.len(), None);
+        for (tag_index, tag) in self.tags.iter().enumerate() {
+            if let Some(tag) = tag {
+                for &trigger in &tag.triggers {
+                    if trigger >= self.indexes.trigger_parent_tag.len() {
+                        self.indexes.trigger_parent_tag.resize(trigger + 1, None);
+                    }
+                    self.indexes.trigger_parent_tag[trigger] = Some(tag_index);
+                }
+            }
+        }
+        self.indexes.ready = true;
+    }
+
+    #[inline]
+    pub fn object_tag(&self, subject: u64) -> Option<usize> {
+        if self.attachments.is_empty() {
+            return None;
+        }
+        if self.indexes.ready {
+            let tag = self.indexes.object_attachments.get(&subject).copied();
+            debug_assert_eq!(
+                tag,
+                self.attachments.get(&TagAttachment::Object(subject)).copied(),
+                "object_attachments index diverged for object {subject}"
+            );
+            tag
+        } else {
+            self.attachments.get(&TagAttachment::Object(subject)).copied()
+        }
+    }
+
+    #[inline]
+    pub(super) fn team_tag(&self, team: u64) -> Option<usize> {
+        if self.attachments.is_empty() {
+            return None;
+        }
+        if self.indexes.ready {
+            let tag = self.indexes.team_attachments.get(&team).copied();
+            debug_assert_eq!(
+                tag,
+                self.attachments.get(&TagAttachment::Team(team)).copied(),
+                "team_attachments index diverged for team {team}"
+            );
+            tag
+        } else {
+            self.attachments.get(&TagAttachment::Team(team)).copied()
+        }
+    }
+
+    fn index_remove_tag_attachment(&mut self, tag: usize, attachment: TagAttachment) {
+        if let Some(list) = self.indexes.tag_attachments.get_mut(tag)
+            && let Some(pos) = list.iter().position(|&item| item == attachment)
+        {
+            list.swap_remove(pos);
+        }
+    }
+
+    fn index_add_tag_attachment(&mut self, tag: usize, attachment: TagAttachment) {
+        if tag >= self.indexes.tag_attachments.len() {
+            self.indexes.tag_attachments.resize_with(tag + 1, Vec::new);
+        }
+        self.indexes.tag_attachments[tag].push(attachment);
+    }
+
+    fn index_remove_tag_cell(&mut self, tag: usize, cell: NativeCellIdentity) {
+        if let std::collections::hash_map::Entry::Occupied(mut entry) =
+            self.indexes.tag_cells.entry(tag)
+        {
+            let list = entry.get_mut();
+            if let Some(pos) = list.iter().position(|&item| item == cell) {
+                list.swap_remove(pos);
+            }
+            if list.is_empty() {
+                entry.remove();
+            }
+        }
     }
 
     /// Trigger deleting destructor726950 selected by the common725C70 owner.
@@ -562,10 +805,28 @@ impl TriggerRuntime {
         if self.trigger(index).is_none() {
             return;
         }
-        for tag in self.tags.iter_mut().flatten() {
+        self.ensure_indexes();
+        if let Some(parent) = self
+            .indexes
+            .trigger_parent_tag
+            .get_mut(index)
+            .and_then(Option::take)
+            && let Some(tag) = self.tags.get_mut(parent).and_then(Option::as_mut)
+        {
             tag.triggers.retain(|&t| t != index);
         }
-        self.trigger_order.retain(|&t| t != index);
+        debug_assert!(
+            self.tags
+                .iter()
+                .flatten()
+                .all(|tag| !tag.triggers.contains(&index)),
+            "trigger_parent_tag missed live tag referencing trigger {index}"
+        );
+        if let Ok(pos) = self.trigger_order.binary_search(&index) {
+            self.trigger_order.remove(pos);
+        } else {
+            self.trigger_order.retain(|&t| t != index);
+        }
         self.triggers[index] = None;
         #[cfg(any(test, feature = "test-support"))]
         self.freed_trace.push("trigger");
@@ -586,7 +847,7 @@ impl TriggerRuntime {
     /// Steam gamemd; tools/spatial_oracle/tag_lifecycle --line-events.
     pub(crate) fn initialize_cell_trigger_lines(
         &self,
-        bounds: crate::sim::scenario_bootstrap::NativeStartBounds,
+        bounds: crate::sim::cell_rect::NativeStartBounds,
         terrain: &mut ResolvedTerrainGrid,
         cells: impl Iterator<Item = (i32, i32)>,
     ) {
@@ -618,7 +879,7 @@ impl TriggerRuntime {
             }
         }
     }
-    pub(crate) fn hash_state(&self, hasher: &mut impl Hasher) {
+    pub fn hash_state(&self, hasher: &mut impl Hasher) {
         // Definition ordinals, timers, active registration order, attachments
         // and the deferred queue affect later actions and are all retained.
         // Observers never participate in this fold. Index lists fold as
@@ -676,12 +937,18 @@ impl TriggerRuntime {
     }
 
     /// The module trigger registry (`module_triggers`).
-    pub(crate) fn module_triggers(&self) -> &ModuleTriggers {
+    pub fn module_triggers(&self) -> &ModuleTriggers {
         &self.module
     }
 
-    pub(crate) fn module_triggers_mut(&mut self) -> &mut ModuleTriggers {
+    pub fn module_triggers_mut(&mut self) -> &mut ModuleTriggers {
         &mut self.module
+    }
+
+    /// Whether any module trigger or client event forwarding is active.
+    #[inline]
+    pub fn has_any_module_listener(&self) -> bool {
+        !self.module.kinds().is_empty() || self.client_forward
     }
 
     /// Whether a module trigger listens for event `kind`: the one check an
@@ -689,7 +956,7 @@ impl TriggerRuntime {
     /// With client forwarding on it is also true for the kinds client
     /// modules receive as `SimEvent`.
     #[inline]
-    pub(crate) fn module_listens(&self, kind: i32) -> bool {
+    pub fn module_listens(&self, kind: i32) -> bool {
         self.module.listens(kind) || self.forwards_to_clients(kind)
     }
 
@@ -698,18 +965,18 @@ impl TriggerRuntime {
     /// (the two receivers of `Simulation::dispatch_object_tag_event`).
     #[inline]
     pub(crate) fn object_event_listened(&self, subject: u64, kind: i32) -> bool {
-        self.attachments
-            .contains_key(&TagAttachment::Object(subject))
-            || self.module_listens(kind)
+        self.object_tag(subject).is_some() || self.module_listens(kind)
     }
 
     /// Whether an event of `kind` goes to the client outbox.
     #[inline]
-    pub(crate) fn forwards_to_clients(&self, kind: i32) -> bool {
+    pub fn forwards_to_clients(&self, kind: i32) -> bool {
         self.client_forward && crate::sim::ext_modules::CLIENT_FORWARDED_EVENTS.contains(&kind)
     }
 
-    pub(crate) fn set_client_forwarding(&mut self, on: bool) {
+    /// Whether events of the forwarded kinds go to the client outbox: on
+    /// while client modules run.
+    pub fn set_client_forwarding(&mut self, on: bool) {
         self.client_forward = on;
     }
 
@@ -750,13 +1017,110 @@ impl TriggerRuntime {
             checksum.fold_value(tag.type_index as u32);
             checksum.fold_value(u32::from(tag.pending));
         }
-        self.module.fold_match_checksum(checksum);
+        self.module
+            .fold_match_checksum(|value| checksum.fold_value(value));
     }
-    fn tag(&self, index: usize) -> Option<&LiveTag> {
+    pub fn tag(&self, index: usize) -> Option<&LiveTag> {
         self.tags.get(index)?.as_ref()
     }
-    fn trigger(&self, index: usize) -> Option<&LiveTrigger> {
+    pub fn trigger(&self, index: usize) -> Option<&LiveTrigger> {
         self.triggers.get(index)?.as_ref()
+    }
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn trigger_types_for_test(&self) -> &[TriggerType] {
+        &self.definitions.trigger_types
+    }
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn tag_types_for_test(&self) -> &[TagType] {
+        &self.definitions.tag_types
+    }
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn trigger_order_for_test(&self) -> &[usize] {
+        &self.trigger_order
+    }
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn tag_order_for_test(&self) -> &[usize] {
+        &self.tag_order
+    }
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn attachments_for_test(&self) -> &BTreeMap<TagAttachment, usize> {
+        &self.attachments
+    }
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn action_trace_for_test(&self) -> &[(i32, i32)] {
+        &self.action_trace
+    }
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn action_trace_mut_for_test(&mut self) -> &mut Vec<(i32, i32)> {
+        &mut self.action_trace
+    }
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn dispatch_trace_for_test(&self) -> &[(usize, i32)] {
+        &self.dispatch_trace
+    }
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn dispatch_trace_mut_for_test(&mut self) -> &mut Vec<(usize, i32)> {
+        &mut self.dispatch_trace
+    }
+
+    /// The TeamType ids the trigger definitions name, in registry order.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn team_types_for_test(&self) -> &[String] {
+        &self.definitions.team_types
+    }
+    /// The definitions' TeamType ids and the Tag each TeamType carries.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn set_team_types_for_test(&mut self, ids: Vec<String>, tags: Vec<Option<usize>>) {
+        self.definitions.team_types = ids;
+        self.definitions.team_tags = tags;
+    }
+    /// Empty trigger definitions, as before a scenario reads its own.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn clear_definitions_for_test(&mut self) {
+        self.definitions = RuntimeDefinitions::default();
+    }
+    /// TeamType `id` in the definitions, registered when missing.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn team_type_for_test(&mut self, id: &str) -> Option<usize> {
+        self.definitions.team_type(id)
+    }
+    /// TriggerType `id` in the definitions, registered when missing.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn trigger_type_for_test(&mut self, id: &str) -> Option<usize> {
+        self.definitions.trigger_type(id)
+    }
+    /// TagType `id` in the definitions, registered when missing.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn tag_type_for_test(&mut self, id: &str) -> Option<usize> {
+        self.definitions.tag_type(id)
+    }
+    /// An authored action as the definitions read it, without EVA, sound or
+    /// theme tables.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn resolve_action_for_test(&mut self, entry: ActionEntry) -> RuntimeAction {
+        self.definitions.resolve_action_for_test(entry)
+    }
+    /// The house event `event` of TriggerType `trigger_type` retains.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn set_event_retained_house_for_test(
+        &mut self,
+        trigger_type: usize,
+        event: usize,
+        house: Option<crate::sim::intern::InternedId>,
+    ) {
+        self.definitions.trigger_types[trigger_type].events[event].retained_house = house;
+    }
+    /// The house live trigger `live` retains.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn set_trigger_retained_house_for_test(
+        &mut self,
+        live: usize,
+        house: Option<crate::sim::intern::InternedId>,
+    ) {
+        self.triggers[live]
+            .as_mut()
+            .expect("a live trigger")
+            .retained_house = house;
     }
     fn evaluate_event(
         &self,
@@ -848,7 +1212,7 @@ pub(crate) enum TagNote {
     /// ([`Simulation::raise_house_attacked_tags`]).
     HouseAttacked(crate::sim::intern::InternedId),
     /// Ares' RaiseOwnerTagEvent on the owner's House Tags, then the modules'
-    /// ([`Simulation::raise_ares_super_event`]).
+    /// ([`raise_ares_super_event`]).
     AresSuper {
         owner: crate::sim::intern::InternedId,
         kind: i32,
@@ -906,7 +1270,7 @@ pub(crate) enum AresEventSource {
 
 /// The two native TeamClass event23 broadcasts use opposite array walks.
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum TeamTagOrder {
+pub enum TeamTagOrder {
     Forward,
     Reverse,
 }
@@ -921,6 +1285,52 @@ pub(crate) struct TriggerActionContext {
     input: TagEventInput,
 }
 
+#[cfg(any(test, feature = "test-support"))]
+impl TriggerActionContext {
+    /// An action of live trigger `live_index` (none for an action no live
+    /// instance runs) on behalf of `incoming_house`, with no event input.
+    pub(crate) fn for_test(
+        live_index: Option<usize>,
+        incoming_house: Option<crate::sim::intern::InternedId>,
+    ) -> Self {
+        Self {
+            live_index,
+            incoming_house,
+            input: TagEventInput::default(),
+        }
+    }
+
+    /// The context a dispatch gives TriggerType `type_index`'s actions:
+    /// its owner as the incoming House, with no event input.
+    pub(crate) fn of_trigger_type_for_test(
+        world: &crate::sim::world::Simulation,
+        type_index: usize,
+        live_index: Option<usize>,
+        rules: &crate::rules::ruleset::RuleSet,
+    ) -> Self {
+        dispatch::trigger_action_context(
+            world.interner(),
+            world.houses(),
+            world.trigger_runtime(),
+            type_index,
+            live_index,
+            TagEventInput::default(),
+            rules,
+        )
+    }
+}
+
+#[cfg(any(test, feature = "test-support"))]
+impl TagEventInput {
+    /// An event of `kind` with no actor, source or cell.
+    pub(crate) fn of_kind_for_test(kind: i32) -> Self {
+        Self {
+            kind,
+            ..Self::default()
+        }
+    }
+}
+
 /// Scenario global variables: SetGlobal689670 rejects indices from 0x32.
 pub const SCENARIO_GLOBAL_COUNT: usize = 50;
 
@@ -930,19 +1340,26 @@ impl TriggerRuntime {
     /// This is not ReplaceTag485250: retain Tag refs, timers and live state.
     /// Source: original gamemd.exe instructions.
     pub(super) fn reconstruct_dummy_for_map_resize(&mut self) {
-        self.cell_tags.remove(&NativeCellIdentity::Dummy);
+        if let Some(previous) = self.cell_tags.remove(&NativeCellIdentity::Dummy)
+            && self.indexes.ready
+        {
+            self.index_remove_tag_cell(previous, NativeCellIdentity::Dummy);
+        }
     }
 
     fn replace_cell_trigger_tag(&mut self, cell: NativeCellIdentity, tag: Option<usize>) {
-        if let Some(previous) = self.cell_tags.remove(&cell)
-            && let Some(old) = self.tags[previous].as_mut()
-        {
-            old.refs = old.refs.wrapping_sub(1);
-            #[cfg(any(test, feature = "dev-overlays"))]
-            self.trace_refs(previous);
+        self.ensure_indexes();
+        if let Some(previous) = self.cell_tags.remove(&cell) {
+            self.index_remove_tag_cell(previous, cell);
+            if let Some(old) = self.tags[previous].as_mut() {
+                old.refs = old.refs.wrapping_sub(1);
+                #[cfg(any(test, feature = "dev-overlays"))]
+                self.trace_refs(previous);
+            }
         }
         if let Some(tag) = tag {
             self.cell_tags.insert(cell, tag);
+            self.indexes.tag_cells.entry(tag).or_default().push(cell);
             let live = self.tags[tag]
                 .as_mut()
                 .expect("a Tag handed to a cell is a live Tag");
@@ -951,21 +1368,50 @@ impl TriggerRuntime {
             self.trace_refs(tag);
         }
     }
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn replace_trigger_tag_attachment_for_test(
+        &mut self,
+        attachment: TagAttachment,
+        tag: Option<usize>,
+    ) -> bool {
+        self.replace_trigger_tag_attachment(attachment, tag)
+    }
+
     fn replace_trigger_tag_attachment(
         &mut self,
         attachment: TagAttachment,
         tag: Option<usize>,
     ) -> bool {
-        if let Some(previous) = self.attachments.remove(&attachment)
-            && let Some(old) = self.tags[previous].as_mut()
-            && matches!(attachment, TagAttachment::Object(_))
-        {
-            old.refs = old.refs.wrapping_sub(1);
-            #[cfg(any(test, feature = "dev-overlays"))]
-            self.trace_refs(previous);
+        self.ensure_indexes();
+        if let Some(previous) = self.attachments.remove(&attachment) {
+            match attachment {
+                TagAttachment::Object(id) => {
+                    self.indexes.object_attachments.remove(&id);
+                }
+                TagAttachment::Team(id) => {
+                    self.indexes.team_attachments.remove(&id);
+                }
+            }
+            self.index_remove_tag_attachment(previous, attachment);
+            if let Some(old) = self.tags[previous].as_mut()
+                && matches!(attachment, TagAttachment::Object(_))
+            {
+                old.refs = old.refs.wrapping_sub(1);
+                #[cfg(any(test, feature = "dev-overlays"))]
+                self.trace_refs(previous);
+            }
         }
         if let Some(tag) = tag {
             self.attachments.insert(attachment, tag);
+            match attachment {
+                TagAttachment::Object(id) => {
+                    self.indexes.object_attachments.insert(id, tag);
+                }
+                TagAttachment::Team(id) => {
+                    self.indexes.team_attachments.insert(id, tag);
+                }
+            }
+            self.index_add_tag_attachment(tag, attachment);
             let live = self.tags[tag]
                 .as_mut()
                 .expect("a Tag handed to an attachment is a live Tag");
@@ -983,16 +1429,32 @@ impl TriggerRuntime {
     /// Remove only the Rust index whose source object no longer exists; no
     /// counter write, pending ticket, RNG draw or timer change belongs here.
     pub(crate) fn finalize_object_trigger_tag_attachment(&mut self, object: u64) {
-        self.attachments.remove(&TagAttachment::Object(object));
+        if !self.attachments.is_empty() {
+            if !self.indexes.ready || self.indexes.object_attachments.contains_key(&object) {
+                if let Some(previous) = self.attachments.remove(&TagAttachment::Object(object))
+                    && self.indexes.ready
+                {
+                    self.indexes.object_attachments.remove(&object);
+                    self.index_remove_tag_attachment(previous, TagAttachment::Object(object));
+                }
+            } else {
+                debug_assert!(
+                    !self
+                        .attachments
+                        .contains_key(&TagAttachment::Object(object)),
+                    "object_attachments missed finalizing attachment for {object}"
+                );
+            }
+        }
         // A module trigger binding goes with its object (RFC 0001 section 7).
         self.module.forget_object(object);
     }
-    pub(crate) fn attach_team_member_trigger_tag(&mut self, team: u64, object: u64) {
+    pub fn attach_team_member_trigger_tag(&mut self, team: u64, object: u64) {
         // AddMember6EA582..6EA587 skips attachment when Team+70 is NULL,
         // retaining an authored Object Tag. The B3/Passengers admission gate
         // belongs to the shared Team caller; Object5F5B50 owns references.
         // Executed controls: tools/spatial_oracle/team_creation.member_tag.
-        let Some(tag) = self.attachments.get(&TagAttachment::Team(team)).copied() else {
+        let Some(tag) = self.team_tag(team) else {
             return;
         };
         self.replace_trigger_tag_attachment(TagAttachment::Object(object), Some(tag));
@@ -1001,36 +1463,54 @@ impl TriggerRuntime {
     /// Its caller retains the native House admission gate; authored object
     /// attachments belonging to another Tag remain intact.
     pub(crate) fn clear_team_member_trigger_tag(&mut self, team: u64, object: u64) {
-        if let Some(&tag) = self.attachments.get(&TagAttachment::Team(team))
-            && self.attachments.get(&TagAttachment::Object(object)) == Some(&tag)
+        if let Some(tag) = self.team_tag(team)
+            && self.object_tag(object) == Some(tag)
         {
             self.replace_trigger_tag_attachment(TagAttachment::Object(object), None);
         }
     }
     fn detach_live_tag(&mut self, index: usize) {
+        self.ensure_indexes();
         //7258D0 -> every Object/Cell, Map577920 and Logic55B880. This does
         // not set Tag.pending; ProcessTriggerEvent queues its removal separately.
-        self.logic_tags.retain(|&tag| tag != index);
-        self.map_tags.retain(|&tag| tag != index);
+        if !self.logic_tags.is_empty() {
+            self.logic_tags.retain(|&tag| tag != index);
+        }
+        if !self.map_tags.is_empty() {
+            self.map_tags.retain(|&tag| tag != index);
+        }
         for tags in self.house_tags.values_mut() {
-            tags.retain(|&tag| tag != index);
+            if !tags.is_empty() {
+                tags.retain(|&tag| tag != index);
+            }
         }
-        let attachments: Vec<_> = self
-            .attachments
-            .iter()
-            .filter_map(|(&id, &tag)| (tag == index).then_some(id))
-            .collect();
-        for attachment in attachments {
-            self.replace_trigger_tag_attachment(attachment, None);
+        if let Some(attached) = self.indexes.tag_attachments.get_mut(index)
+            && !attached.is_empty()
+        {
+            let mut attachments = std::mem::take(attached);
+            if attachments.len() > 1 {
+                attachments.sort_unstable();
+            }
+            for attachment in attachments {
+                self.replace_trigger_tag_attachment(attachment, None);
+            }
         }
-        let cells: Vec<_> = self
-            .cell_tags
-            .iter()
-            .filter_map(|(&cell, &tag)| (tag == index).then_some(cell))
-            .collect();
-        for cell in cells {
-            self.replace_cell_trigger_tag(cell, None);
+        debug_assert!(
+            !self.attachments.values().any(|&tag| tag == index),
+            "tag_attachments missed attachment for tag {index}"
+        );
+        if let Some(mut cells) = self.indexes.tag_cells.remove(&index) {
+            if cells.len() > 1 {
+                cells.sort_unstable();
+            }
+            for cell in cells {
+                self.replace_cell_trigger_tag(cell, None);
+            }
         }
+        debug_assert!(
+            !self.cell_tags.values().any(|&tag| tag == index),
+            "tag_cells missed cell for tag {index}"
+        );
     }
     fn adjust_tag_destructor_cursors(&mut self, flags: u8, game_state: i32, started: bool) {
         if (game_state as u8) == 0 || !started {
@@ -1063,9 +1543,8 @@ impl TriggerRuntime {
     /// TagClass::IsTransferable6E57C0 reads each linked LIVE Trigger's
     /// Type+A0, without enabled, pending or difficulty tests (retail gamemd).
     pub(crate) fn object_tag_is_transferable(&self, object: u64) -> bool {
-        self.attachments
-            .get(&TagAttachment::Object(object))
-            .and_then(|&tag| self.tag(tag))
+        self.object_tag(object)
+            .and_then(|tag| self.tag(tag))
             .is_some_and(|tag| {
                 tag.triggers.iter().any(|&live| {
                     self.trigger(live).is_some_and(|trigger| {
@@ -1081,8 +1560,7 @@ impl TriggerRuntime {
     /// is not deleted here. Source: retail gamemd.exe instructions.
     pub(crate) fn transfer_object_tag(&mut self, source: u64, target: u64) {
         if self.object_tag_is_transferable(source) {
-            let attachment = TagAttachment::Object(source);
-            let tag = self.attachments.get(&attachment).copied();
+            let tag = self.object_tag(source);
             self.replace_trigger_tag_attachment(TagAttachment::Object(target), tag);
         }
     }
@@ -1298,8 +1776,8 @@ impl TriggerRuntime {
     /// triggers. An object with no attached Tag yields an empty vec.
     pub fn object_tag_definition_views(&self, object: u64) -> Vec<TriggerDefinitionView> {
         self.check_attached();
-        match self.attachments.get(&TagAttachment::Object(object)) {
-            Some(&tag) => self
+        match self.object_tag(object) {
+            Some(tag) => self
                 .tag(tag)
                 .map(|live| {
                     vec![self.definition_view(self.definitions.tag_types[live.type_index].trigger)]
@@ -1310,15 +1788,8 @@ impl TriggerRuntime {
     }
 
     /// The tag attached to a cell, as its tag-storage index.
-    pub(crate) fn cell_tag(&self, cell: NativeCellIdentity) -> Option<usize> {
+    pub fn cell_tag(&self, cell: NativeCellIdentity) -> Option<usize> {
         self.cell_tags.get(&cell).copied()
-    }
-
-    /// The tag attached to an object, as its tag-storage index.
-    pub(crate) fn object_tag(&self, object: u64) -> Option<usize> {
-        self.attachments
-            .get(&TagAttachment::Object(object))
-            .copied()
     }
 
     /// A global trigger variable's current value. Out-of-range indices read
@@ -1342,6 +1813,9 @@ mod ares;
 #[cfg(all(test, tests_sim_trigger))]
 #[path = "trigger_runtime_ares_tests.rs"]
 mod ares_tests;
+
+#[cfg(any(test, feature = "test-support"))] // shared with the crates above
+pub mod ingress_fixture;
 
 #[cfg(all(test, tests_sim_trigger))]
 #[path = "trigger_runtime_tests.rs"]
@@ -1382,10 +1856,6 @@ mod defense_target_tests;
 mod type_tech_level_tests;
 
 #[cfg(all(test, tests_sim_trigger))]
-#[path = "trigger_runtime_all_to_hunt_tests.rs"]
-mod all_to_hunt_tests;
-
-#[cfg(all(test, tests_sim_trigger))]
 #[path = "trigger_runtime_no_factories_tests.rs"]
 mod no_factories_tests;
 
@@ -1423,10 +1893,6 @@ mod group_wakeup_tests;
 #[cfg(all(test, tests_sim_trigger))]
 #[path = "trigger_runtime_wakeup_tests.rs"]
 mod wakeup_tests;
-
-#[cfg(all(test, tests_sim_trigger))]
-#[path = "trigger_runtime_chrono_reinforcement_tests.rs"]
-mod chrono_reinforcement_tests;
 
 #[cfg(all(test, tests_sim_trigger))]
 #[path = "trigger_runtime_lightning_tests.rs"]
@@ -1520,13 +1986,6 @@ mod outcome_tests;
 mod digest_ini_tests;
 
 #[cfg(all(test, tests_sim_trigger))]
-#[path = "world/building_sale_trigger_tests.rs"]
-mod building_sale_trigger_tests;
-
-#[cfg(all(test, tests_sim_trigger))]
 #[path = "trigger_runtime_building_sale_tests.rs"]
 mod building_sale_native_tests;
 
-#[cfg(all(test, tests_sim_trigger))]
-#[path = "trigger_runtime_skirmish_map_tests.rs"]
-mod skirmish_map_tests;

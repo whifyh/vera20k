@@ -12,7 +12,7 @@ use super::{
 
 /// Like [`status_help_key_for_hover`], but an Ares country row may supply
 /// its own `MenuText.Status` CSF key from the refreshed catalog.
-pub(crate) fn status_help_key_for_hover_with_catalog<'a>(
+pub fn status_help_key_for_hover_with_catalog<'a>(
     target: SkirmishHoverTarget,
     catalog: Option<&'a super::CountryMenuCatalog>,
 ) -> Option<&'a str> {
@@ -90,6 +90,10 @@ pub fn status_help_key_for_hover(target: SkirmishHoverTarget) -> Option<&'static
             id: id @ SkirmishComboId::Color(_),
             item,
         } => status_help_key_for_color_item(item).or_else(|| status_help_key_for_combo(id)),
+        SkirmishHoverTarget::ComboItem {
+            id: SkirmishComboId::ProfileMenu,
+            item: SkirmishComboItem::CustomizeProfiles,
+        } => Some("VERA:ProfilesHelp"),
         SkirmishHoverTarget::ComboItem { id, .. } => status_help_key_for_combo(id),
     }
 }
@@ -173,6 +177,8 @@ fn status_help_key_for_combo(id: SkirmishComboId) -> Option<&'static str> {
         SkirmishComboId::Team(_) => Some("STT:HostComboTeam"),
         SkirmishComboId::TeamMenu => Some("VERA:QuickTeamSetupHelp"),
         SkirmishComboId::SeatMenu => Some("VERA:BulkSeatActionsHelp"),
+        SkirmishComboId::ProfileMenu => Some("VERA:ProfileMenuHelp"),
+        SkirmishComboId::CopilotMenu => Some("VERA:CopilotHelp"),
     }
 }
 
@@ -182,12 +188,16 @@ fn status_help_key_for_ai_row_type(row_type: SkirmishAiRowType) -> Option<&'stat
         SkirmishAiRowType::Easy => Some("STT:PlayerDumbAI"),
         SkirmishAiRowType::Normal => Some("STT:PlayerSmartAI"),
         SkirmishAiRowType::Hard => Some("STT:PlayerGeniusAI"),
+        SkirmishAiRowType::Vera => Some("VERA:AdaptiveAIHelp"),
+        // VERA: a bot module plays the row (RFC 0001 6j).
+        SkirmishAiRowType::Bot(_) => Some("VERA:SkirmishBotHelp"),
     }
 }
 
 fn status_help_key_for_side_item(country: SkirmishCountryChoice) -> Option<&'static str> {
     match country {
         SkirmishCountryChoice::Random => Some("STT:PlayerSideRandom"),
+        SkirmishCountryChoice::Observer => Some(super::player_name::OBSERVER_HELP),
         SkirmishCountryChoice::Country(country) => match country {
             LaunchCountry::America => Some("STT:PlayerSideAmerica"),
             LaunchCountry::Korea => Some("STT:PlayerSideKorea"),

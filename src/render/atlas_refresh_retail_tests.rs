@@ -17,7 +17,7 @@
 //! admits nearly every stock voxel model.
 //!
 //! Run (release, so timings resemble the shipped game):
-//! RA2_DIR=<retail root> cargo test -p vera20k --lib --release \
+//! RA2_DIR=<retail root> cargo test -p vera20k-render --lib --release \
 //!     retail_atlas_refresh_costs -- --ignored --nocapture
 
 use std::collections::{HashMap, HashSet};
@@ -40,8 +40,8 @@ fn retail_root() -> PathBuf {
         .filter(|path| !path.trim().is_empty())
         .map(PathBuf::from)
         .unwrap_or_else(|| {
-            crate::util::config::GameConfig::load()
-                .expect("set RA2_DIR or provide config.toml for this ignored test")
+            crate::test_fixture::game_config()
+                .expect("set RA2_DIR or provide VERA.INI for this ignored test")
                 .paths
                 .ra2_dir
         })
@@ -70,7 +70,7 @@ fn headless_device() -> (wgpu::Device, wgpu::Queue) {
 
 /// Block until every queued upload has executed, so a timing includes it.
 fn settle(device: &wgpu::Device, queue: &wgpu::Queue) {
-    queue.submit(std::iter::empty());
+    let _ = queue.submit(std::iter::empty());
     device
         .poll(wgpu::PollType::wait_indefinitely())
         .expect("device poll");
@@ -179,6 +179,7 @@ fn retail_atlas_refresh_costs() {
         &queue,
         &batch,
         sim.entities(),
+        false,
         &assets,
         &theater.unit_palette,
         theater_ext,
@@ -266,10 +267,12 @@ fn retail_atlas_refresh_costs() {
         let sprites_covered = sprite_atlas::atlas_covers_world(
             Some(sprites),
             sim.entities(),
+            false,
             &house_colors,
             &extra,
             &remaps,
             Some(sim.interner()),
+            Some(rules),
         );
         let units_covered = unit_atlas::atlas_covers_world(
             Some(units),
@@ -329,7 +332,7 @@ fn retail_atlas_refresh_costs() {
         let started = growth.running();
         while growth.running() {
             let publishing = Instant::now();
-            if growth.publish(&device, &queue, &batch, sprites, false) {
+            if growth.publish(&device, || &queue, &batch, sprites, false) {
                 this_thread += publishing.elapsed();
             } else {
                 std::thread::sleep(Duration::from_millis(1));
@@ -418,7 +421,13 @@ fn retail_atlas_refresh_costs() {
     assert!(growth.running(), "a new building type starts a growth");
     growth.cancel();
     assert!(
-        !growth.publish(&device, &queue, &batch, &mut sprites, true),
+        !growth.publish(
+            &device,
+            || panic!("a cancelled growth must not wait for the queue"),
+            &batch,
+            &mut sprites,
+            true,
+        ),
         "a cancelled growth never publishes"
     );
     assert!(!covers(sim, sprites.as_ref().unwrap(), units.as_ref().unwrap()).0);
@@ -477,6 +486,7 @@ fn retail_atlas_refresh_costs() {
         &queue,
         &batch,
         sim.entities(),
+        false,
         &assets,
         &theater.unit_palette,
         theater_ext,

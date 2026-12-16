@@ -41,7 +41,7 @@ fn draw(
             &[pass],
             vpl,
         );
-        gpu.queue.submit([encoder.finish()]);
+        let _ = gpu.queue.submit([encoder.finish()]);
         let texels = gpu.read_uint_texels(&page.view, [0, 0], [3 * CELL, 3 * CELL]);
         for (index, (_, [width, height])) in chunk.iter().enumerate() {
             let [x, y] = corner(index);
@@ -241,11 +241,11 @@ fn retail_stencils_match_the_cpu_raster() {
                 crate::sim::projectile::ProjectileVelocity::new(x, y, z),
             )
             .unwrap();
-            let image = vxl_raster::shadow::matrix_image(part.vxl(), matrix, 0, false).unwrap();
+            let image = vxl_raster::shadow::matrix_image(part.vxl(), matrix, 0, 1.0).unwrap();
             let admitted = raster
                 .admit(&image, None)
                 .unwrap_or_else(|| panic!("{name} {velocity:?} marks on the GPU"));
-            let sprite = vxl_raster::shadow::render_matrix(part.vxl(), matrix, 0, false).unwrap();
+            let sprite = vxl_raster::shadow::render_matrix(part.vxl(), matrix, 0, 1.0).unwrap();
             images.push((admitted, crop(&sprite)));
             expected.push(((name, velocity), sprite.palette_indices));
         }

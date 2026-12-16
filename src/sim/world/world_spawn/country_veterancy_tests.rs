@@ -51,7 +51,7 @@ fn country_and_spy_starting_veterancy_follow_original_class_gates() {
         let mut sim = Simulation::with_seed(0x51_7CC0);
         let owner = install_country_house(&mut sim, row["infiltrated"].as_bool().unwrap());
         let type_id = sim.interner.intern("TARGET");
-        let mut actor = GameEntity::new_at_frame_zero_for_test(
+        let (mut actor, mut hot) = GameEntity::new_at_frame_zero_for_test(
             1,
             6,
             5,
@@ -72,7 +72,9 @@ fn country_and_spy_starting_veterancy_follow_original_class_gates() {
             &mut sim.interner,
             &sim.session,
             &sim.houses,
+            &mut sim.scenario_rng,
             &mut actor,
+            &mut hot,
             Some(object),
             &rules,
             construction::ComponentOrigin::Runtime,
@@ -185,7 +187,7 @@ fn ares_country_building_rank_matches_native_init_manager_hook() {
             sim.interner.intern("MISSING_HOUSE")
         };
         let type_id = sim.interner.intern("MATCH");
-        let mut actor = GameEntity::new_at_frame_zero_for_test(
+        let (mut actor, mut hot) = GameEntity::new_at_frame_zero_for_test(
             1,
             6,
             5,
@@ -206,7 +208,9 @@ fn ares_country_building_rank_matches_native_init_manager_hook() {
             &mut sim.interner,
             &sim.session,
             &sim.houses,
+            &mut sim.scenario_rng,
             &mut actor,
+            &mut hot,
             rules.object("MATCH"),
             &rules,
             construction::ComponentOrigin::Runtime,

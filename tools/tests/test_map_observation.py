@@ -31,8 +31,8 @@ class MapObservationTests(unittest.TestCase):
         # intentionally exercise only wrapper receipt/byte validation.
         self.profile_path = self.root / 'profile.json'
         self.profile_path.write_text(json.dumps(self.profile))
-        self.config = self.root / 'config.toml'
-        self.config.write_text('[paths]\nra2_dir="fixture"\n')
+        self.config = self.root / 'VERA.INI'
+        self.config.write_text('[paths]\nGameDir=fixture\n')
         self.executable = self.root / 'game'
         self.executable.write_bytes(b'fake executable identity')
         self.contract = repository_contract_path()
@@ -311,13 +311,13 @@ class MapObservationTests(unittest.TestCase):
                     {'zoom': 100, 'sidebar': 120}, {'zoom': 100},
                     {'zoom': 100, 'sidebar': 100, 'hd_radar': 1},
                     {'zoom': 100, 'sidebar': 100, 'smooth_sidebar': 'yes'},
-                    {'zoom': 100, 'sidebar': 100, 'wheel_zoom': 3},
+                    {'zoom': 100, 'sidebar': 100, 'wheel_zoom': 129},
                     {'zoom': 100, 'sidebar': 100, 'wheel_zoom': 0.2},
                     {'zoom': 100, 'sidebar': 100, 'wheel_zoom': True},
                     {'zoom': 100, 'sidebar': 100, 'wheel_zoom': '1.5'}):
             with self.subTest(bad=bad), self.assertRaises(ValidationError):
                 observation._profile_extensions(dict(self.profile, presentation=bad))
-        for wheel_zoom in (0.25, 0.8, 1, 1.1, 1.5, 2):
+        for wheel_zoom in (0.25, 0.8, 1, 1.1, 1.5, 2, 3, 5.25, 128):
             observation._profile_extensions(dict(self.profile, presentation={
                 'zoom': 100, 'sidebar': 100, 'wheel_zoom': wheel_zoom}))
         with self.assertRaises(ValidationError):
@@ -326,6 +326,20 @@ class MapObservationTests(unittest.TestCase):
         self.profile_path.write_text(json.dumps(self.profile))
         shutil.rmtree(self.output)
         self.assertEqual(self.run_capture()['status'], 'INVALID')
+
+    def test_integer_wheel_distance_checks_the_exact_float_echo(self):
+        self.profile.update(schema_version=observation.PROFILE_V2,
+                            presentation={'zoom': 100, 'sidebar': 100, 'wheel_zoom': 3})
+        self.profile_path.write_text(json.dumps(self.profile))
+        for echoed, status in ((3.0, 'VALID'), (3.01, 'INVALID'), ('3', 'INVALID')):
+            with self.subTest(echoed=echoed):
+                self.change = lambda manifest: manifest['profile']['request']['presentation'].update(
+                    wheel_zoom=echoed)
+                report = self.run_capture()
+                self.assertEqual(report['status'], status, report['errors'])
+                if status == 'VALID':
+                    self.assertEqual(observation.validate_run(self.output)['status'], status)
+                shutil.rmtree(self.output)
 
     def test_crate_slots_reject_empty_duplicate_and_malformed_rows(self):
         slot = {'slot': 3, 'cell': [10, 12], 'start_frame': 50,
@@ -4687,7 +4701,7 @@ class MapObservationTests(unittest.TestCase):
         self.assertEqual(json.loads((self.output / 'run.json').read_text()), report)
         self.assertEqual(report['parity_certification'], 'NONE')
         self.assertEqual(report['schema_version'], observation.RUN_SCHEMA)
-        self.assertEqual((self.output / 'config.toml').read_bytes(), self.config.read_bytes())
+        self.assertEqual((self.output / 'VERA.INI').read_bytes(), self.config.read_bytes())
         self.assertEqual((self.output / 'contract.json').read_bytes(), self.contract.read_bytes())
 
     def test_empty_atlas_receipt_is_valid(self):
@@ -5169,7 +5183,7 @@ class MapObservationTests(unittest.TestCase):
         self.make_legacy_clock(run)
         self.edit_json(run / 'run.json',
                        lambda report: report.update(schema_version=observation.LEGACY_RUN_SCHEMA))
-        (run / 'config.toml').unlink()
+        (run / 'VERA.INI').unlink()
         (run / 'contract.json').unlink()
 
     def test_historical_v3_is_explicitly_readable_without_clock_override(self):
@@ -5497,7 +5511,7 @@ class MapObservationTests(unittest.TestCase):
                 self.assertTrue(any(f'{name} copy' in error for error in report['errors']))
 
     def test_offline_validator_reads_every_retained_artifact(self):
-        artifacts = ('profile.json', 'config.toml', 'contract.json', 'stdout.log', 'stderr.log',
+        artifacts = ('profile.json', 'VERA.INI', 'contract.json', 'stdout.log', 'stderr.log',
                      'child-output/capture.json', 'child-output/frame.bgra')
         for index, artifact in enumerate(artifacts):
             with self.subTest(artifact=artifact):
@@ -5599,7 +5613,7 @@ class MapObservationTests(unittest.TestCase):
                    lambda r: r['child'].update(pid=None),
                    lambda r: r['capture']['final'].update(deterministic_state_hash=10.0),
                    lambda r: r['capture']['unit_atlas']['pages'][0].update(sample_count=True),
-                   lambda r: r['inputs']['config'].update(path='/wrong/config.toml'),
+                   lambda r: r['inputs']['config'].update(path='/wrong/VERA.INI'),
                    lambda r: r['inputs']['executable'].update(sha256='x' * 64),
                    lambda r: r['inputs']['profile'].pop('byte_length'),
                    lambda r: r.update(command=['some other command']),
@@ -5760,7 +5774,7 @@ class MapObservationTests(unittest.TestCase):
         report = observation.compare_runs(before, after)
         self.assertEqual(report['status'], 'INVALID')
         self.assertIn('config input bytes differ', report['errors'][0])
-        self.config.write_text('[paths]\nra2_dir="fixture"\n')
+        self.config.write_text('[paths]\nGameDir=fixture\n')
         self.profile['ticks'] = 4
         self.profile_path.write_text(json.dumps(self.profile))
         after = self.valid_capture('profile-after')
@@ -5784,7 +5798,7 @@ class MapObservationTests(unittest.TestCase):
         def load_and_change(directory, allow_legacy, allow_clock):
             result = load(directory, allow_legacy, allow_clock)
             if directory == after:
-                (before / 'config.toml').write_bytes(b'changed during comparison')
+                (before / 'VERA.INI').write_bytes(b'changed during comparison')
             return result
 
         with patch.object(observation, '_load_run', side_effect=load_and_change):

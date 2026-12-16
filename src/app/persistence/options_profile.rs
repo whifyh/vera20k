@@ -14,9 +14,11 @@ use crate::app::state::CapturePresentation;
 use crate::rules::ini_parser::{IniFile, IniSection};
 use crate::ui::chat_translation::ChatTranslation;
 use crate::ui::main_menu_dialogs::options::{
-    ColorVisionMode, DisplayTarget, HealthBarMode, LauncherCheckboxId, SidebarColumns, SidebarSize,
-    Zoom,
+    ColorVisionMode, DisplayTarget, HealthBarMode, LauncherCheckboxId,
+    LeftSupportPowerLayout, LeftSupportPowerScale, SidebarColumns, SidebarSize, Zoom,
 };
+#[cfg(target_os = "android")]
+use crate::ui::main_menu_dialogs::options::{DEFAULT_PLACEMENT_OFFSET, PLACEMENT_OFFSET_LIMIT};
 use crate::ui::main_menu_shell::MainMenuTypedCode;
 use crate::ui::movies_credits_shell::{MovieCatalog, MovieEntry, MovieProgress};
 use crate::ui::wol_options::WolPreferences;
@@ -37,8 +39,8 @@ use super::profile_file;
 /// `[General] MaximumQueuedObjects=` (29) plus the active build, so one press
 /// can at most fill an otherwise empty strip; the factory's own check still
 /// refuses anything beyond its real cap.
-pub(crate) const DEFAULT_SHIFT_QUEUE_COUNT: u32 = 5;
-pub(crate) const SHIFT_QUEUE_COUNT_RANGE: std::ops::RangeInclusive<u32> = 1..=30;
+pub const DEFAULT_SHIFT_QUEUE_COUNT: u32 = 5;
+pub const SHIFT_QUEUE_COUNT_RANGE: std::ops::RangeInclusive<u32> = 1..=30;
 
 const OPTIONS_SECTION: &str = "Options";
 const VIDEO_SECTION: &str = "Video";
@@ -49,7 +51,7 @@ const NETWORK_SECTION: &str = "Network";
 const VERA_SECTION: &str = "VERA";
 
 /// `[VERA] GraphicsAPI=`: the type lives with the Options window's list.
-pub(crate) use crate::ui::main_menu_dialogs::options::GraphicsApi;
+pub use crate::ui::main_menu_dialogs::options::GraphicsApi;
 /// Destination units `OptionsClass__ReadFromINI` passes for NetID (`push 0xC8`).
 const NET_ID_UNITS: usize = 0xC8;
 /// Destination units `[VERA] Display=`'s ReadString copies into. A VERA key, so
@@ -64,7 +66,7 @@ const AUDIO_OUTPUT_CAPACITY: usize = 256;
 const SCREEN_SIZE_UNSET: i32 = -1;
 const DEFAULT_SCREEN_WIDTH: i32 = 800;
 const DEFAULT_SCREEN_HEIGHT: i32 = 600;
-pub(crate) const RETAIL_SHELL_SIZE: ScreenSize = ScreenSize {
+pub const RETAIL_SHELL_SIZE: ScreenSize = ScreenSize {
     width: 800,
     height: 600,
 };
@@ -73,7 +75,7 @@ pub(crate) const RETAIL_SHELL_SIZE: ScreenSize = ScreenSize {
 /// screens. Only the window is larger; the shell's 800x600 art scales to fit
 /// it (`ShellScale`) and a match takes the window's size, as at any size the
 /// player drags it to.
-pub(crate) const VERA_LAUNCH_WINDOW_SIZE: ScreenSize = ScreenSize {
+pub const VERA_LAUNCH_WINDOW_SIZE: ScreenSize = ScreenSize {
     width: 1024,
     height: 768,
 };
@@ -82,7 +84,7 @@ pub(crate) const VERA_LAUNCH_WINDOW_SIZE: ScreenSize = ScreenSize {
 /// button and Full Screen going off return to, for gamemd's startup shell
 /// size: [`VERA_LAUNCH_WINDOW_SIZE`] for the 800x600 shell, while the 640x480
 /// one a player asks for with `AllowModeToggle` stays.
-pub(crate) fn player_launch_window_size(startup_shell_screen: ScreenSize) -> ScreenSize {
+pub fn player_launch_window_size(startup_shell_screen: ScreenSize) -> ScreenSize {
     if startup_shell_screen == RETAIL_SHELL_SIZE {
         VERA_LAUNCH_WINDOW_SIZE
     } else {
@@ -98,7 +100,13 @@ pub(crate) fn player_launch_window_size(startup_shell_screen: ScreenSize) -> Scr
 /// their platform boundary; the profile can therefore round-trip what retail
 /// loaded without silently becoming a second settings authority.
 #[derive(Debug, Clone, PartialEq)]
-pub(crate) struct RetailOptionsProfile {
+pub struct RetailOptionsProfile {
+    // A spawned session may have a host-selected speed or a mission-specific
+    // difficulty. Keep them available to pause/restart without changing the
+    // two [Options] defaults written by formatted_sections.
+    launch_speed: Option<i32>,
+    launch_difficulty: Option<i32>,
+    launch_cheats: Option<bool>,
     // [Options]
     game_speed: i32,
     difficulty: i32,
@@ -170,6 +178,11 @@ pub(crate) struct RetailOptionsProfile {
     /// 2's. Only those surfaces read it; see
     /// [`LauncherCheckboxId::YrOriginalStyle`](crate::ui::main_menu_dialogs::options::LauncherCheckboxId::YrOriginalStyle).
     yr_original_style: bool,
+    /// `[VERA] MixEditionPlaylists=`: whether the music plays both editions'
+    /// songs, Red Alert 2's and Yuri's Revenge's, in either edition. Off by
+    /// default, so each edition plays only its own, as the original games do
+    /// (`ThemeRuntime::set_edition_songs_only`).
+    mix_edition_playlists: bool,
     /// `[VERA] SkipIntro=`: start straight at the main menu, without the logo
     /// movie, the splash and the first-run intro that `Init_Game` plays before
     /// it. Off by default, so new profiles start like gamemd. A profile from
@@ -184,19 +197,32 @@ pub(crate) struct RetailOptionsProfile {
     /// camera, continuously (`app::input::camera::wheel_zoom`). Off by
     /// default; this is a local camera preference.
     mouse_wheel_zoom: bool,
+    /// `[VERA] ScrollWheelQueue=`: let the mouse wheel increment or decrement
+    /// a mobile unit's production queue when hovering its cameo
+    /// (`app::input::dispatch::sidebar_cameo_wheel`). On by default; turning it
+    /// off restores gamemd's strip-only mouse wheel scrolling.
+    scroll_wheel_queue: bool,
     /// `[VERA] TouchControls=`: Android's battles play with the touch
     /// overlay (`app::mobile_hud`) in place of the sidebar and the command
     /// bar. Read as each battle begins (`touch_hud::set_enabled`), so a change
     /// applies from the next battle. On by default; no other build attaches
     /// that overlay, so elsewhere it does nothing.
     touch_controls: bool,
+    touch_camera_stick: bool,
+    pinch_zoom: bool,
+    #[cfg(target_os = "android")]
+    classic_touch: bool,
+    #[cfg(target_os = "android")]
+    placement_offset: [i32; 2],
     /// `[VERA] RightClickOrders=`: left selects, right issues context orders,
     /// and a double-click on an object selects its type on screen (the T key's
     /// screen pass, done without the key). VERA-only input preference; off by
     /// default.
     right_click_orders: bool,
-    /// `[VERA] LockCursor=`: keep the pointer inside the game window. Off
-    /// unless the player turns it on, so a new install leaves the pointer free.
+    /// `[VERA] LockCursorInMatch=` (`LOCK_CURSOR_KEY`): keep the pointer inside
+    /// the game window during a match. Off unless the player turns it on, so a
+    /// new install leaves the pointer free; the program that started the game
+    /// may set it (`lock_cursor_override`).
     lock_cursor: bool,
     /// `[VERA] VeraIcon=`: the window, taskbar and Dock show VERA's artwork
     /// instead of Red Alert 2's red star. Off by default on the desktop, where
@@ -224,6 +250,10 @@ pub(crate) struct RetailOptionsProfile {
     /// `wide` layouts).
     /// Named for the first of them. Off by default; presentation only.
     wide_main_menu: bool,
+    campaign_wide_layout: bool,
+    campaign_faction_colors: bool,
+    campaign_wait_for_input: bool,
+    group_credits_digits: bool,
     /// `[VERA] SkirmishPanelMap=`: the wide Skirmish page has its map preview
     /// in the right panel, not large under the player rows. Its Switch Layout
     /// button sets it. Off by default; presentation only.
@@ -285,9 +315,37 @@ pub(crate) struct RetailOptionsProfile {
     /// 0, off, by default; read as
     /// [`crate::rules::personal_rules::admitted_superweapon_limit`] admits it.
     superweapon_limit: u8,
+    /// `[VERA] SuperweaponLimits=`: the Game Options' Superweapons page, the
+    /// most of each superweapon one house may hold and 0 to keep that
+    /// superweapon out of the game. `Name=Value` pairs, read by
+    /// [`crate::rules::personal_rules::parse_superweapon_limits`].
+    superweapon_limits: std::collections::BTreeMap<String, u8>,
+    /// `[VERA] FixOriginalBugs=`: the skirmish Game Options' Fix Original
+    /// Gameplay Bugs box. The original engine's gameplay bugs and rules data
+    /// slips that VERA has fixes for play fixed
+    /// (`docs/en/original-bug-fixes.md`). Like Terrain Deformation it changes
+    /// the rules each new game reads
+    /// ([`crate::rules::personal_rules::PersonalRules::set_fix_original_bugs`]).
+    /// Off by default.
+    fix_original_bugs: bool,
+    /// `[VERA] UnitRebalance=`: the skirmish and multiplayer Game Options'
+    /// Unit Rebalance box (`PersonalRules::set_unit_rebalance`). Off by
+    /// default.
+    unit_rebalance: bool,
+    /// [VERA] RetailPathfinding remembers the skirmish choice only.
+    retail_pathfinding: bool,
     /// `[VERA] WasmBudget=`: the Wasm mod module's operations per frame in
     /// place of the mod's own (RFC 0001 15.4); 0, the mod's, by default.
     wasm_budget: u32,
+    /// `[VERA] AutomationAllowed=`: allow Wasm client modules (including a
+    /// player co-pilot) to send automated orders without a direct player
+    /// input event (RFC 0001 6i). Off by default; online rooms set this per
+    /// room rather than per client.
+    automation_allowed: bool,
+    /// `[VERA] Copilot=`: file name of the player-installed co-pilot module
+    /// in `<settings_dir>/Copilots/` (`ui.wasm`, RFC 0001 6i / 10). Empty
+    /// (off) by default; local preference only, never enters rules digest.
+    copilot: String,
     /// `[VERA] AutosaveMinutes=`: an offline match is saved every this many
     /// minutes of play (`persistence::autosave`), 0 never. 0 by default;
     /// read clamped to 0..=60.
@@ -377,6 +435,8 @@ pub(crate) struct RetailOptionsProfile {
     /// (Page Up) set it. Client presentation only: the frame reads it live,
     /// and the simulation never sees it.
     hd_art_on: bool,
+    // [VERA] Font, used only by client presentation.
+    font: crate::ui::main_menu_dialogs::options::ClientFont,
     /// `[VERA] TranslateChat=` and `TranslateMatches=`: the language other
     /// players' online chat is translated into (off by default) and whether
     /// a match's chat is too (on by default). Only the online lobby's Options
@@ -455,6 +515,51 @@ pub(crate) struct RetailOptionsProfile {
     /// the Options page keeps no box for it. Off by default, so the
     /// battlefield shows only gamemd's labels. Client presentation only.
     superweapon_building_timers: bool,
+    /// `[VERA] ExperimentalMaster=`: the switch over the Experimental page's
+    /// experimental gameplay and UI features. Off by default; while off every
+    /// feature under it is off and the page keeps their boxes as they were.
+    experimental_master: bool,
+    /// `[VERA] SidebarSixTabs=`: the sidebar splits its Vehicles tab into
+    /// Vehicles, Aircraft and Naval tabs (`render::sidebar_chrome_six_tabs`),
+    /// while `experimental_master` holds. Off by default. Client presentation
+    /// only: each player picks their own, outside the game's sync.
+    sidebar_six_tabs: bool,
+    /// `[VERA] PerFactoryQueues=`: every factory building has its own
+    /// production queue (`sim::production::per_factory`), while
+    /// `experimental_master` holds. Off by default. A rule switch
+    /// (`rules::personal_rules`): offline scenarios read it as `[General]
+    /// PerFactoryQueues=yes`; network rooms and a launcher's network matches
+    /// play without it.
+    per_factory_queues: bool,
+    /// `[VERA] TouchHudCompactDrawers=`: in 6-tab mode on Android, keep the
+    /// non-production Touch HUD drawers (Orders, Teams, Units, Powers) on the
+    /// 4-tab width rules instead of stretching them to 6-tab width. On by
+    /// default while `effective_six_tabs()` holds.
+    touch_hud_compact_drawers: bool,
+    /// `[VERA] LeftSupportPowerBar=`: moves support powers and superweapons
+    /// to an unlimited multi-column C&C 3-style left sidebar (1 slot per
+    /// provider building), while `experimental_master` holds. Off by default.
+    /// Client presentation only: outside the game's simulation and sync.
+    left_support_power_bar: bool,
+    /// `[VERA] LeftSupportPowerLayout=`: `split` (default) or `flow` column
+    /// arrangement for the experimental left support powers sidebar.
+    left_support_power_layout: LeftSupportPowerLayout,
+    /// `[VERA] LeftSupportPowerScale=`: `75` (default) or `100` percent cameo
+    /// scale for the experimental left support powers sidebar.
+    left_support_power_scale: LeftSupportPowerScale,
+    /// `[VERA] LeftSupportPowerNumbers=`: show `#1..#N` silo index badges on
+    /// multi-silo slots in the experimental left support powers sidebar.
+    /// Default off.
+    left_support_power_numbers: bool,
+    /// `[VERA] BuildPerimeter=`: draw the build area perimeter when placing a
+    /// building. Client presentation only.
+    build_perimeter: bool,
+    /// `[VERA] UpgradeSymbols=`: symbols of a unit's upgrade crate levels
+    /// under it and a pop-up when it gains one. Client presentation only.
+    /// Default on.
+    upgrade_symbols: bool,
+    /// Active Play Profile. Empty selects Basic.
+    active_profile: String,
 }
 
 /// The two process-start products obtained from one physical `VERA.INI`
@@ -464,9 +569,9 @@ pub(crate) struct RetailOptionsProfile {
 /// selects the frontend window, then rereads the complete profile later.
 /// Keeping both products explicit prevents game settings from sizing the shell.
 #[derive(Debug, Clone, PartialEq)]
-pub(crate) struct RetailOptionsLoad {
-    pub(crate) retained_profile: RetailOptionsProfile,
-    pub(crate) startup_shell_screen: ScreenSize,
+pub struct RetailOptionsLoad {
+    pub retained_profile: RetailOptionsProfile,
+    pub startup_shell_screen: ScreenSize,
 }
 
 impl Default for RetailOptionsProfile {
@@ -474,6 +579,9 @@ impl Default for RetailOptionsProfile {
         // Retail provenance: Options profile defaults —
         // `OptionsClass__SetDefaults` @ `0x005FA350`.
         Self {
+            launch_speed: None,
+            launch_difficulty: None,
+            launch_cheats: None,
             game_speed: 3,
             difficulty: 1,
             // Native relies on the static object's zero initialization for
@@ -511,10 +619,18 @@ impl Default for RetailOptionsProfile {
             sidebar: crate::ui::main_menu_dialogs::options::SidebarSize::Normal,
             sidebar_columns: crate::ui::main_menu_dialogs::options::SidebarColumns::Two,
             yr_original_style: false,
+            mix_edition_playlists: false,
             skip_intro: false,
             show_string_keys: false,
             mouse_wheel_zoom: false,
+            scroll_wheel_queue: false,
             touch_controls: true,
+            touch_camera_stick: true,
+            pinch_zoom: true,
+            #[cfg(target_os = "android")]
+            classic_touch: false,
+            #[cfg(target_os = "android")]
+            placement_offset: DEFAULT_PLACEMENT_OFFSET,
             right_click_orders: false,
             lock_cursor: false,
             vera_icon: cfg!(target_os = "android"),
@@ -523,6 +639,10 @@ impl Default for RetailOptionsProfile {
             smooth_sidebar: false,
             smooth_online_menus: false,
             wide_main_menu: false,
+            campaign_wide_layout: false,
+            campaign_faction_colors: false,
+            campaign_wait_for_input: false,
+            group_credits_digits: false,
             skirmish_panel_map: false,
             vsync: true,
             render_interpolation: true,
@@ -535,9 +655,15 @@ impl Default for RetailOptionsProfile {
             minimap_beacons: false,
             shift_queue_count: DEFAULT_SHIFT_QUEUE_COUNT,
             terrain_deformation: false,
+            fix_original_bugs: false,
+            unit_rebalance: false,
+            retail_pathfinding: false,
             skirmish_cheats: false,
             superweapon_limit: 0,
+        superweapon_limits: std::collections::BTreeMap::new(),
             wasm_budget: 0,
+            automation_allowed: false,
+            copilot: String::new(),
             autosave_minutes: 0,
             save_compression: false,
             solo_skirmish: false,
@@ -553,6 +679,7 @@ impl Default for RetailOptionsProfile {
             phobos: crate::util::phobos_launch::PhobosSetting::Auto,
             color_vision: crate::ui::main_menu_dialogs::options::ColorVisionMode::Off,
             hd_art_on: false,
+            font: Default::default(),
             chat_translation: Default::default(),
             language: None,
             skipped_update: String::new(),
@@ -567,6 +694,17 @@ impl Default for RetailOptionsProfile {
             compact_super_timers: false,
             grouped_super_timers: false,
             superweapon_building_timers: false,
+            experimental_master: false,
+            sidebar_six_tabs: false,
+            per_factory_queues: false,
+            touch_hud_compact_drawers: true,
+            left_support_power_bar: false,
+            left_support_power_layout: LeftSupportPowerLayout::default(),
+            left_support_power_scale: LeftSupportPowerScale::default(),
+            left_support_power_numbers: false,
+            build_perimeter: true,
+            upgrade_symbols: true,
+            active_profile: String::new(),
         }
     }
 }
@@ -577,13 +715,14 @@ impl Default for RetailOptionsProfile {
 /// groups explicit makes it impossible for the filesystem transaction to
 /// accidentally emit a partially modeled settings snapshot.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct FormattedProfileSections {
-    pub(crate) options: [(&'static str, String); 11],
-    pub(crate) video: [(&'static str, String); 3],
-    pub(crate) audio: [(&'static str, String); 7],
-    pub(crate) network: [(&'static str, String); 4],
+pub struct FormattedProfileSections {
+    pub options: [(&'static str, String); 11],
+    pub video: [(&'static str, String); 3],
+    pub audio: [(&'static str, String); 7],
+    pub network: [(&'static str, String); 4],
     /// VERA's own section, written after the native ones.
-    pub(crate) vera: [(&'static str, String); 59],
+    /// Android also stores the gesture choice and the two targeting offsets.
+    pub vera: [(&'static str, String); 85 + 3 * cfg!(target_os = "android") as usize],
 }
 
 impl RetailOptionsLoad {
@@ -591,7 +730,7 @@ impl RetailOptionsLoad {
     ///
     /// This is used when configuration is unavailable and by sealed capture
     /// after passing exact constructor defaults instead of operator argv.
-    pub(crate) fn without_settings(startup: &RetailStartupOptions) -> Self {
+    pub fn without_settings(startup: &RetailStartupOptions) -> Self {
         Self::from_ini_snapshot(startup, None)
     }
 
@@ -602,7 +741,7 @@ impl RetailOptionsLoad {
     /// no-snapshot path. Capture callers intentionally use
     /// [`Self::without_settings`] so user profile state cannot contaminate sealed
     /// capture output.
-    pub(crate) fn from_settings(ra2_dir: &Path, startup: &RetailStartupOptions) -> Self {
+    pub fn from_settings(ra2_dir: &Path, startup: &RetailStartupOptions) -> Self {
         Self::from_settings_with(ra2_dir, startup, |path| {
             crate::util::file_system::read(path)
         })
@@ -641,7 +780,7 @@ impl RetailOptionsLoad {
         Self::from_ini_snapshot(startup, Some(&ini))
     }
 
-    fn from_ini_snapshot(startup: &RetailStartupOptions, ini: Option<&IniFile>) -> Self {
+    pub fn from_ini_snapshot(startup: &RetailStartupOptions, ini: Option<&IniFile>) -> Self {
         let mut retained_profile = RetailOptionsProfile::from_startup(startup);
 
         // Retail provenance: WinMain's pre-window Video-only read and paired
@@ -679,14 +818,27 @@ impl RetailOptionsLoad {
             startup_shell_screen,
         }
     }
+
+    /// Apply the launcher's Lock Cursor override (`?lock-cursor=on|off` in the
+    /// browser, `VERA20K_LOCK_CURSOR=on|off` on desktop) for a non-capture
+    /// player launch. Returns true when it changed the retained profile so the
+    /// caller can persist it.
+    pub fn apply_lock_cursor_override(&mut self) -> bool {
+        let Some(on) = lock_cursor_override() else {
+            return false;
+        };
+        let changed = self.retained_profile.lock_cursor != on;
+        self.retained_profile.lock_cursor = on;
+        changed
+    }
 }
 
 impl RetailOptionsProfile {
-    pub(crate) fn unlocked_movies(&self, catalog: MovieCatalog) -> Vec<MovieEntry> {
+    pub fn unlocked_movies(&self, catalog: MovieCatalog) -> Vec<MovieEntry> {
         catalog.entries(self.movie_progress[catalog as usize])
     }
 
-    pub(crate) fn note_movie_played(&mut self, catalog: MovieCatalog, stem: &str) {
+    pub fn note_movie_played(&mut self, catalog: MovieCatalog, stem: &str) {
         catalog.note_played(&mut self.movie_progress[catalog as usize], stem);
     }
 
@@ -696,8 +848,14 @@ impl RetailOptionsProfile {
     /// Mode does not mount, so honouring `YROriginalStyle=yes` would leave the
     /// splash, menu and lobby without their art. The saved choice is kept for
     /// a start without RA2 Mode.
-    pub(crate) fn plays_yr_original_style(&self) -> bool {
+    pub fn plays_yr_original_style(&self) -> bool {
         self.yr_original_style && !crate::util::ra2_launch::enabled()
+    }
+
+    /// Whether the music mixes both editions' songs (`[VERA]
+    /// MixEditionPlaylists=`); off, each edition plays only its own.
+    pub fn mixes_edition_playlists(&self) -> bool {
+        self.mix_edition_playlists
     }
 
     /// `OptionsClass::Set_Score_Volume` at `0x005FA4A0` stores an upper-only
@@ -712,7 +870,7 @@ impl RetailOptionsProfile {
     ///
     /// A later INI read uses these values as its per-key defaults, so a present
     /// profile key overrides the switch while a missing key leaves it intact.
-    pub(crate) fn from_startup(startup: &RetailStartupOptions) -> Self {
+    pub fn from_startup(startup: &RetailStartupOptions) -> Self {
         Self {
             screen_width: startup.screen_width,
             screen_height: startup.screen_height,
@@ -730,7 +888,7 @@ impl RetailOptionsProfile {
 
     /// Apply all modeled fields through the shared native typed-reader service.
     /// Missing sections/keys preserve the current field value.
-    pub(crate) fn apply_ini(&mut self, ini: &IniFile) {
+    pub fn apply_ini(&mut self, ini: &IniFile) {
         // Retail provenance: complete typed profile load and field transforms —
         // `OptionsClass__ReadFromINI` @ `0x005FA620`.
         if let Some(options) = ini.section(OPTIONS_SECTION) {
@@ -810,15 +968,33 @@ impl RetailOptionsProfile {
                     vera.read_int("SidebarColumns", self.sidebar_columns.ini_value()),
                 );
             self.yr_original_style = vera.read_bool("YROriginalStyle", self.yr_original_style);
+            self.mix_edition_playlists =
+                vera.read_bool("MixEditionPlaylists", self.mix_edition_playlists);
             // `SkipStartupLogo=` named this switch while it skipped only the
             // logo; the writer drops it.
             let legacy_skip = vera.read_bool("SkipStartupLogo", self.skip_intro);
             self.skip_intro = vera.read_bool("SkipIntro", legacy_skip);
             self.show_string_keys = vera.read_bool("ShowStringKeys", self.show_string_keys);
             self.mouse_wheel_zoom = vera.read_bool("MouseWheelZoom", self.mouse_wheel_zoom);
+            self.scroll_wheel_queue = vera.read_bool("ScrollWheelQueue", self.scroll_wheel_queue);
             self.touch_controls = vera.read_bool("TouchControls", self.touch_controls);
+            self.touch_camera_stick = vera.read_bool("TouchCameraStick", self.touch_camera_stick);
+            self.pinch_zoom = vera.read_bool("PinchZoom", self.pinch_zoom);
+            #[cfg(target_os = "android")]
+            {
+                self.classic_touch = vera.read_bool("ClassicTouch", self.classic_touch);
+                self.choose_placement_offset([
+                    vera.read_int("PlacementOffsetX", self.placement_offset[0]),
+                    vera.read_int("PlacementOffsetY", self.placement_offset[1]),
+                ]);
+            }
             self.right_click_orders = vera.read_bool("RightClickOrders", self.right_click_orders);
-            self.lock_cursor = vera.read_bool("LockCursor", self.lock_cursor);
+            // A `LockCursor=yes` from before the lock held only during a match
+            // was the player's choice; its `no` was what every save wrote.
+            if vera.read_bool("LockCursor", false) {
+                self.lock_cursor = true;
+            }
+            self.lock_cursor = vera.read_bool(LOCK_CURSOR_KEY, self.lock_cursor);
             self.vera_icon = vera.read_bool("VeraIcon", self.vera_icon);
             if let Some(value) = vera.read_name("GraphicsAPI", 32) {
                 self.graphics_api = GraphicsApi::from_ini_value(value);
@@ -828,6 +1004,14 @@ impl RetailOptionsProfile {
             self.smooth_online_menus =
                 vera.read_bool("SmoothOnlineMenus", self.smooth_online_menus);
             self.wide_main_menu = vera.read_bool("WideMainMenu", self.wide_main_menu);
+            self.campaign_wide_layout =
+                vera.read_bool("CampaignWideLayout", self.campaign_wide_layout);
+            self.campaign_faction_colors =
+                vera.read_bool("CampaignFactionColors", self.campaign_faction_colors);
+            self.campaign_wait_for_input =
+                vera.read_bool("CampaignWaitForInput", self.campaign_wait_for_input);
+            self.group_credits_digits =
+                vera.read_bool("GroupCreditsDigits", self.group_credits_digits);
             self.skirmish_panel_map = vera.read_bool("SkirmishPanelMap", self.skirmish_panel_map);
             self.vsync = vera.read_bool("VSync", self.vsync);
             self.render_interpolation =
@@ -852,8 +1036,19 @@ impl RetailOptionsProfile {
             self.superweapon_limit = crate::rules::personal_rules::admitted_superweapon_limit(
                 vera.read_int("SuperweaponLimit", i32::from(self.superweapon_limit)),
             );
+            self.superweapon_limits = crate::rules::personal_rules::parse_superweapon_limits(
+                &vera.read_string("SuperweaponLimits", "", 512),
+            );
+            self.fix_original_bugs = vera.read_bool("FixOriginalBugs", self.fix_original_bugs);
+            self.unit_rebalance = vera.read_bool("UnitRebalance", self.unit_rebalance);
+            self.retail_pathfinding = vera.read_bool("RetailPathfinding", self.retail_pathfinding);
             self.wasm_budget =
                 u32::try_from(vera.read_int("WasmBudget", self.wasm_budget as i32)).unwrap_or(0);
+            self.automation_allowed =
+                vera.read_bool("AutomationAllowed", self.automation_allowed);
+            if let Some(raw_copilot) = vera.raw_value("Copilot") {
+                self.choose_copilot(raw_copilot.to_owned());
+            }
             self.auto_repair = vera.read_bool("AutoRepair", self.auto_repair);
             self.ra2_mode = vera.read_bool("RA2Mode", self.ra2_mode);
             self.minimap_beacons = vera.read_bool("MinimapBeacons", self.minimap_beacons);
@@ -884,6 +1079,38 @@ impl RetailOptionsProfile {
                 "SuperweaponBuildingTimers",
                 self.superweapon_building_timers,
             );
+            self.experimental_master =
+                vera.read_bool("ExperimentalMaster", self.experimental_master);
+            self.sidebar_six_tabs = vera.read_bool("SidebarSixTabs", self.sidebar_six_tabs);
+            self.per_factory_queues = vera.read_bool("PerFactoryQueues", self.per_factory_queues);
+            self.touch_hud_compact_drawers =
+                vera.read_bool("TouchHudCompactDrawers", self.touch_hud_compact_drawers);
+            self.left_support_power_bar =
+                vera.read_bool("LeftSupportPowerBar", self.left_support_power_bar);
+            if let Some(layout) = vera.read_name("LeftSupportPowerLayout", 24) {
+                self.left_support_power_layout = LeftSupportPowerLayout::from_ini_value(layout);
+            }
+            self.left_support_power_scale = LeftSupportPowerScale::from_ini_value(vera.read_int(
+                "LeftSupportPowerScale",
+                self.left_support_power_scale.ini_value(),
+            ));
+            self.left_support_power_numbers =
+                vera.read_bool("LeftSupportPowerNumbers", self.left_support_power_numbers);
+            // The retired Always value and unknown values read as off.
+            self.build_perimeter =
+                vera.read_int("BuildPerimeter", i32::from(self.build_perimeter)) == 1;
+            self.upgrade_symbols = vera.read_bool("UpgradeSymbols", self.upgrade_symbols);
+            let active_profile = vera.read_string("ActiveProfile", &self.active_profile, 64);
+            self.set_active_profile_id(&active_profile);
+            // Migrate the old Full preference only for the unassigned/default profile.
+            // A named profile, including a mod or legacy preset, always takes precedence.
+            if self.active_profile.is_empty()
+                && vera
+                    .read_name("MenuLevel", 16)
+                    .is_some_and(|level| level.eq_ignore_ascii_case("full"))
+            {
+                self.set_active_profile_id(crate::util::play_profiles::ADVANCED_PROFILE_ID);
+            }
             // Absent keeps the current value; a value this build does not know
             // reads as the native rule instead of hiding the original strip.
             self.health_bars = crate::ui::main_menu_dialogs::options::HealthBarMode::from_ini_value(
@@ -915,6 +1142,9 @@ impl RetailOptionsProfile {
                 );
             // Absent keeps the current value.
             self.hd_art_on = vera.read_bool("HdArt", self.hd_art_on);
+            if let Some(font) = vera.read_name("Font", 24) {
+                self.font = crate::ui::main_menu_dialogs::options::ClientFont::from_ini_value(font);
+            }
             // `off`, or a tag this build does not offer, is off.
             if let Some(value) = vera.read_name("TranslateChat", 16) {
                 self.chat_translation.language =
@@ -966,7 +1196,7 @@ impl RetailOptionsProfile {
     }
 
     /// Format the complete owned snapshot in `WriteToINI` field order.
-    pub(crate) fn formatted_sections(&self) -> FormattedProfileSections {
+    pub fn formatted_sections(&self) -> FormattedProfileSections {
         // Retail provenance: Options/Video/Audio write set, order, and lexical
         // forms — `OptionsClass__WriteToINI` @ `0x005FAD10`, helpers
         // `0x005275C0`, `0x00529560`, and `0x005285B0`.
@@ -1038,6 +1268,10 @@ impl RetailOptionsProfile {
                     "YROriginalStyle",
                     format_bool(self.yr_original_style).to_string(),
                 ),
+                (
+                    "MixEditionPlaylists",
+                    format_bool(self.mix_edition_playlists).to_string(),
+                ),
                 ("SkipIntro", format_bool(self.skip_intro).to_string()),
                 ("ShiftQueue", format_bool(self.shift_queue).to_string()),
                 ("ShiftQueueCount", self.shift_queue_count.to_string()),
@@ -1072,9 +1306,24 @@ impl RetailOptionsProfile {
                     format_bool(self.mouse_wheel_zoom).to_string(),
                 ),
                 (
+                    "ScrollWheelQueue",
+                    format_bool(self.scroll_wheel_queue).to_string(),
+                ),
+                (
                     "TouchControls",
                     format_bool(self.touch_controls).to_string(),
                 ),
+                #[cfg(target_os = "android")]
+                ("ClassicTouch", format_bool(self.classic_touch).to_string()),
+                #[cfg(target_os = "android")]
+                ("PlacementOffsetX", self.placement_offset[0].to_string()),
+                #[cfg(target_os = "android")]
+                ("PlacementOffsetY", self.placement_offset[1].to_string()),
+                (
+                    "TouchCameraStick",
+                    format_bool(self.touch_camera_stick).to_string(),
+                ),
+                ("PinchZoom", format_bool(self.pinch_zoom).to_string()),
                 (
                     "RightClickOrders",
                     format_bool(self.right_click_orders).to_string(),
@@ -1082,7 +1331,7 @@ impl RetailOptionsProfile {
                 ("HouseColorStrength", self.house_color_strength.to_string()),
                 ("Display", self.display.ini_value().to_owned()),
                 ("AudioOutput", self.audio_output.clone()),
-                ("LockCursor", format_bool(self.lock_cursor).to_string()),
+                (LOCK_CURSOR_KEY, format_bool(self.lock_cursor).to_string()),
                 ("VeraIcon", format_bool(self.vera_icon).to_string()),
                 ("GraphicsAPI", self.graphics_api.ini_value().to_owned()),
                 ("HealthBars", self.health_bars.ini_value().to_string()),
@@ -1100,6 +1349,22 @@ impl RetailOptionsProfile {
                     format_bool(self.smooth_online_menus).to_string(),
                 ),
                 ("WideMainMenu", format_bool(self.wide_main_menu).to_string()),
+                (
+                    "CampaignWideLayout",
+                    format_bool(self.campaign_wide_layout).to_string(),
+                ),
+                (
+                    "CampaignFactionColors",
+                    format_bool(self.campaign_faction_colors).to_string(),
+                ),
+                (
+                    "CampaignWaitForInput",
+                    format_bool(self.campaign_wait_for_input).to_string(),
+                ),
+                (
+                    "GroupCreditsDigits",
+                    format_bool(self.group_credits_digits).to_string(),
+                ),
                 (
                     "SkirmishPanelMap",
                     format_bool(self.skirmish_panel_map).to_string(),
@@ -1144,11 +1409,74 @@ impl RetailOptionsProfile {
                     format_bool(self.superweapon_building_timers).to_string(),
                 ),
                 (
+                    "ExperimentalMaster",
+                    format_bool(self.experimental_master).to_string(),
+                ),
+                (
+                    "SidebarSixTabs",
+                    format_bool(self.sidebar_six_tabs).to_string(),
+                ),
+                (
+                    "PerFactoryQueues",
+                    format_bool(self.per_factory_queues).to_string(),
+                ),
+                (
+                    "TouchHudCompactDrawers",
+                    format_bool(self.touch_hud_compact_drawers).to_string(),
+                ),
+                (
+                    "LeftSupportPowerBar",
+                    format_bool(self.left_support_power_bar).to_string(),
+                ),
+                (
+                    "LeftSupportPowerLayout",
+                    self.left_support_power_layout.ini_value().to_owned(),
+                ),
+                (
+                    "LeftSupportPowerScale",
+                    self.left_support_power_scale.ini_value().to_string(),
+                ),
+                (
+                    "LeftSupportPowerNumbers",
+                    format_bool(self.left_support_power_numbers).to_string(),
+                ),
+                (
+                    "BuildPerimeter",
+                    i32::from(self.build_perimeter).to_string(),
+                ),
+                (
+                    "UpgradeSymbols",
+                    format_bool(self.upgrade_symbols).to_string(),
+                ),
+                (
                     "TerrainDeformation",
                     format_bool(self.terrain_deformation).to_string(),
                 ),
                 ("SuperweaponLimit", self.superweapon_limit.to_string()),
+                (
+                    "SuperweaponLimits",
+                    crate::rules::personal_rules::format_superweapon_limits(
+                        &self.superweapon_limits,
+                    ),
+                ),
+                (
+                    "FixOriginalBugs",
+                    format_bool(self.fix_original_bugs).to_string(),
+                ),
+                (
+                    "UnitRebalance",
+                    format_bool(self.unit_rebalance).to_string(),
+                ),
+                (
+                    "RetailPathfinding",
+                    format_bool(self.retail_pathfinding).to_string(),
+                ),
                 ("WasmBudget", self.wasm_budget.to_string()),
+                (
+                    "AutomationAllowed",
+                    format_bool(self.automation_allowed).to_string(),
+                ),
+                ("Copilot", self.copilot.clone()),
                 (
                     "SkirmishCheats",
                     format_bool(self.skirmish_cheats).to_string(),
@@ -1169,12 +1497,14 @@ impl RetailOptionsProfile {
                 ),
                 ("ColorVisionMode", self.color_vision.ini_value().to_string()),
                 ("HdArt", format_bool(self.hd_art_on).to_string()),
+                ("Font", self.font.ini_value().to_owned()),
+                ("ActiveProfile", self.active_profile.clone()),
             ],
         }
     }
 
     /// Transform one raw profile snapshot without performing filesystem I/O.
-    pub(crate) fn transform_settings(&self, input: &[u8]) -> Vec<u8> {
+    pub fn transform_settings(&self, input: &[u8]) -> Vec<u8> {
         let formatted = self.formatted_sections();
         let output = apply_formatted_section(input, OPTIONS_SECTION, &formatted.options);
         let output = apply_formatted_section(&output, VIDEO_SECTION, &formatted.video);
@@ -1208,6 +1538,7 @@ impl RetailOptionsProfile {
             &output,
             VERA_SECTION,
             &[
+                "MenuLevel",
                 "RA2Look",
                 "SoundDefaultsApplied",
                 "SkipStartupLogo",
@@ -1226,25 +1557,25 @@ impl RetailOptionsProfile {
     /// `NotFound` is the only read failure that permits creating a new file.
     /// Refusing to replace other unreadable inputs prevents a partial snapshot
     /// from destroying profile bytes owned by other systems.
-    pub(crate) fn commit_settings(&self, ra2_dir: &Path) -> io::Result<()> {
+    pub fn commit_settings(&self, ra2_dir: &Path) -> io::Result<()> {
         profile_file::update(ra2_dir, |input| self.transform_settings(input))
     }
 
     /// WOL Options' writer `0x0077DFD0`: the nine `[WOnline]` keys in the
     /// reader's order, `WriteInt` decimal then `WriteBool` yes/no, and then
     /// `INIClass::Save`. Every other section and key is left as it is.
-    pub(crate) fn commit_wol_preferences(&self, ra2_dir: &Path) -> io::Result<()> {
+    pub fn commit_wol_preferences(&self, ra2_dir: &Path) -> io::Result<()> {
         profile_file::update(ra2_dir, |input| self.transform_wol_preferences(input))
     }
 
     /// The online lobby Options page's writer for `[VERA] TranslateChat=` and
     /// `TranslateMatches=` alone.
-    pub(crate) fn commit_chat_translation(&self, ra2_dir: &Path) -> io::Result<()> {
+    pub fn commit_chat_translation(&self, ra2_dir: &Path) -> io::Result<()> {
         profile_file::update(ra2_dir, |input| self.transform_chat_translation(input))
     }
 
     /// The updater's Skip This Version writer: `[VERA] SkipUpdate=` alone.
-    pub(crate) fn commit_skipped_update(&self, settings_dir: &Path) -> io::Result<()> {
+    pub fn commit_skipped_update(&self, settings_dir: &Path) -> io::Result<()> {
         profile_file::update(settings_dir, |input| self.transform_skipped_update(input))
     }
 
@@ -1257,7 +1588,7 @@ impl RetailOptionsProfile {
     }
 
     /// The online sign-in's writer: `[VERA] OnlineName=` alone.
-    pub(crate) fn commit_online_name(&self, settings_dir: &Path) -> io::Result<()> {
+    pub fn commit_online_name(&self, settings_dir: &Path) -> io::Result<()> {
         profile_file::update(settings_dir, |input| self.transform_online_name(input))
     }
 
@@ -1270,7 +1601,7 @@ impl RetailOptionsProfile {
     }
 
     /// The player card's writer: `[VERA] OnlineLocale=` alone.
-    pub(crate) fn commit_online_locale(&self, settings_dir: &Path) -> io::Result<()> {
+    pub fn commit_online_locale(&self, settings_dir: &Path) -> io::Result<()> {
         profile_file::update(settings_dir, |input| self.transform_online_locale(input))
     }
 
@@ -1329,8 +1660,8 @@ impl RetailOptionsProfile {
 
     /// Injectable form of [`Self::commit_settings`] used to verify the physical
     /// one-read/one-write transaction without touching a user's profile.
-    #[cfg(test)]
-    pub(crate) fn commit_settings_with<Read, Write>(
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn commit_settings_with<Read, Write>(
         &self,
         ra2_dir: &Path,
         read: Read,
@@ -1348,236 +1679,438 @@ impl RetailOptionsProfile {
 /// profile changes only through the operations below it.
 impl RetailOptionsProfile {
     // [Options]
-    pub(crate) fn game_speed(&self) -> i32 {
-        self.game_speed
+    pub fn game_speed(&self) -> i32 {
+        self.launch_speed.unwrap_or(self.game_speed)
     }
-    pub(crate) fn difficulty(&self) -> i32 {
-        self.difficulty
+    pub fn difficulty(&self) -> i32 {
+        self.launch_difficulty.unwrap_or(self.difficulty)
     }
-    pub(crate) fn scroll_rate(&self) -> i32 {
+    pub fn scroll_rate(&self) -> i32 {
         self.scroll_rate
     }
-    pub(crate) fn detail_level(&self) -> i32 {
+    pub fn detail_level(&self) -> i32 {
         self.detail_level
     }
-    pub(crate) fn unit_action_lines(&self) -> bool {
+    pub fn unit_action_lines(&self) -> bool {
         self.unit_action_lines
     }
-    pub(crate) fn show_hidden(&self) -> bool {
+    pub fn show_hidden(&self) -> bool {
         self.show_hidden
     }
-    pub(crate) fn tooltips(&self) -> bool {
+    pub fn tooltips(&self) -> bool {
         self.tooltips
     }
 
     // [Video]
     /// `ScreenWidth` and `ScreenHeight`, the game's screen size.
-    pub(crate) fn screen_size(&self) -> (i32, i32) {
+    pub fn screen_size(&self) -> (i32, i32) {
         (self.screen_width, self.screen_height)
     }
 
     // [Audio]
-    pub(crate) fn sound_volume(&self) -> f32 {
+    pub fn sound_volume(&self) -> f32 {
         self.sound_volume
     }
-    pub(crate) fn voice_volume(&self) -> f32 {
+    pub fn voice_volume(&self) -> f32 {
         self.voice_volume
     }
-    pub(crate) fn score_volume(&self) -> f32 {
+    pub fn score_volume(&self) -> f32 {
         self.score_volume
     }
-    pub(crate) fn is_score_repeat(&self) -> bool {
+    pub fn is_score_repeat(&self) -> bool {
         self.is_score_repeat
     }
-    pub(crate) fn is_score_shuffle(&self) -> bool {
+    pub fn is_score_shuffle(&self) -> bool {
         self.is_score_shuffle
     }
-    pub(crate) fn in_game_music(&self) -> bool {
+    pub fn in_game_music(&self) -> bool {
         self.in_game_music
     }
 
     // [WOnline]
-    pub(crate) fn wol_preferences(&self) -> WolPreferences {
+    pub fn wol_preferences(&self) -> WolPreferences {
         self.wol_preferences
     }
 
     // [VERA]
-    pub(crate) fn full_screen(&self) -> bool {
+    pub fn full_screen(&self) -> bool {
         self.full_screen
     }
-    pub(crate) fn zoom(&self) -> Zoom {
+    pub fn zoom(&self) -> Zoom {
         self.zoom
     }
-    pub(crate) fn original_shape(&self) -> bool {
+    pub fn original_shape(&self) -> bool {
         self.original_shape
     }
-    pub(crate) fn sidebar(&self) -> SidebarSize {
+    pub fn sidebar(&self) -> SidebarSize {
         self.sidebar
     }
-    pub(crate) fn sidebar_columns(&self) -> SidebarColumns {
+    pub fn sidebar_columns(&self) -> SidebarColumns {
         self.sidebar_columns
     }
-    pub(crate) fn skip_intro(&self) -> bool {
+    pub fn skip_intro(&self) -> bool {
         self.skip_intro
     }
-    pub(crate) fn show_string_keys(&self) -> bool {
+    pub fn show_string_keys(&self) -> bool {
         self.show_string_keys
     }
-    pub(crate) fn mouse_wheel_zoom(&self) -> bool {
+    pub fn mouse_wheel_zoom(&self) -> bool {
         self.mouse_wheel_zoom
     }
+    pub fn scroll_wheel_queue(&self) -> bool {
+        self.scroll_wheel_queue
+    }
     #[cfg(target_os = "android")]
-    pub(crate) fn touch_controls(&self) -> bool {
+    pub fn touch_controls(&self) -> bool {
         self.touch_controls
     }
-    pub(crate) fn right_click_orders(&self) -> bool {
+    #[cfg(target_os = "android")]
+    pub fn touch_camera_stick(&self) -> bool {
+        self.touch_camera_stick
+    }
+    pub fn pinch_zoom(&self) -> bool {
+        self.pinch_zoom
+    }
+    #[cfg(target_os = "android")]
+    pub fn classic_touch(&self) -> bool {
+        self.classic_touch
+    }
+    #[cfg(target_os = "android")]
+    pub fn placement_offset(&self) -> [i32; 2] {
+        self.placement_offset
+    }
+    #[cfg(target_os = "android")]
+    pub fn choose_placement_offset(&mut self, offset: [i32; 2]) {
+        self.placement_offset =
+            offset.map(|n| n.clamp(-PLACEMENT_OFFSET_LIMIT, PLACEMENT_OFFSET_LIMIT));
+    }
+    pub fn right_click_orders(&self) -> bool {
         self.right_click_orders
     }
-    pub(crate) fn lock_cursor(&self) -> bool {
+    pub fn lock_cursor(&self) -> bool {
         self.lock_cursor
     }
-    pub(crate) fn vera_icon(&self) -> bool {
+    pub fn vera_icon(&self) -> bool {
         self.vera_icon
     }
-    pub(crate) fn graphics_api(&self) -> GraphicsApi {
+    pub fn graphics_api(&self) -> GraphicsApi {
         self.graphics_api
     }
-    pub(crate) fn wide_main_menu(&self) -> bool {
+
+    /// Use the widescreen campaign page when the display and artwork fit.
+    pub fn campaign_wide_layout(&self) -> bool {
+        self.campaign_wide_layout
+    }
+
+    /// Use fixed side colors for campaign objectives, messages and credits.
+    pub fn campaign_faction_colors(&self) -> bool {
+        self.campaign_faction_colors
+    }
+
+    /// Wait for a key or click on the completed offline campaign page.
+    pub fn campaign_wait_for_input(&self) -> bool {
+        self.campaign_wait_for_input
+    }
+
+    /// Optional grouping for the player's sidebar money counter.
+    pub fn group_credits_digits(&self) -> bool {
+        self.group_credits_digits
+    }
+
+    pub fn wide_main_menu(&self) -> bool {
         self.wide_main_menu
     }
-    pub(crate) fn skirmish_panel_map(&self) -> bool {
+    pub fn skirmish_panel_map(&self) -> bool {
         self.skirmish_panel_map
     }
-    pub(crate) fn vsync(&self) -> bool {
+    pub fn vsync(&self) -> bool {
         self.vsync
     }
-    pub(crate) fn render_interpolation(&self) -> bool {
+    pub fn render_interpolation(&self) -> bool {
         self.render_interpolation
     }
-    pub(crate) fn high_refresh_rate_in_battle(&self) -> bool {
+    pub fn high_refresh_rate_in_battle(&self) -> bool {
         self.high_refresh_rate_in_battle
     }
-    pub(crate) fn house_color_strength(&self) -> u8 {
+    pub fn house_color_strength(&self) -> u8 {
         self.house_color_strength
     }
-    pub(crate) fn shift_queue(&self) -> bool {
+    pub fn shift_queue(&self) -> bool {
         self.shift_queue
     }
-    pub(crate) fn shift_queue_count(&self) -> u32 {
+    pub fn shift_queue_count(&self) -> u32 {
         self.shift_queue_count
     }
-    pub(crate) fn auto_repair(&self) -> bool {
+    pub fn auto_repair(&self) -> bool {
         self.auto_repair
     }
-    pub(crate) fn minimap_beacons(&self) -> bool {
+    pub fn minimap_beacons(&self) -> bool {
         self.minimap_beacons
     }
-    pub(crate) fn terrain_deformation(&self) -> bool {
+
+    /// The player's own rules for startup and an offline skirmish probe.
+    pub fn personal_rules(&self) -> crate::rules::personal_rules::PersonalRules {
+        let mut rules = crate::rules::personal_rules::PersonalRules::default();
+        rules.set_terrain_deformation(self.terrain_deformation());
+        rules.set_superweapon_limit(i32::from(self.superweapon_limit()));
+        for (name, limit) in self.superweapon_limits() {
+            rules.set_superweapon_limit_for(name, i32::from(*limit));
+        }
+        rules.set_fix_original_bugs(self.fix_original_bugs());
+        rules.set_unit_rebalance(self.unit_rebalance());
+        rules.set_retail_pathfinding(self.retail_pathfinding());
+        rules.set_building_production_queue(self.building_production_queue());
+        rules.set_original_ai(self.original_ai());
+        rules.set_per_factory_queues(self.effective_per_factory_queues());
+        rules.set_wasm_budget(self.wasm_budget());
+        rules.set_automation_allowed(self.automation_allowed());
+        rules
+    }
+
+    pub fn terrain_deformation(&self) -> bool {
         self.terrain_deformation
     }
-    pub(crate) fn skirmish_cheats(&self) -> bool {
-        self.skirmish_cheats
+    pub fn skirmish_cheats(&self) -> bool {
+        self.launch_cheats.unwrap_or(self.skirmish_cheats)
     }
-    pub(crate) fn superweapon_limit(&self) -> u8 {
+    pub fn superweapon_limit(&self) -> u8 {
         self.superweapon_limit
     }
-    pub(crate) fn wasm_budget(&self) -> u32 {
+    /// The Game Options' Superweapons page, keyed by the name `SuperWeapon=`
+    /// writes.
+    pub fn superweapon_limits(&self) -> &std::collections::BTreeMap<String, u8> {
+        &self.superweapon_limits
+    }
+
+    pub fn set_superweapon_limits(
+        &mut self,
+        limits: std::collections::BTreeMap<String, u8>,
+    ) {
+        self.superweapon_limits = limits;
+    }
+    pub fn fix_original_bugs(&self) -> bool {
+        self.fix_original_bugs
+    }
+    pub fn unit_rebalance(&self) -> bool {
+        self.unit_rebalance
+    }
+    pub fn set_unit_rebalance(&mut self, on: bool) {
+        self.unit_rebalance = on;
+    }
+
+    pub fn retail_pathfinding(&self) -> bool {
+        self.retail_pathfinding
+    }
+    pub fn wasm_budget(&self) -> u32 {
         self.wasm_budget
     }
-    pub(crate) fn autosave_minutes(&self) -> u8 {
+    pub fn automation_allowed(&self) -> bool {
+        self.automation_allowed
+    }
+    pub fn set_automation_allowed(&mut self, on: bool) {
+        self.automation_allowed = on;
+    }
+    pub fn copilot(&self) -> &str {
+        &self.copilot
+    }
+    /// Sets the selected player co-pilot `.wasm` file name in `Copilots/`.
+    /// Empty or invalid file names clear the selection to Off.
+    pub fn choose_copilot(&mut self, file: String) {
+        let trimmed = file.trim();
+        if !trimmed.is_empty() && crate::skirmish_launch::valid_bot_file_name(trimmed) {
+            self.copilot = trimmed.to_owned();
+        } else {
+            self.copilot.clear();
+        }
+    }
+    pub fn autosave_minutes(&self) -> u8 {
         self.autosave_minutes
     }
-    pub(crate) fn save_compression(&self) -> bool {
+    pub fn save_compression(&self) -> bool {
         self.save_compression
     }
-    pub(crate) fn solo_skirmish(&self) -> bool {
+    pub fn solo_skirmish(&self) -> bool {
         self.solo_skirmish
     }
-    pub(crate) fn movie_subtitle_outline(&self) -> bool {
+    pub fn movie_subtitle_outline(&self) -> bool {
         self.movie_subtitle_outline
     }
-    pub(crate) fn commander_feedback(&self) -> bool {
+    pub fn commander_feedback(&self) -> bool {
         self.commander_feedback
     }
-    pub(crate) fn custom_end_game_banner(&self) -> bool {
+    pub fn custom_end_game_banner(&self) -> bool {
         self.custom_end_game_banner
     }
-    pub(crate) fn custom_end_game_score(&self) -> bool {
+    pub fn custom_end_game_score(&self) -> bool {
         self.custom_end_game_score
     }
-    pub(crate) fn custom_end_game_movie(&self) -> bool {
+    pub fn custom_end_game_movie(&self) -> bool {
         self.custom_end_game_movie
     }
-    pub(crate) fn health_bars(&self) -> HealthBarMode {
+    pub fn health_bars(&self) -> HealthBarMode {
         self.health_bars
     }
-    pub(crate) fn ares(&self) -> AresSetting {
+    pub fn ares(&self) -> AresSetting {
         self.ares
     }
-    pub(crate) fn kratos(&self) -> KratosSetting {
+    pub fn kratos(&self) -> KratosSetting {
         self.kratos
     }
-    pub(crate) fn npatch(&self) -> NpatchSetting {
+    pub fn npatch(&self) -> NpatchSetting {
         self.npatch
     }
-    pub(crate) fn phobos(&self) -> crate::util::phobos_launch::PhobosSetting {
+    pub fn phobos(&self) -> crate::util::phobos_launch::PhobosSetting {
         self.phobos
     }
-    pub(crate) fn ra2_mode(&self) -> bool {
+    pub fn ra2_mode(&self) -> bool {
         self.ra2_mode
     }
-    pub(crate) fn color_vision(&self) -> ColorVisionMode {
+    pub fn color_vision(&self) -> ColorVisionMode {
         self.color_vision
     }
-    pub(crate) fn hd_art_on(&self) -> bool {
+    pub fn font(&self) -> crate::ui::main_menu_dialogs::options::ClientFont {
+        self.font
+    }
+
+    pub fn choose_font(&mut self, font: crate::ui::main_menu_dialogs::options::ClientFont) {
+        self.font = font;
+    }
+
+    pub fn hd_art_on(&self) -> bool {
         self.hd_art_on
     }
-    pub(crate) fn chat_translation(&self) -> ChatTranslation {
+    pub fn chat_translation(&self) -> ChatTranslation {
         self.chat_translation
     }
-    pub(crate) fn language(&self) -> Option<&str> {
+    pub fn language(&self) -> Option<&str> {
         self.language.as_deref()
     }
-    pub(crate) fn skipped_update(&self) -> &str {
+    pub fn skipped_update(&self) -> &str {
         &self.skipped_update
     }
-    pub(crate) fn online_name(&self) -> &str {
+    pub fn online_name(&self) -> &str {
         &self.online_name
     }
-    pub(crate) fn online_locale(&self) -> i32 {
+    pub fn online_locale(&self) -> i32 {
         self.online_locale
     }
-    pub(crate) fn display(&self) -> &DisplayTarget {
+    pub fn display(&self) -> &DisplayTarget {
         &self.display
     }
-    pub(crate) fn audio_output(&self) -> &str {
+    pub fn audio_output(&self) -> &str {
         &self.audio_output
     }
-    pub(crate) fn detailed_eva_text(&self) -> bool {
+    pub fn detailed_eva_text(&self) -> bool {
         self.detailed_eva_text
     }
-    pub(crate) fn convenience_help(&self) -> bool {
+    pub fn convenience_help(&self) -> bool {
         self.convenience_help
     }
-    pub(crate) fn building_production_queue(&self) -> bool {
+    pub fn building_production_queue(&self) -> bool {
         self.building_production_queue
     }
-    pub(crate) fn original_ai(&self) -> bool {
+    pub fn original_ai(&self) -> bool {
         self.original_ai
     }
-    pub(crate) fn compact_super_timers(&self) -> bool {
+    pub fn compact_super_timers(&self) -> bool {
         self.compact_super_timers
     }
-    pub(crate) fn grouped_super_timers(&self) -> bool {
+    pub fn grouped_super_timers(&self) -> bool {
         self.grouped_super_timers
     }
-    pub(crate) fn superweapon_building_timers(&self) -> bool {
+    pub fn superweapon_building_timers(&self) -> bool {
         self.superweapon_building_timers
+    }
+    /// Whether the six-tab sidebar draws: its box under the experimental
+    /// master switch.
+    pub fn effective_six_tabs(&self) -> bool {
+        self.experimental_master && self.sidebar_six_tabs
+    }
+    /// Whether the next offline scenario plays per-factory queues: their box
+    /// under the experimental master switch.
+    pub fn effective_per_factory_queues(&self) -> bool {
+        self.experimental_master && self.per_factory_queues
+    }
+    /// Whether non-production Touch HUD drawers keep 4-tab width while 6-tab
+    /// mode is active.
+    pub fn effective_compact_non_build_drawers(&self) -> bool {
+        self.effective_six_tabs() && self.touch_hud_compact_drawers
+    }
+
+    /// Whether the experimental Left Support Powers sidebar draws: its box
+    /// under the experimental master switch.
+    pub fn effective_left_sw_bar(&self) -> bool {
+        self.experimental_master && self.left_support_power_bar
+    }
+
+    pub fn left_support_power_layout(&self) -> LeftSupportPowerLayout {
+        self.left_support_power_layout
+    }
+
+    pub fn left_support_power_scale(&self) -> LeftSupportPowerScale {
+        self.left_support_power_scale
+    }
+
+    pub fn left_support_power_numbers(&self) -> bool {
+        self.left_support_power_numbers
+    }
+
+    pub fn build_perimeter(&self) -> bool {
+        self.build_perimeter
+    }
+
+    /// Whether the experimental build area perimeter draws while its master
+    /// switch and its own tick are both on.
+    pub fn effective_build_perimeter(&self) -> bool {
+        self.experimental_master && self.build_perimeter
+    }
+
+    /// `[VERA] UpgradeSymbols=`: upgrade crate symbols under units.
+    pub fn upgrade_symbols(&self) -> bool {
+        self.upgrade_symbols
+    }
+
+    /// Update `[VERA] UpgradeSymbols=`.
+    pub fn set_upgrade_symbols(&mut self, on: bool) {
+        self.upgrade_symbols = on;
+    }
+
+    /// Currently active Play Profile id (`"default"` when unset).
+    pub fn active_profile_id(&self) -> &str {
+        if self.active_profile.is_empty() {
+            crate::util::play_profiles::DEFAULT_PROFILE_ID
+        } else {
+            self.active_profile.as_str()
+        }
+    }
+
+    /// Record the active Play Profile id (empty or `"default"` clears the key).
+    pub fn set_active_profile_id(&mut self, id: &str) {
+        let trimmed = id.trim();
+        if trimmed.is_empty()
+            || trimmed.eq_ignore_ascii_case(crate::util::play_profiles::DEFAULT_PROFILE_ID)
+        {
+            self.active_profile.clear();
+        } else {
+            self.active_profile = crate::util::play_profiles::canonical_profile_id(trimmed);
+        }
+    }
+
+    /// Update the extra skirmish rule toggles exposed in Skirmish Game Options.
+    pub fn set_skirmish_rule_switches(
+        &mut self,
+        original_ai: bool,
+        building_production_queue: bool,
+        auto_repair: bool,
+    ) {
+        self.original_ai = original_ai;
+        self.building_production_queue = building_production_queue;
+        self.auto_repair = auto_repair;
     }
 
     /// Whether an Options page box shows ticked from the profile: false for
     /// Full Screen and the FPS readout, which it does not store.
-    pub(crate) fn box_ticked(&self, id: LauncherCheckboxId) -> bool {
+    pub fn box_ticked(&self, id: LauncherCheckboxId) -> bool {
         self.stored_box(id).is_some_and(|on| *on)
     }
 
@@ -1586,7 +2119,7 @@ impl RetailOptionsProfile {
     /// the simulation never reads it, and the frame reads it live. Startup
     /// publishes it before an `AppState` exists: `render/` only ever sees a
     /// plain matrix.
-    pub(crate) fn color_vision_matrix(&self) -> Option<crate::render::color_vision::Mat3> {
+    pub fn color_vision_matrix(&self) -> Option<crate::render::color_vision::Mat3> {
         use crate::render::color_vision as cv;
         use crate::ui::main_menu_dialogs::options::ColorVisionMode as Mode;
         match self.color_vision {
@@ -1599,19 +2132,19 @@ impl RetailOptionsProfile {
 
     /// Whether VERA's HD radar draws (`[VERA] HdRadar=`); a capture takes its
     /// profile's choice (`CaptureRun::choices`).
-    pub(crate) fn draws_hd_radar(&self, capture: Option<&CapturePresentation>) -> bool {
+    pub fn draws_hd_radar(&self, capture: Option<&CapturePresentation>) -> bool {
         capture.map_or(self.hd_radar, |capture| capture.hd_radar)
     }
 
     /// Whether VERA's smooth sidebar draws (`[VERA] SmoothSidebar=`); a
     /// capture takes its profile's choice.
-    pub(crate) fn draws_smooth_sidebar(&self, capture: Option<&CapturePresentation>) -> bool {
+    pub fn draws_smooth_sidebar(&self, capture: Option<&CapturePresentation>) -> bool {
         capture.map_or(self.smooth_sidebar, |capture| capture.smooth_sidebar)
     }
 
     /// The Sidebar size the match frame uses; a capture takes its own,
     /// Normal unless its profile says.
-    pub(crate) fn sidebar_size(&self, capture: Option<&CapturePresentation>) -> SidebarSize {
+    pub fn sidebar_size(&self, capture: Option<&CapturePresentation>) -> SidebarSize {
         capture.map_or(self.sidebar, |capture| capture.sidebar)
     }
 
@@ -1619,7 +2152,7 @@ impl RetailOptionsProfile {
     /// (`[VERA] HdMapPreviews=`, `app::map_picture`). Captures keep the map's
     /// `[PreviewPack]` picture, which retail comparisons check, and the
     /// browser build cannot start the hidden run that draws one.
-    pub(crate) fn shows_hd_map_previews(&self, capture: Option<&CapturePresentation>) -> bool {
+    pub fn shows_hd_map_previews(&self, capture: Option<&CapturePresentation>) -> bool {
         crate::ui::main_menu_dialogs::options::HAS_HD_MAP_PREVIEWS
             && capture.is_none()
             && self.hd_map_previews
@@ -1628,7 +2161,7 @@ impl RetailOptionsProfile {
     /// Whether VERA's online client draws its enlarged art smoothed
     /// (`[VERA] SmoothOnlineMenus=`). The native-UI diagnostics, the only
     /// sessions without that client, keep their art's own pixels.
-    pub(crate) fn draws_smooth_online_menus(&self, native_shell_ui: bool) -> bool {
+    pub fn draws_smooth_online_menus(&self, native_shell_ui: bool) -> bool {
         self.smooth_online_menus && !native_shell_ui
     }
 }
@@ -1646,13 +2179,21 @@ macro_rules! stored_box {
             C::ShowHidden => $($borrow)+ $profile.show_hidden,
             C::OriginalShape => $($borrow)+ $profile.original_shape,
             C::YrOriginalStyle => $($borrow)+ $profile.yr_original_style,
+            C::MixEditionPlaylists => $($borrow)+ $profile.mix_edition_playlists,
             C::ShiftQueue => $($borrow)+ $profile.shift_queue,
             C::AutoRepair => $($borrow)+ $profile.auto_repair,
             #[cfg(target_os = "android")]
             C::Ra2Mode => $($borrow)+ $profile.ra2_mode,
             C::MouseWheelZoom => $($borrow)+ $profile.mouse_wheel_zoom,
+            C::ScrollWheelQueue => $($borrow)+ $profile.scroll_wheel_queue,
             #[cfg(target_os = "android")]
             C::TouchControls => $($borrow)+ $profile.touch_controls,
+            #[cfg(target_os = "android")]
+            C::TouchCameraStick => $($borrow)+ $profile.touch_camera_stick,
+            #[cfg(target_os = "android")]
+            C::PinchZoom => $($borrow)+ $profile.pinch_zoom,
+            #[cfg(target_os = "android")]
+            C::ClassicTouch => $($borrow)+ $profile.classic_touch,
             C::RightClickOrders => $($borrow)+ $profile.right_click_orders,
             C::MinimapBeacons => $($borrow)+ $profile.minimap_beacons,
             C::LockCursor => $($borrow)+ $profile.lock_cursor,
@@ -1675,8 +2216,18 @@ macro_rules! stored_box {
             C::ConvenienceHelp => $($borrow)+ $profile.convenience_help,
             C::BuildingProductionQueue => $($borrow)+ $profile.building_production_queue,
             C::OriginalAi => $($borrow)+ $profile.original_ai,
+            C::AutomationAllowed => $($borrow)+ $profile.automation_allowed,
             C::CompactSuperTimers => $($borrow)+ $profile.compact_super_timers,
             C::GroupedSuperTimers => $($borrow)+ $profile.grouped_super_timers,
+            #[cfg(target_os = "android")]
+            C::TouchHudCompactDrawers => $($borrow)+ $profile.touch_hud_compact_drawers,
+            C::ExperimentalMaster => $($borrow)+ $profile.experimental_master,
+            C::SidebarSixTabs => $($borrow)+ $profile.sidebar_six_tabs,
+            C::PerFactoryQueues => $($borrow)+ $profile.per_factory_queues,
+            C::LeftSupportPowerBar => $($borrow)+ $profile.left_support_power_bar,
+            C::LeftSupportPowerNumbers => $($borrow)+ $profile.left_support_power_numbers,
+            C::BuildPerimeter => $($borrow)+ $profile.build_perimeter,
+            C::AllowCheats => $($borrow)+ $profile.skirmish_cheats,
         })
     }};
 }
@@ -1694,109 +2245,133 @@ impl RetailOptionsProfile {
 
     /// An Options page box ticked or unticked, which the profile keeps at
     /// once; Full Screen and the FPS readout keep nothing here.
-    pub(crate) fn tick_box(&mut self, id: LauncherCheckboxId, on: bool) {
+    pub fn tick_box(&mut self, id: LauncherCheckboxId, on: bool) {
         if let Some(stored) = self.stored_box_mut(id) {
             *stored = on;
         }
     }
 
     /// The Options page's Zoom list.
-    pub(crate) fn choose_zoom(&mut self, zoom: Zoom) {
+    pub fn choose_zoom(&mut self, zoom: Zoom) {
         self.zoom = zoom;
     }
 
     /// The Options page's Sidebar list.
-    pub(crate) fn choose_sidebar(&mut self, sidebar: SidebarSize) {
+    pub fn choose_sidebar(&mut self, sidebar: SidebarSize) {
         self.sidebar = sidebar;
     }
 
     /// The Options page's Sidebar Columns list.
-    pub(crate) fn choose_sidebar_columns(&mut self, columns: SidebarColumns) {
+    pub fn choose_sidebar_columns(&mut self, columns: SidebarColumns) {
         self.sidebar_columns = columns;
     }
 
     /// The Options page's Health Bars list.
-    pub(crate) fn choose_health_bars(&mut self, mode: HealthBarMode) {
+    pub fn choose_health_bars(&mut self, mode: HealthBarMode) {
         self.health_bars = mode;
     }
 
     /// The Options page's Ares list, read at the next start.
-    pub(crate) fn choose_ares(&mut self, setting: AresSetting) {
+    pub fn choose_ares(&mut self, setting: AresSetting) {
         self.ares = setting;
     }
 
     /// The Options page's Kratos list, read at the next start.
-    pub(crate) fn choose_kratos(&mut self, setting: KratosSetting) {
+    pub fn choose_kratos(&mut self, setting: KratosSetting) {
         self.kratos = setting;
     }
 
     /// The Options page's NPatch list, read at the next start.
-    pub(crate) fn choose_npatch(&mut self, setting: NpatchSetting) {
+    pub fn choose_npatch(&mut self, setting: NpatchSetting) {
         self.npatch = setting;
     }
 
     /// The Options page's Phobos list, read at the next start.
-    pub(crate) fn choose_phobos(&mut self, setting: crate::util::phobos_launch::PhobosSetting) {
+    pub fn choose_phobos(&mut self, setting: crate::util::phobos_launch::PhobosSetting) {
         self.phobos = setting;
     }
 
     /// The Options page's Graphics API list, read at the next start.
-    pub(crate) fn choose_graphics_api(&mut self, api: GraphicsApi) {
+    pub fn choose_graphics_api(&mut self, api: GraphicsApi) {
         self.graphics_api = api;
     }
 
     /// The Options page's Colour Vision list.
-    pub(crate) fn choose_color_vision(&mut self, mode: ColorVisionMode) {
+    pub fn choose_color_vision(&mut self, mode: ColorVisionMode) {
         self.color_vision = mode;
     }
 
     /// HD art on or off: the Options page's HD Look list and the HD art key.
-    pub(crate) fn show_hd_art(&mut self, on: bool) {
+    pub fn show_hd_art(&mut self, on: bool) {
         self.hd_art_on = on;
     }
 
     /// The Options page's Display list.
-    pub(crate) fn choose_display(&mut self, display: DisplayTarget) {
+    pub fn choose_display(&mut self, display: DisplayTarget) {
         self.display = display;
     }
 
     /// The Options page's Audio Output list, by cpal's name for the device.
-    pub(crate) fn choose_audio_output(&mut self, id: String) {
+    pub fn choose_audio_output(&mut self, id: String) {
         self.audio_output = id;
     }
 
     /// The Options page's House Color Strength slider.
-    pub(crate) fn choose_house_color_strength(&mut self, strength: u8) {
+    pub fn choose_house_color_strength(&mut self, strength: u8) {
         self.house_color_strength = strength;
     }
 
+    /// The Experimental page's Left Support Powers layout mode.
+    pub fn choose_left_support_power_layout(&mut self, layout: LeftSupportPowerLayout) {
+        self.left_support_power_layout = layout;
+    }
+
+    /// The Experimental page's Left Support Powers cameo scale.
+    pub fn choose_left_support_power_scale(&mut self, scale: LeftSupportPowerScale) {
+        self.left_support_power_scale = scale;
+    }
+
     /// The Options page's Language list, once the language is in use.
-    pub(crate) fn choose_language(&mut self, tag: String) {
+    pub fn choose_language(&mut self, tag: String) {
         self.language = Some(tag);
     }
 
     /// The accepted Detail of `OptionsClass__ApplyFromLauncherDialog`
     /// `0x0055FAA0`. Answers whether it changed: the lighting resamples
     /// only then.
-    pub(crate) fn choose_detail_level(&mut self, detail: i32) -> bool {
+    pub fn choose_detail_level(&mut self, detail: i32) -> bool {
         let changed = self.detail_level != detail;
         self.detail_level = detail;
         changed
     }
 
-    /// The difficulty the Options page, the campaign's difficulty choice or a
-    /// spawned campaign chose.
-    pub(crate) fn choose_difficulty(&mut self, difficulty: i32) {
+    /// External launch choices only apply to this game's session.
+    pub fn use_launch_speed(&mut self, speed: i32) {
+        self.launch_speed = Some(speed);
+    }
+
+    pub fn use_launch_difficulty(&mut self, difficulty: i32) {
+        self.launch_difficulty = Some(difficulty);
+    }
+
+    pub fn use_launch_cheats(&mut self, enabled: Option<bool>) {
+        self.launch_cheats = enabled;
+    }
+
+    /// Explicit edits in the game's own controls still update the preference.
+    pub fn choose_difficulty(&mut self, difficulty: i32) {
+        self.launch_difficulty = None;
         self.difficulty = difficulty;
     }
 
     /// The Options page's accepted Scroll Rate.
-    pub(crate) fn choose_scroll_rate(&mut self, rate: i32) {
+    pub fn choose_scroll_rate(&mut self, rate: i32) {
         self.scroll_rate = rate;
     }
 
-    /// The game speed the in-game Game Controls page or a spawned match chose.
-    pub(crate) fn choose_game_speed(&mut self, speed: i32) {
+    /// The game speed explicitly chosen in Game Options.
+    pub fn choose_game_speed(&mut self, speed: i32) {
+        self.launch_speed = None;
         self.game_speed = speed;
     }
 
@@ -1804,7 +2379,7 @@ impl RetailOptionsProfile {
     /// [`Self::set_score_volume`]'s upper-only clamp), `0x005FA510` (Sound) or
     /// `0x005FA590` (Voice). Answers the value stored, which the channel's
     /// output then takes.
-    pub(crate) fn store_volume(&mut self, channel: AudioVolume, volume: f32) -> f32 {
+    pub fn store_volume(&mut self, channel: AudioVolume, volume: f32) -> f32 {
         match channel {
             AudioVolume::Score => {
                 self.set_score_volume(f64::from(volume));
@@ -1822,14 +2397,14 @@ impl RetailOptionsProfile {
     }
 
     /// The Sound page's Play (on) and Stop (off).
-    pub(crate) fn choose_in_game_music(&mut self, on: bool) {
+    pub fn choose_in_game_music(&mut self, on: bool) {
         self.in_game_music = on;
     }
 
     /// The Sound page's Shuffle (`shuffle`) or Repeat box: the two exclude
     /// each other (`0x006B6300`). Answers `(repeat, shuffle)`, which the theme
     /// player takes.
-    pub(crate) fn toggle_score_option(&mut self, shuffle: bool) -> (bool, bool) {
+    pub fn toggle_score_option(&mut self, shuffle: bool) -> (bool, bool) {
         if shuffle {
             self.is_score_shuffle = !self.is_score_shuffle;
             if self.is_score_shuffle {
@@ -1846,13 +2421,13 @@ impl RetailOptionsProfile {
 
     /// A match's hotkey shows or hides the super weapon building timers; the
     /// next scenario starts from the choice.
-    pub(crate) fn show_superweapon_building_timers(&mut self, on: bool) {
+    pub fn show_superweapon_building_timers(&mut self, on: bool) {
         self.superweapon_building_timers = on;
     }
 
     /// A match's hotkey shows or hides the convenience help rows, the same
     /// switch as the Options page's box.
-    pub(crate) fn show_convenience_help(&mut self, on: bool) {
+    pub fn show_convenience_help(&mut self, on: bool) {
         self.convenience_help = on;
     }
 
@@ -1862,7 +2437,7 @@ impl RetailOptionsProfile {
     /// Options page has no resolution list to read AllowHiResModes
     /// (`0x0056017A..0x005601FA`), and AllowModeToggle is read only at
     /// startup, so neither code changes anything else this session.
-    pub(crate) fn toggle_typed_code(&mut self, code: MainMenuTypedCode) {
+    pub fn toggle_typed_code(&mut self, code: MainMenuTypedCode) {
         let flag = match code {
             MainMenuTypedCode::HiRes => &mut self.allow_hi_res_modes,
             MainMenuTypedCode::Toggle => &mut self.allow_mode_toggle,
@@ -1873,7 +2448,7 @@ impl RetailOptionsProfile {
 
     /// `Main__PrepareSession` before a LAN or WOL session clears `HIRES`'s
     /// byte; `TOGGLE`'s row keeps its own.
-    pub(crate) fn prepare_network_session(&mut self) {
+    pub fn prepare_network_session(&mut self) {
         self.allow_hi_res_modes = false;
     }
 
@@ -1881,7 +2456,7 @@ impl RetailOptionsProfile {
     /// start. The profile with the new edition is written to `settings_dir`
     /// first and keeps it only once the file holds it, so a failed write
     /// leaves the edition this run saved before.
-    pub(crate) fn save_edition(
+    pub fn save_edition(
         &mut self,
         ra2_mode: bool,
         settings_dir: Option<&Path>,
@@ -1898,26 +2473,30 @@ impl RetailOptionsProfile {
 
     /// VERA's Switch Layout on the wide Skirmish page: its map preview moves
     /// between the right panel and large under the player rows.
-    pub(crate) fn switch_skirmish_layout(&mut self) {
+    pub fn switch_skirmish_layout(&mut self) {
         self.skirmish_panel_map = !self.skirmish_panel_map;
     }
 
     /// The skirmish Game Options box's OK: the rules the next game reads.
-    pub(crate) fn keep_skirmish_rules(
+    pub fn keep_skirmish_rules(
         &mut self,
         superweapon_limit: u8,
         terrain_deformation: bool,
+        fix_original_bugs: bool,
+        retail_pathfinding: bool,
         skirmish_cheats: bool,
     ) {
         self.superweapon_limit = superweapon_limit;
         self.terrain_deformation = terrain_deformation;
+        self.fix_original_bugs = fix_original_bugs;
+        self.retail_pathfinding = retail_pathfinding;
         self.skirmish_cheats = skirmish_cheats;
     }
 
     /// WOL Options' OK: the nine `[WOnline]` preferences and the page's chat
     /// translation. Answers whether the translation changed, which decides
     /// its own write.
-    pub(crate) fn accept_wol_options(
+    pub fn accept_wol_options(
         &mut self,
         preferences: WolPreferences,
         translation: ChatTranslation,
@@ -1929,13 +2508,13 @@ impl RetailOptionsProfile {
     }
 
     /// WOL Options' Lobby Music box.
-    pub(crate) fn choose_lobby_music(&mut self, lobby_music: i32) {
+    pub fn choose_lobby_music(&mut self, lobby_music: i32) {
         self.wol_preferences.lobby_music = lobby_music;
     }
 
     /// The online lobby Options page's translation list. Answers whether the
     /// pick changed the translation.
-    pub(crate) fn choose_chat_translation(&mut self, translation: ChatTranslation) -> bool {
+    pub fn choose_chat_translation(&mut self, translation: ChatTranslation) -> bool {
         let changed = self.chat_translation != translation;
         self.chat_translation = translation;
         changed
@@ -1943,7 +2522,7 @@ impl RetailOptionsProfile {
 
     /// The name of a successful online sign-in, or none once that account is
     /// deleted. Answers whether it changed.
-    pub(crate) fn remember_online_name(&mut self, name: &str) -> bool {
+    pub fn remember_online_name(&mut self, name: &str) -> bool {
         if self.online_name == name {
             return false;
         }
@@ -1952,7 +2531,7 @@ impl RetailOptionsProfile {
     }
 
     /// The player card's country. Answers whether it changed.
-    pub(crate) fn choose_online_locale(&mut self, locale: i32) -> bool {
+    pub fn choose_online_locale(&mut self, locale: i32) -> bool {
         let changed = self.online_locale != locale;
         self.online_locale = locale;
         changed
@@ -1960,19 +2539,19 @@ impl RetailOptionsProfile {
 
     /// The `WOL:ResolutionLimited*` box's Yes: the channel's limited screen
     /// size.
-    pub(crate) fn accept_resolution_limit(&mut self, width: i32, height: i32) {
+    pub fn accept_resolution_limit(&mut self, width: i32, height: i32) {
         self.screen_width = width;
         self.screen_height = height;
     }
 
     /// The updater's Skip This Version.
-    pub(crate) fn skip_update(&mut self, version: String) {
+    pub fn skip_update(&mut self, version: String) {
         self.skipped_update = version;
     }
 
     /// The window's own full-screen state, which the profile follows every
     /// event-loop pass. Answers whether it changed.
-    pub(crate) fn follow_full_screen(&mut self, full_screen: bool) -> bool {
+    pub fn follow_full_screen(&mut self, full_screen: bool) -> bool {
         let changed = self.full_screen != full_screen;
         self.full_screen = full_screen;
         changed
@@ -1980,23 +2559,23 @@ impl RetailOptionsProfile {
 
     /// A shell capture's request: its wide menus and the wide Skirmish page's
     /// map placement.
-    pub(crate) fn apply_capture_layout(&mut self, wide_main_menu: bool, skirmish_panel_map: bool) {
+    pub fn apply_capture_layout(&mut self, wide_main_menu: bool, skirmish_panel_map: bool) {
         self.wide_main_menu = wide_main_menu;
         self.skirmish_panel_map = skirmish_panel_map;
     }
 
     /// The movies capture's diagnostic override: every movie of `catalog`
     /// unlocked.
-    pub(crate) fn unlock_every_movie(&mut self, catalog: MovieCatalog) {
+    pub fn unlock_every_movie(&mut self, catalog: MovieCatalog) {
         self.movie_progress[catalog as usize] = catalog.full_progress();
     }
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 impl RetailOptionsProfile {
     /// Test hook: the profile a `VERA.INI` holding `text` loads, through the
     /// production reader.
-    pub(crate) fn from_ini_text(text: &str) -> Self {
+    pub fn from_ini_text(text: &str) -> Self {
         let ini = IniFile::from_bytes(text.as_bytes()).expect("test VERA.INI parses");
         let mut profile = Self::default();
         profile.apply_ini(&ini);
@@ -2006,7 +2585,7 @@ impl RetailOptionsProfile {
     /// Test hook: a profile whose three volumes hold `volume` as stored, past
     /// the clamps of the reader and of [`Self::store_volume`], for the edges
     /// of the controls' own projections.
-    pub(crate) fn with_raw_volumes(volume: f32) -> Self {
+    pub fn with_raw_volumes(volume: f32) -> Self {
         Self {
             score_volume: volume,
             sound_volume: volume,
@@ -2038,6 +2617,32 @@ fn upper_only_volume(value: f64) -> f32 {
     // An explicit branch matters for NaN: native's ordered comparison is
     // false, so NaN passes through instead of `min` selecting the other input.
     if value >= 1.0 { 1.0 } else { value as f32 }
+}
+
+/// The Lock Cursor box's key, `[VERA] LockCursorInMatch=`: the lock holds only
+/// during a match. It replaced `LockCursor=`, which every options save wrote
+/// as `no` whether or not the player chose, so only its `yes` still counts.
+const LOCK_CURSOR_KEY: &str = "LockCursorInMatch";
+
+/// The Lock Cursor box as the program that started the game sets it, over
+/// what the profile held, and saved from then on like the player's own choice
+/// (a launcher holding the pointer for its players): the page's
+/// `?lock-cursor=on|off` in the browser (`web::set_lock_cursor_override`),
+/// `VERA20K_LOCK_CURSOR=on|off` elsewhere. `None` leaves the profile's.
+fn lock_cursor_override() -> Option<bool> {
+    #[cfg(all(feature = "wasm", target_arch = "wasm32", target_os = "unknown"))]
+    return crate::web::host::lock_cursor_override();
+    #[cfg(not(all(feature = "wasm", target_arch = "wasm32", target_os = "unknown")))]
+    match std::env::var("VERA20K_LOCK_CURSOR")
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "on" | "1" | "yes" | "true" => Some(true),
+        "off" | "0" | "no" | "false" => Some(false),
+        _ => None,
+    }
 }
 
 fn format_bool(value: bool) -> &'static str {
@@ -2124,11 +2729,27 @@ fn encode_net_id(progress: MovieProgress) -> String {
     crate::rules::ini_value::encode_comma_hex_utf16(&flip_net_id_units(&units))
 }
 
-#[cfg(all(test, tests_app))]
+#[cfg(all(test, tests_app_leaf))]
 mod tests {
     use std::cell::{Cell, RefCell};
 
     use super::*;
+
+    #[test]
+    fn client_font_round_trips_and_defaults_to_classic() {
+        let startup = RetailStartupOptions::default();
+        for (input, expected) in [
+            (&b""[..], "Font=Classic"),
+            (&b"[VERA]\nFont=invalid\n"[..], "Font=Classic"),
+            (&b"[VERA]\nFont=NotoSansCJK\n"[..], "Font=NotoSansCJK"),
+        ] {
+            let initial = load_snapshot(&startup, input).retained_profile;
+            let written = initial.transform_settings(input);
+            assert!(String::from_utf8_lossy(&written).contains(expected));
+            let restored = load_snapshot(&startup, &written).retained_profile;
+            assert_eq!(initial.font(), restored.font());
+        }
+    }
 
     #[test]
     fn network_settings_read_native_defaults_and_narrow_socket_only() {
@@ -2338,6 +2959,7 @@ ScoreVolume=0.3\nIsScoreShuffle=yes\nSoundLatency=4\nInGameMusic=no\n[VERA]\nZoo
         assert!(load.retained_profile.original_shape);
         assert_eq!(load.retained_profile.sidebar, SidebarSize::Large);
         assert!(!load.retained_profile.yr_original_style);
+        assert!(!load.retained_profile.mix_edition_playlists);
         assert!(!load.retained_profile.skip_intro);
         assert!(load.retained_profile.shift_queue);
         assert!(load.retained_profile.solo_skirmish);
@@ -2364,6 +2986,7 @@ ScoreVolume=0.3\nIsScoreShuffle=yes\nSoundLatency=4\nInGameMusic=no\n[VERA]\nZoo
             yr_original_style: true,
             skip_intro: true,
             show_string_keys: true,
+            mix_edition_playlists: true,
             shift_queue: true,
             shift_queue_count: 7,
             solo_skirmish: true,
@@ -2374,7 +2997,7 @@ ScoreVolume=0.3\nIsScoreShuffle=yes\nSoundLatency=4\nInGameMusic=no\n[VERA]\nZoo
                 .unwrap();
         assert!(
             output.contains(
-                "[VERA]\r\nFullScreen=yes\r\nZoom=150\r\nOriginalShape=yes\r\nSidebar=200\r\nSidebarColumns=4\r\nYROriginalStyle=yes\r\nSkipIntro=yes\r\nShiftQueue=yes\r\nShiftQueueCount=7\r\nSoloSkirmish=yes\r\n"
+                "[VERA]\r\nFullScreen=yes\r\nZoom=150\r\nOriginalShape=yes\r\nSidebar=200\r\nSidebarColumns=4\r\nYROriginalStyle=yes\r\nMixEditionPlaylists=yes\r\nSkipIntro=yes\r\nShiftQueue=yes\r\nShiftQueueCount=7\r\nSoloSkirmish=yes\r\n"
             ),
             "{output}"
         );
@@ -2388,6 +3011,7 @@ ScoreVolume=0.3\nIsScoreShuffle=yes\nSoundLatency=4\nInGameMusic=no\n[VERA]\nZoo
             SidebarColumns::Four
         );
         assert!(reread.retained_profile.yr_original_style);
+        assert!(reread.retained_profile.mix_edition_playlists);
         assert!(reread.retained_profile.skip_intro);
         assert!(reread.retained_profile.show_string_keys);
         assert!(reread.retained_profile.shift_queue);
@@ -2404,6 +3028,16 @@ ScoreVolume=0.3\nIsScoreShuffle=yes\nSoundLatency=4\nInGameMusic=no\n[VERA]\nZoo
             written.contains("SkipIntro=yes") && !written.contains("SkipStartupLogo"),
             "{written}"
         );
+    }
+
+    #[test]
+    fn credits_digit_grouping_defaults_off_and_round_trips() {
+        let startup = RetailStartupOptions::default();
+        assert!(!load_snapshot(&startup, b"").retained_profile.group_credits_digits());
+        let profile = load_snapshot(&startup, b"[VERA]\nGroupCreditsDigits=yes\n").retained_profile;
+        assert!(profile.group_credits_digits());
+        let saved = profile.transform_settings(b"");
+        assert!(load_snapshot(&startup, &saved).retained_profile.group_credits_digits());
     }
 
     /// A windowed launch opens centred, so the window keys earlier builds
@@ -2456,6 +3090,24 @@ ScoreVolume=0.3\nIsScoreShuffle=yes\nSoundLatency=4\nInGameMusic=no\n[VERA]\nZoo
         assert_eq!(typed.graphics_api.backend(), Some(wgpu::Backend::Vulkan));
         let typed = load_snapshot(&startup, b"[VERA]\nGraphicsAPI=unknown\n").retained_profile;
         assert_eq!(typed.graphics_api, GraphicsApi::Auto);
+    }
+
+    /// Every save wrote `LockCursor=no`, chosen or not, so only its `yes` is
+    /// a choice; `LockCursorInMatch=` replaces it and is what a save writes.
+    #[test]
+    fn lock_cursor_in_match_replaces_the_old_key() {
+        let startup = RetailStartupOptions::default();
+        let read = |ini: &[u8]| load_snapshot(&startup, ini).retained_profile.lock_cursor;
+        assert!(!read(b"[VERA]\nLockCursor=no\n"));
+        assert!(read(b"[VERA]\nLockCursor=yes\n"));
+        assert!(!read(b"[VERA]\nLockCursor=yes\nLockCursorInMatch=no\n"));
+        let profile = RetailOptionsProfile {
+            lock_cursor: true,
+            ..RetailOptionsProfile::default()
+        };
+        assert!(read(
+            &profile.transform_settings(b"[VERA]\nLockCursor=no\n")
+        ));
     }
 
     #[test]
@@ -2656,6 +3308,23 @@ ScoreVolume=0.3\nIsScoreShuffle=yes\nSoundLatency=4\nInGameMusic=no\n[VERA]\nZoo
     }
 
     #[test]
+    fn touch_camera_preferences_are_independent_of_sidebar_and_wheel() {
+        let startup = RetailStartupOptions::default();
+        let mut profile = load_snapshot(&startup, b"[VERA]\nTouchControls=no\nMouseWheelZoom=no\n")
+            .retained_profile;
+        assert!(profile.touch_camera_stick && profile.pinch_zoom());
+        profile.touch_camera_stick = false;
+        profile.mouse_wheel_zoom = true;
+        for pinch in [true, false] {
+            profile.pinch_zoom = pinch;
+            let written = profile.transform_settings(b"[VERA]\n");
+            let saved = load_snapshot(&startup, &written).retained_profile;
+            assert_eq!(saved.pinch_zoom(), pinch);
+            assert!(!saved.touch_camera_stick && !saved.touch_controls && saved.mouse_wheel_zoom());
+        }
+    }
+
+    #[test]
     fn mouse_wheel_zoom_preference_round_trips_in_the_existing_vera_section() {
         let startup = RetailStartupOptions::default();
         assert!(
@@ -2676,6 +3345,30 @@ ScoreVolume=0.3\nIsScoreShuffle=yes\nSoundLatency=4\nInGameMusic=no\n[VERA]\nZoo
         let written = profile.transform_settings(&written);
         let reloaded = load_snapshot(&startup, &written).retained_profile;
         assert!(!reloaded.mouse_wheel_zoom);
+        assert!(String::from_utf8_lossy(&written).contains("Unowned=keep"));
+    }
+
+    #[test]
+    fn scroll_wheel_queue_preference_defaults_off_and_round_trips() {
+        let startup = RetailStartupOptions::default();
+        assert!(
+            !load_snapshot(&startup, b"")
+                .retained_profile
+                .scroll_wheel_queue
+        );
+        let input = b"[VERA]\nScrollWheelQueue=yes\nUnowned=keep\n";
+        let mut profile = load_snapshot(&startup, input).retained_profile;
+        assert!(profile.scroll_wheel_queue);
+        let written = profile.transform_settings(input);
+        assert!(
+            load_snapshot(&startup, &written)
+                .retained_profile
+                .scroll_wheel_queue
+        );
+        profile.scroll_wheel_queue = false;
+        let written = profile.transform_settings(&written);
+        let reloaded = load_snapshot(&startup, &written).retained_profile;
+        assert!(!reloaded.scroll_wheel_queue);
         assert!(String::from_utf8_lossy(&written).contains("Unowned=keep"));
     }
 
@@ -3129,16 +3822,250 @@ ScoreVolume=0.3\nIsScoreShuffle=yes\nSoundLatency=4\nInGameMusic=no\n[VERA]\nZoo
         let read = |bytes: &[u8]| load_snapshot(&startup, bytes).retained_profile;
         let defaults = read(b"");
         assert!(!defaults.terrain_deformation && !defaults.skirmish_cheats);
-        let mut profile = read(b"[VERA]\nTerrainDeformation=yes\n");
-        assert!(profile.terrain_deformation);
+        assert!(!defaults.fix_original_bugs);
+        assert!(!defaults.unit_rebalance);
+        assert!(!defaults.retail_pathfinding);
+        let mut profile = read(
+            b"[VERA]\nTerrainDeformation=yes\nFixOriginalBugs=yes\nUnitRebalance=yes\nRetailPathfinding=yes\n",
+        );
+        assert!(profile.personal_rules().retail_pathfinding());
+        assert!(profile.personal_rules().unit_rebalance());
+        assert!(profile.terrain_deformation && profile.fix_original_bugs && profile.unit_rebalance);
         assert!(!profile.skirmish_cheats);
         profile.skirmish_cheats = true;
         let written = profile.transform_settings(b"");
         let enabled = read(&written);
         assert!(enabled.terrain_deformation && enabled.skirmish_cheats);
+        assert!(enabled.fix_original_bugs);
+        assert!(enabled.unit_rebalance);
+        assert!(enabled.retail_pathfinding);
         profile.terrain_deformation = false;
+        profile.fix_original_bugs = false;
+        profile.unit_rebalance = false;
+        profile.retail_pathfinding = false;
         profile.skirmish_cheats = false;
         let disabled = read(&profile.transform_settings(&written));
         assert!(!disabled.terrain_deformation && !disabled.skirmish_cheats);
+        assert!(!disabled.fix_original_bugs);
+        assert!(!disabled.unit_rebalance);
+        assert!(!disabled.retail_pathfinding);
+    }
+
+    #[test]
+    fn six_tabs_need_the_master_switch_and_both_keys_round_trip() {
+        let startup = RetailStartupOptions::default();
+        let read = |bytes: &[u8]| load_snapshot(&startup, bytes).retained_profile;
+        assert!(!read(b"").effective_six_tabs(), "both default off");
+        let mut profile = read(b"[VERA]\nExperimentalMaster=no\nSidebarSixTabs=yes\n");
+        assert!(profile.sidebar_six_tabs, "the box keeps its tick");
+        assert!(!profile.effective_six_tabs(), "the master switch is off");
+        profile.experimental_master = true;
+        let reloaded = read(&profile.transform_settings(b""));
+        assert!(reloaded.experimental_master && reloaded.effective_six_tabs());
+        assert!(reloaded.touch_hud_compact_drawers);
+        assert!(reloaded.effective_compact_non_build_drawers());
+        let mut compact_off = reloaded;
+        compact_off.touch_hud_compact_drawers = false;
+        assert!(!compact_off.effective_compact_non_build_drawers());
+        let reloaded_off = read(&compact_off.transform_settings(b""));
+        assert!(!reloaded_off.touch_hud_compact_drawers);
+        assert!(!reloaded_off.effective_compact_non_build_drawers());
+    }
+
+    #[test]
+    fn per_factory_queues_need_the_master_switch_and_round_trip() {
+        let startup = RetailStartupOptions::default();
+        let read = |bytes: &[u8]| load_snapshot(&startup, bytes).retained_profile;
+        assert!(
+            !read(b"").effective_per_factory_queues(),
+            "both default off"
+        );
+        let mut profile = read(b"[VERA]\nExperimentalMaster=no\nPerFactoryQueues=yes\n");
+        assert!(profile.per_factory_queues, "the box keeps its tick");
+        assert!(
+            !profile.effective_per_factory_queues(),
+            "the master switch is off"
+        );
+        profile.experimental_master = true;
+        let reloaded = read(&profile.transform_settings(b""));
+        assert!(reloaded.experimental_master && reloaded.effective_per_factory_queues());
+        assert!(
+            !reloaded.effective_six_tabs(),
+            "each box keeps its own tick"
+        );
+    }
+
+    #[test]
+    fn left_support_power_bar_needs_master_switch_and_round_trips_all_three_keys() {
+        let startup = RetailStartupOptions::default();
+        let read = |bytes: &[u8]| load_snapshot(&startup, bytes).retained_profile;
+        let defaults = read(b"");
+        assert!(!defaults.effective_left_sw_bar());
+        assert_eq!(
+            defaults.left_support_power_layout(),
+            LeftSupportPowerLayout::Split
+        );
+        assert_eq!(
+            defaults.left_support_power_scale(),
+            LeftSupportPowerScale::Compact75
+        );
+        assert!(!defaults.left_support_power_numbers());
+        let mut profile = read(
+            b"[VERA]\nExperimentalMaster=no\nLeftSupportPowerBar=yes\n\
+              LeftSupportPowerLayout=flow\nLeftSupportPowerScale=100\n\
+              LeftSupportPowerNumbers=yes\n",
+        );
+        assert!(profile.left_support_power_bar, "the box keeps its tick");
+        assert!(profile.left_support_power_numbers());
+        assert!(!profile.effective_left_sw_bar(), "the master switch is off");
+        assert_eq!(
+            profile.left_support_power_layout(),
+            LeftSupportPowerLayout::Flow
+        );
+        assert_eq!(
+            profile.left_support_power_scale(),
+            LeftSupportPowerScale::Full100
+        );
+        profile.experimental_master = true;
+        let reloaded = read(&profile.transform_settings(b""));
+        assert!(reloaded.effective_left_sw_bar());
+        assert!(reloaded.left_support_power_numbers());
+        assert_eq!(
+            reloaded.left_support_power_layout(),
+            LeftSupportPowerLayout::Flow
+        );
+        assert_eq!(
+            reloaded.left_support_power_scale(),
+            LeftSupportPowerScale::Full100
+        );
+    }
+
+    #[test]
+    fn build_perimeter_requires_experimental_master() {
+        let mut profile = RetailOptionsProfile::default();
+        assert!(profile.build_perimeter());
+        assert!(!profile.effective_build_perimeter());
+        profile.tick_box(LauncherCheckboxId::ExperimentalMaster, true);
+        assert!(profile.effective_build_perimeter());
+        profile.tick_box(LauncherCheckboxId::BuildPerimeter, false);
+        assert!(!profile.effective_build_perimeter());
+    }
+
+    #[test]
+    fn build_perimeter_tick_round_trips() {
+        let startup = RetailStartupOptions::default();
+        let read = |bytes: &[u8]| load_snapshot(&startup, bytes).retained_profile;
+        assert!(read(b"").build_perimeter());
+        for on in [false, true] {
+            let mut profile = read(b"");
+            profile.tick_box(LauncherCheckboxId::BuildPerimeter, on);
+            let reloaded = read(&profile.transform_settings(b""));
+            assert_eq!(reloaded.build_perimeter(), on);
+        }
+        // The retired Always value and unknown values read as off.
+        for (value, on) in [(0, false), (1, true), (2, false), (99, false)] {
+            assert_eq!(
+                read(format!("[VERA]\nBuildPerimeter={value}\n").as_bytes()).build_perimeter(),
+                on
+            );
+        }
+    }
+
+    #[test]
+    fn upgrade_symbols_default_on_and_round_trip() {
+        let startup = RetailStartupOptions::default();
+        let read = |bytes: &[u8]| load_snapshot(&startup, bytes).retained_profile;
+        assert!(read(b"").upgrade_symbols());
+        assert!(!read(b"[VERA]\nUpgradeSymbols=no\n").upgrade_symbols());
+        let profile = read(b"[VERA]\nUpgradeSymbols=no\n");
+        assert!(!read(&profile.transform_settings(b"")).upgrade_symbols());
+    }
+
+    #[test]
+    fn active_profile_defaults_to_default_and_round_trips() {
+        let startup = RetailStartupOptions::default();
+        let read = |bytes: &[u8]| load_snapshot(&startup, bytes).retained_profile;
+        assert_eq!(read(b"").active_profile_id(), "default");
+        let mut profile = read(b"[VERA]\nActiveProfile=classic-yr\n");
+        assert_eq!(profile.active_profile_id(), "classic-yr");
+        assert_eq!(
+            read(&profile.transform_settings(b"")).active_profile_id(),
+            "classic-yr"
+        );
+        profile.set_active_profile_id("Default");
+        assert_eq!(profile.active_profile_id(), "default");
+        assert_eq!(
+            read(&profile.transform_settings(b"")).active_profile_id(),
+            "default"
+        );
+    }
+
+    #[test]
+    fn legacy_full_migrates_once_without_replacing_named_profiles() {
+        use crate::util::play_profiles::{ADVANCED_PROFILE_ID, DEFAULT_PROFILE_ID};
+
+        let startup = RetailStartupOptions::default();
+        let read = |bytes: &[u8]| load_snapshot(&startup, bytes).retained_profile;
+        for old in [
+            b"".as_slice(),
+            b"[VERA]\nMenuLevel=Simple\n",
+            b"[VERA]\nMenuLevel=???\n",
+        ] {
+            assert_eq!(read(old).active_profile_id(), DEFAULT_PROFILE_ID);
+        }
+        let old = b"[VERA]\nActiveProfile=\nMenuLevel=fULL\n";
+        let mut profile = read(old);
+        assert_eq!(profile.active_profile_id(), ADVANCED_PROFILE_ID);
+        let saved = profile.transform_settings(old);
+        assert!(!String::from_utf8_lossy(&saved).contains("MenuLevel"));
+        assert_eq!(read(&saved).active_profile_id(), ADVANCED_PROFILE_ID);
+        profile.set_active_profile_id(DEFAULT_PROFILE_ID);
+        assert_eq!(
+            read(&profile.transform_settings(old)).active_profile_id(),
+            DEFAULT_PROFILE_ID
+        );
+        for id in [
+            "advanced",
+            "classic-yr",
+            "skirmish-sandbox",
+            "mod-default",
+            "my-profile",
+        ] {
+            let ini = format!("[VERA]\nMenuLevel=Full\nActiveProfile={id}\n");
+            let profile = read(ini.as_bytes());
+            assert_eq!(profile.active_profile_id(), id);
+            assert_eq!(
+                read(&profile.transform_settings(ini.as_bytes())).active_profile_id(),
+                id
+            );
+        }
+    }
+
+    #[test]
+    fn automation_allowed_and_copilot_default_off_and_round_trip() {
+        let startup = RetailStartupOptions::default();
+        let read = |bytes: &[u8]| load_snapshot(&startup, bytes).retained_profile;
+
+        let defaults = read(b"");
+        assert!(!defaults.automation_allowed());
+        assert!(!defaults.personal_rules().automation_allowed());
+        assert!(defaults.copilot().is_empty());
+
+        let mut profile = read(b"[VERA]\nAutomationAllowed=yes\nCopilot=autoplay_copilot.wasm\n");
+        assert!(profile.automation_allowed());
+        assert!(profile.personal_rules().automation_allowed());
+        assert_eq!(profile.copilot(), "autoplay_copilot.wasm");
+
+        let reloaded = read(&profile.transform_settings(b""));
+        assert!(reloaded.automation_allowed());
+        assert_eq!(reloaded.copilot(), "autoplay_copilot.wasm");
+
+        // Invalid or path-traversal co-pilot names are ignored and clear to Off.
+        for bad in ["../evil.wasm", "sub/bot.wasm", "not_wasm.txt", ""] {
+            profile.choose_copilot(bad.to_owned());
+            assert!(profile.copilot().is_empty(), "{bad:?}");
+        }
+        let bad_ini = read(b"[VERA]\nCopilot=../escape.wasm\n");
+        assert!(bad_ini.copilot().is_empty());
     }
 }

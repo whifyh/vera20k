@@ -301,10 +301,10 @@ impl RetailParachuteScene {
             .to_vec();
         assert_eq!(passengers.len(), PAYLOAD, "physical American payload");
         for &id in &passengers {
-            let passenger = sim.entities().get(id).unwrap();
+            let (passenger, passenger_status) = sim.entities().get_with_status(id).unwrap();
             assert_eq!(sim.interner().resolve(passenger.type_ref()), "E1");
             assert_eq!(passenger.owner(), self.owner);
-            assert!(passenger.lifecycle.in_limbo() && !falling_observation(passenger));
+            assert!(passenger_status.in_limbo() && !falling_observation(passenger));
             assert!(!sim.anims().any(|(_, anim)| anim.owner_entity() == Some(id)
                 && sim.interner().resolve(anim.type_id()) == "PARACH"));
         }
@@ -325,12 +325,19 @@ impl RetailParachuteScene {
             let sim = self.scene.sim();
             let cells = NativeCellQuery::isolated(sim.resolved_terrain().unwrap());
             for (&id, prior) in &mut history {
-                let body = sim.entities().get(id).expect("clear-scene E1 survives");
-                if body.lifecycle.in_limbo() {
+                let (body, status) = sim
+                    .entities()
+                    .get_with_status(id)
+                    .expect("clear-scene E1 survives");
+                if status.in_limbo() {
                     continue;
                 }
                 assert_eq!(body.owner(), self.owner);
-                let location = ground_pose::object_get_coords(body, sim.resolved_terrain());
+                let location = ground_pose::object_get_coords(
+                    body,
+                    status.on_bridge(),
+                    sim.resolved_terrain(),
+                );
                 let boundary = if prior.canopy.is_none() {
                     assert!(
                         falling_observation(body),
@@ -352,7 +359,9 @@ impl RetailParachuteScene {
                 } else if !prior.landed {
                     assert!(location.z <= prior.last_z, "natural descent does not rise");
                     prior.last_z = location.z;
-                    if air_movement::queried_flight_height(body, Some(&cells)) == 0 {
+                    if air_movement::queried_flight_height(body, status.on_bridge(), Some(&cells))
+                        == 0
+                    {
                         assert!(
                             !falling_observation(body),
                             "the landing owner clears falling"
@@ -425,12 +434,9 @@ impl RetailParachuteScene {
     }
 }
 
-// Read the retained fall words through serialization only at lifecycle
-// boundaries. This observes core-private state without exposing or setting it.
+// Read the retained fall state only at lifecycle boundaries, without setting it.
 fn falling_observation(entity: &crate::sim::game_entity::GameEntity) -> bool {
-    serde_json::to_value(entity).expect("serialize retained entity")["fall"]["falling"]
-        .as_bool()
-        .expect("retained Object fall state")
+    entity.is_falling_down()
 }
 
 fn clear_ground_rect(sim: &Simulation, rect: CellRect) -> bool {

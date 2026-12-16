@@ -11,12 +11,12 @@ use serde::{Deserialize, Serialize};
 
 #[cfg(all(test, tests_sim_p_s))]
 mod civilian_tests;
-pub mod contacts;
+pub use vera20k_sim_world::sim::radio::contacts;
 pub mod receive;
-mod tether;
 pub use contacts::Contacts;
 pub(crate) use receive::receive_radio;
 pub use tether::Tether;
+pub(crate) use vera20k_sim_world::sim::radio::tether;
 
 use crate::map::entities::EntityCategory;
 use crate::map::resolved_terrain::ResolvedTerrainGrid;
@@ -772,6 +772,11 @@ pub struct RadioPayload {
     /// The bounded Find_Docking_Bay wide scan's native A8E7AC context.
     /// Only CAN_LOAD consumes it; it is a query argument, never saved state.
     ignore_dock_capacity: bool,
+    /// Phobos UnitReloadTemp::SeparateRepair: set only by the periodic
+    /// UnitReload repair loop, whose REPAIR_TICK is allowed to pay and heal
+    /// despite the building's custom repair rate.
+    #[serde(default)]
+    separate_repair: bool,
 }
 
 impl RadioPayload {
@@ -781,8 +786,20 @@ impl RadioPayload {
             ..Self::default()
         }
     }
+
+    pub(crate) fn separate_repair() -> Self {
+        Self {
+            separate_repair: true,
+            ..Self::default()
+        }
+    }
+
+    pub(crate) fn is_separate_repair(self) -> bool {
+        self.separate_repair
+    }
 }
 
+#[cfg(tests_sim_p_s)]
 #[test]
 fn message_codes_match_wire_opcodes() {
     assert_eq!(RadioMessage::Hello.code(), 0x02);
@@ -793,6 +810,7 @@ fn message_codes_match_wire_opcodes() {
     assert_eq!(RadioMessage::IsOccupied.code(), 0x23);
 }
 
+#[cfg(tests_sim_p_s)]
 #[test]
 fn response_codes_match_wire_opcodes() {
     assert_eq!(RadioResponse::None.code(), 0);

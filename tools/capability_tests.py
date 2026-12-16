@@ -77,10 +77,9 @@ class Capability:
 # `test=False` means no capability-specific suite exists yet: the capability is
 # compile-covered only. Ares and NPatch are not capabilities: every build holds
 # them and a game's data switches them on (`rules::ares_switch`,
-# `rules::npatch_switch`). Phobos and VeraX are not either: the ported part of
-# Phobos is in every build behind `rules::phobos_switch`, and the code still
-# behind `cfg(feature = "phobos")` or `cfg(feature = "verax")` is unported and
-# no build compiles it.
+# `rules::npatch_switch`). Phobos is not either: the ported part of Phobos is in
+# every build behind `rules::phobos_switch`, and the code still behind
+# `cfg(feature = "phobos")` is unported and no build compiles it.
 CAPABILITIES: tuple[Capability, ...] = (
     Capability(
         "debug-tools",
@@ -100,6 +99,14 @@ CAPABILITIES: tuple[Capability, ...] = (
         "Offline performance recording: a per-frame CSV of every SIM and "
         "render phase and the path, process and GPU counters under perf/.",
         focus=("perf_recorder",),
+    ),
+    Capability(
+        "unit-ai-split",
+        ("unit-ai-split",),
+        "Nanosecond splits of the AI visit, the state hash and per-cell "
+        "arrival in sim-bench's frame profile (core's unit-ai-split, with its "
+        "telemetry); compilation coverage.",
+        test=False,
     ),
     Capability(
         "video",
@@ -147,9 +154,9 @@ CAPABILITIES: tuple[Capability, ...] = (
 )
 
 # Capability mixes to compile together. The mixes #2797 declared paired the
-# extension flags with the diagnostic build; `phobos` and `verax` are no flags
-# now, so none is declared. Combinations are compile-covered; each capability is
-# tested on its own so the matrix stays bounded.
+# extension flags with the diagnostic build; `phobos` is no flag now, so none is
+# declared. Combinations are compile-covered; each capability is tested on its
+# own so the matrix stays bounded.
 COMBINATIONS: tuple[tuple[str, ...], ...] = ()
 
 BY_NAME = {capability.name: capability for capability in CAPABILITIES}
@@ -212,7 +219,7 @@ def command_focus(capability_name: str, extra: Sequence[str]) -> int:
     if not spec.focus:
         print(f"{capability_name} has no dedicated module selectors; use `test`")
         return 0
-    # One run over both crates: a selector may name tests in only one of them,
+    # One run over every crate: a selector may name tests in only some of them,
     # and tools/cargo_run.py fails a run in which no test matched at all.
     status = run_cargo(
         ["test", "--workspace", "--lib", "--features", spec.flag, "--", *spec.focus, *extra]

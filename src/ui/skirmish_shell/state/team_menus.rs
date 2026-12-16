@@ -6,24 +6,29 @@
 //! would. Skirmish has no closed seats: a row set to None is an open seat.
 
 use crate::map::scenario_menu::MapMenuEntry;
-use crate::skirmish_launch::{AiDifficulty, LaunchStartPosition, LaunchTeam, NATIVE_TEAMS};
+use crate::skirmish_launch::{AiDifficulty, LaunchStartPosition, LaunchTeam};
 use crate::ui::team_tools::{
     PRESETS, SeatAction, SeatCounts, TeamPreset, TeamTool, ToolRefusal, balance_teams,
     preset_teams, seat_actions,
 };
 
-use super::combos::apply_combo_selection;
+use super::combos::{apply_combo_selection, skirmish_team_count};
 use super::launch::shell_team;
 use super::{
     SkirmishAiRowType, SkirmishComboId, SkirmishComboItem, SkirmishShellState, selected_player_rows,
 };
 
-/// The item picked from one of the two menus, which the app carries out:
-/// Team Starts reads the map and Team Colors the rules.
+/// The item picked from one of VERA's Skirmish menus, which the app carries out:
+/// Team Starts reads the map, Team Colors reads the rules, and Profile choices
+/// switch the active Play Profile or open the Profiles page.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MenuPick {
     Team(TeamTool),
     Seats(SeatAction),
+    Profile(usize),
+    CustomizeProfiles,
+    CopilotOff,
+    Copilot(usize),
 }
 
 /// How Balance weighs a seat in Skirmish, which has one person and no
@@ -32,18 +37,19 @@ fn strength(seat: Option<AiDifficulty>) -> u32 {
     match seat {
         Some(AiDifficulty::Easy) => 1,
         Some(AiDifficulty::Normal) => 2,
-        Some(AiDifficulty::Hard) | None => 3,
+        Some(AiDifficulty::Hard | AiDifficulty::Vera) | None => 3,
     }
 }
 
-/// The rows that play, in row order: the player's (0), then each computer
-/// row the map admits with an AI in it, with its difficulty.
+/// The rows that play, in row order: the player's (0) unless they observe,
+/// then each computer row the map admits with an AI in it, with its
+/// difficulty.
 fn playing_rows(
     state: &SkirmishShellState,
     maps: &[MapMenuEntry],
 ) -> Vec<(usize, Option<AiDifficulty>, LaunchTeam)> {
     let rows = selected_player_rows(state, maps);
-    let player = (0, None, shell_team(state.player_team));
+    let player = (!state.player_observer).then(|| (0, None, shell_team(state.player_team)));
     let ais = state
         .opponents
         .iter()
@@ -57,7 +63,7 @@ fn playing_rows(
                 shell_team(opponent.team),
             )
         });
-    std::iter::once(player).chain(ais).collect()
+    player.into_iter().chain(ais).collect()
 }
 
 /// The teams the playing rows are on, in letter order.
@@ -83,29 +89,32 @@ fn seats(rows: &[(usize, Option<AiDifficulty>, LaunchTeam)]) -> Vec<crate::ui::t
         .collect()
 }
 
-/// Quick Team Setup's list: Team Starts, Team Colors and Balance, then the
-/// heading over the quick teams and those, each greyed with why while it
-/// cannot be had.
+/// Quick Team Setup's list: Team Starts, Assign AI starts in order, Team
+/// Colors and Balance, then the heading over the quick teams and those, each
+/// greyed with why while it cannot be had.
 pub(super) fn team_menu_items(
     state: &SkirmishShellState,
     maps: &[MapMenuEntry],
 ) -> Vec<SkirmishComboItem> {
     let rows = playing_rows(state, maps);
     let item = |tool, refusal| SkirmishComboItem::TeamTool { tool, refusal };
+    let no_computers = (!rows.iter().any(|&(row, ..)| row != 0)).then_some(ToolRefusal::NoAi);
     let colors = (teams_in_use(&rows).len() < 2).then_some(ToolRefusal::TwoTeamsNeeded);
     let balance = (rows.len() < 2).then_some(ToolRefusal::NoAi);
+    let teams = skirmish_team_count(state, maps);
     let presets = PRESETS.into_iter().map(|preset| {
         let refusal = preset_teams(
             preset,
             &seats(&rows),
             state.selected_mode_must_ally,
-            NATIVE_TEAMS,
+            teams,
         )
         .err();
         item(TeamTool::Preset(preset), refusal)
     });
     [
         item(TeamTool::Starts, None),
+        item(TeamTool::AiStartsInOrder, no_computers),
         item(TeamTool::Colors, colors),
         item(TeamTool::Balance, balance),
         SkirmishComboItem::TeamHeading,
@@ -156,7 +165,7 @@ pub fn apply_team_preset(
         preset,
         &seats(&rows),
         state.selected_mode_must_ally,
-        NATIVE_TEAMS,
+        skirmish_team_count(state, maps),
     ) else {
         return false;
     };
@@ -260,6 +269,27 @@ pub fn apply_team_starts(state: &mut SkirmishShellState, rows: &[usize], starts:
     }
 }
 
+/// Give active computers the lowest free Start picks in row order. Use the
+/// Start list's capacity even when the map has gaps in its waypoint numbers.
+pub fn fill_computer_starts(state: &mut SkirmishShellState, maps: &[MapMenuEntry]) -> bool {
+    let computers: Vec<usize> = playing_rows(state, maps)
+        .into_iter()
+        .filter_map(|(row, ..)| (row != 0).then_some(row))
+        .collect();
+    if computers.is_empty() {
+        return false;
+    }
+    let reserved = match state.player_start_position() {
+        LaunchStartPosition::Position(start) if !state.player_observer => Some(usize::from(start)),
+        _ => None,
+    };
+    let capacity = super::player_name::selected_map_start_rows(state, maps);
+    let mut free = (0..capacity).filter(|&start| Some(start) != reserved);
+    let starts: Vec<_> = computers.iter().map(|_| free.next()).collect();
+    apply_team_starts(state, &computers, &starts);
+    true
+}
+
 /// A Bulk Seat Actions item: Fill with AI puts an AI in every open row the
 /// map admits, of the picked difficulty or one `draw` gives each; Remove
 /// all AI empties every AI row. Skirmish has no closed rows to open or
@@ -279,6 +309,7 @@ pub fn apply_seat_action(
                 AiDifficulty::Easy => SkirmishAiRowType::Easy,
                 AiDifficulty::Normal => SkirmishAiRowType::Normal,
                 AiDifficulty::Hard => SkirmishAiRowType::Hard,
+                AiDifficulty::Vera => SkirmishAiRowType::Vera,
             },
             SeatAction::RemoveAi if active => SkirmishAiRowType::None,
             SeatAction::RemoveAi | SeatAction::CloseAll | SeatAction::OpenClosed => continue,

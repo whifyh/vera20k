@@ -58,7 +58,7 @@ impl SoundReference {
     }
 
     #[cfg(any(test, feature = "test-support"))]
-    pub(crate) fn name(&self) -> Option<&str> {
+    pub fn name(&self) -> Option<&str> {
         match self {
             Self::Name(name) => Some(name),
             Self::Index(_) => None,
@@ -379,7 +379,7 @@ pub struct SoundRegistry {
 /// skip it): deterministic silence until a successful binding is a safety
 /// deviation for invalid custom inputs, not a claimed native default.
 #[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
-pub(crate) struct GlobalSoundReferences {
+pub struct GlobalSoundReferences {
     /// RulesCtor665886/66588C: +18C/+190 start at -1.
     gui_build: Option<String>,
     gui_tab: Option<String>,
@@ -392,7 +392,7 @@ pub(crate) struct GlobalSoundReferences {
     /// RulesCtor666009: +6EC starts at -1.
     building_slam: Option<String>,
     /// RA2 Rules+6E8, constructor 6415A7. Kept across TypeReset with the other Voc IDs.
-    pub(crate) building_drop: Option<String>,
+    pub building_drop: Option<String>,
 }
 
 impl GlobalSoundReferences {
@@ -409,15 +409,15 @@ impl GlobalSoundReferences {
         self.bomb_ticking.as_deref()
     }
 
-    pub(crate) fn bomb_attach(&self) -> Option<&str> {
+    pub fn bomb_attach(&self) -> Option<&str> {
         self.bomb_attach.as_deref()
     }
 
-    pub(crate) fn psychic_reveal(&self) -> Option<&str> {
+    pub fn psychic_reveal(&self) -> Option<&str> {
         self.psychic_reveal.as_deref()
     }
 
-    pub(crate) fn mind_control(&self) -> Option<&str> {
+    pub fn mind_control(&self) -> Option<&str> {
         self.mind_control.as_deref()
     }
 
@@ -429,7 +429,7 @@ impl GlobalSoundReferences {
         self.mastermind_overload.as_deref()
     }
 
-    pub(crate) fn read_pass(&mut self, pass: &IniFile, sounds: &SoundRegistry) {
+    pub fn read_pass(&mut self, pass: &IniFile, sounds: &SoundRegistry) {
         let Some(section) = pass.section("AudioVisual") else {
             return;
         };
@@ -608,11 +608,24 @@ impl SoundRegistry {
         key: &str,
     ) -> Option<Option<String>> {
         let _ares = crate::rules::ares_switch::ares_reads();
+        Self::read_nullable_reference(Some(self), section, key)
+    }
+
+    /// The outer option records an override, the inner one a playable cue.
+    /// Before catalog binding, retain names for rules-only callers. Binding
+    /// replays the section so an unknown name preserves the last valid cue.
+    pub(crate) fn read_nullable_reference(
+        registry: Option<&Self>,
+        section: &IniSection,
+        key: &str,
+    ) -> Option<Option<String>> {
         section.read_string_with(key, 2048, None, |current, name| {
-            if let Some(entry) = self.get(name) {
+            if let Some(entry) = registry.and_then(|sounds| sounds.get(name)) {
                 Some(Some(entry.id.clone()))
             } else if crate::rules::ini_parser::is_native_none_type_name(name) {
                 Some(None)
+            } else if registry.is_none() && !name.eq_ignore_ascii_case("<default>") {
+                Some(Some(name.to_owned()))
             } else {
                 current
             }

@@ -175,13 +175,14 @@ impl Simulation {
                 &self.substrate.occupancy,
                 &self.substrate.raw_cell_occupation,
                 &self.substrate.entities,
+                &self.substrate.slave_managers,
                 &self.interner,
                 &self.terrain_objects,
                 &self.session,
                 &self.debug_tools,
                 &self.fog,
                 &self.house_alliances,
-                &self.team_script_vm,
+                &*self.team_script_vm,
                 &self.houses,
                 self.map.resolved_terrain.as_ref(),
                 self.map.overlay_grid.as_ref(),
@@ -207,6 +208,10 @@ impl Simulation {
             return rejected;
         }
         self.sell_owned_walls_before_building_unlimbo(id, (rx, ry), rules, registry, effects);
+        // Phobos overlay Unlimbo arm: a `CanBeBuiltOn` Terrain at the wall's
+        // cell is removed before the overlay mark so the shared cell list no
+        // longer has to carry both.
+        self.remove_buildable_terrain_under(id, rules);
         let Some(terrain) = self.map.resolved_terrain.as_ref() else {
             return rejected;
         };
@@ -219,13 +224,14 @@ impl Simulation {
                 &self.substrate.occupancy,
                 &self.substrate.raw_cell_occupation,
                 &self.substrate.entities,
+                &self.substrate.slave_managers,
                 &self.interner,
                 &self.terrain_objects,
                 &self.session,
                 &self.debug_tools,
                 &self.fog,
                 &self.house_alliances,
-                &self.team_script_vm,
+                &*self.team_script_vm,
                 &self.houses,
                 self.map.resolved_terrain.as_ref(),
                 self.map.overlay_grid.as_ref(),
@@ -270,7 +276,7 @@ impl Simulation {
             || (!object_placement_scope_active(self.object_placement_scope.depth())
                 && !crate::sim::cell_rect::cell_is_in_playfield_height_aware(
                     (i32::from(rx), i32::from(ry)),
-                    *self.playfield_bounds,
+                    self.playfield_bounds,
                     self.map.resolved_terrain.as_ref(),
                 ))
         {
@@ -491,13 +497,14 @@ impl Simulation {
                 &self.substrate.occupancy,
                 &self.substrate.raw_cell_occupation,
                 &self.substrate.entities,
+                &self.substrate.slave_managers,
                 &self.interner,
                 &self.terrain_objects,
                 &self.session,
                 &self.debug_tools,
                 &self.fog,
                 &self.house_alliances,
-                &self.team_script_vm,
+                &*self.team_script_vm,
                 &self.houses,
                 self.map.resolved_terrain.as_ref(),
                 self.map.overlay_grid.as_ref(),
@@ -578,8 +585,9 @@ impl Simulation {
         effects: &mut FrameEffects<'_>,
     ) {
         use crate::sim::build_site::{OVERLAY_GASAND, OVERLAY_GAWALL, OVERLAY_NAWALL};
-        const TOWER_WALLS: &[Option<u8>] = &[Some(OVERLAY_GASAND), Some(OVERLAY_GAWALL)];
-        const GATE_WALLS: &[Option<u8>] = &[
+        const TOWER_WALLS: &[Option<crate::rules::overlay_types::OverlayId>] =
+            &[Some(OVERLAY_GASAND), Some(OVERLAY_GAWALL)];
+        const GATE_WALLS: &[Option<crate::rules::overlay_types::OverlayId>] = &[
             Some(OVERLAY_GASAND),
             Some(OVERLAY_GAWALL),
             Some(OVERLAY_NAWALL),

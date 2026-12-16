@@ -103,7 +103,7 @@ struct AlphaShape {
 /// the front, in the order the previous odd frame's updates appended them,
 /// where Ares' vector erase shifts every later shape. The order is the same.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
-pub(crate) struct AlphaShapes {
+pub struct AlphaShapes {
     shapes: VecDeque<AlphaShape>,
 }
 
@@ -138,6 +138,13 @@ impl AlphaShapes {
     /// Destroy `object`'s shape.
     fn delete(&mut self, object: u64) {
         self.take(object);
+    }
+
+    /// Whether `object` currently owns an enabled shape.
+    fn has_live(&self, object: u64) -> bool {
+        self.shapes
+            .iter()
+            .any(|shape| shape.object == object && !shape.disabled)
     }
 
     /// Remove `object`'s shape: only Ares does, and its map holds at most
@@ -249,9 +256,10 @@ fn alpha_source<'r>(
     let named = |image: &'r str| (!image.is_empty()).then_some(image);
     let (image, coord) = match kind {
         ObjectKind::Entity => {
-            let entity = entities.get(object)?;
+            let (entity, status) = entities.get_with_status(object)?;
             let image = named(&entity_object_type(interner, entity, rules)?.alpha_image)?;
-            let coord = ground_pose::object_get_coords(entity, resolved_terrain);
+            let coord =
+                ground_pose::object_get_coords(entity, status.on_bridge(), resolved_terrain);
             (image, [coord.x, coord.y, coord.z])
         }
         // `AnimClass::GetCoords @ 0x00422BE0`: Location plus its owner's.
@@ -308,6 +316,31 @@ fn alpha_source<'r>(
     Some(AlphaSource { coord, image })
 }
 
+/// Whether this object is a building whose `NoAlphaImageOnBuildup=` answer
+/// (type override, else `[AudioVisual]` global) is true. Phobos'
+/// `ObjectClass_Place` hook (`0x5F5045`) skips the initial glow for any such
+/// building, whatever its mission; its `UpdateAlphaShape` hook (`0x5F3E78`)
+/// additionally withholds one only while the mission is Construction.
+fn building_no_alpha_image_on_buildup(
+    entities: &EntityStore,
+    interner: &StringInterner,
+    object: u64,
+    rules: &RuleSet,
+) -> bool {
+    if !rules.phobos() {
+        return false;
+    }
+    let Some(entity) = entities.get(object) else {
+        return false;
+    };
+    entity.category() == EntityCategory::Structure
+        && entity_object_type(interner, entity, rules).is_some_and(|object_type| {
+            object_type
+                .no_alpha_image_on_buildup()
+                .unwrap_or(rules.general.no_alpha_image_on_buildup)
+        })
+}
+
 impl Simulation {
     /// The AlphaShapeClass block of `ObjectClass::Unlimbo`
     /// (`0x005F5045..0x005F5100`) for `object`, of `kind`, once its Unlimbo
@@ -333,8 +366,10 @@ impl Simulation {
 
 /// The AlphaShapeClass block of `ObjectClass::Unlimbo`
 /// (`0x005F5045..0x005F5100`) for `object`, of `kind`, once its Unlimbo
-/// succeeded. The ctor's `DirtyScreenRect` has no port: the A plane
-/// redraws whenever the shape list changes.
+/// succeeded. Phobos' `ObjectClass_Place_NoAlphaImageOnBuildup` hook
+/// (`0x5F5045`) skips the initial creation for a building whose
+/// `NoAlphaImageOnBuildup=` answer is true. The ctor's `DirtyScreenRect` has
+/// no port: the A plane redraws whenever the shape list changes.
 pub(crate) fn unlimbo_alpha_shape(
     entities: &EntityStore,
     anims: &AnimStore,
@@ -349,6 +384,11 @@ pub(crate) fn unlimbo_alpha_shape(
     kind: ObjectKind,
     rules: &RuleSet,
 ) {
+    if kind == ObjectKind::Entity
+        && building_no_alpha_image_on_buildup(entities, interner, object, rules)
+    {
+        return;
+    }
     if let Some(source) = alpha_source(
         entities,
         anims,
@@ -519,6 +559,13 @@ pub(crate) fn update_alpha_shape(
     kind: ObjectKind,
     rules: &RuleSet,
 ) {
+    let phobos_buildup_only = !rules.ares();
+    if phobos_buildup_only
+        && (kind != ObjectKind::Entity
+            || !building_no_alpha_image_on_buildup(entities, interner, object, rules))
+    {
+        return;
+    }
     let Some(source) = alpha_source(
         entities,
         anims,
@@ -550,6 +597,21 @@ pub(crate) fn update_alpha_shape(
         alpha_shapes.delete(object);
         return;
     }
+    if phobos_buildup_only {
+        if alpha_shapes.has_live(object) {
+            return;
+        }
+        let [x, y] = crate::sim::world::Simulation::alpha_screen(source.coord);
+        let [width, height] = image.canvas();
+        alpha_shapes.construct(
+            object,
+            [x - width / 2, y - height / 2],
+            source.image,
+            false,
+            false,
+        );
+        return;
+    }
     if binary_frame % 2 == 0 {
         return;
     }
@@ -572,7 +634,11 @@ pub(crate) fn update_alpha_shape(
 /// `+0x518` type of a Unit or Infantry), or a Building outside
 /// Construction (vt+0x184 not `0x12`) that is not operational
 /// (`BuildingClass::Is_Operational_For_Output` vt+0x350, `0x004555D0`).
-///
+/// Phobos' `ObjectClass_AI_UpdateAlphaShape` hook (`0x5F3E78`) additionally
+/// withholds a Building that is in Construction when its
+/// `NoAlphaImageOnBuildup=` answer (type override, else `[AudioVisual]`
+/// global) is true.
+
 /// Only a Techno's Limbo is read: the other kinds run their AI only from
 /// Logic, which Limbo leaves. RESIDUAL: a destroyed local Anim keeps its
 /// local-list visit until the frame's drain, so under Ares that visit can
@@ -590,13 +656,25 @@ fn alpha_shape_withheld(
     if kind != ObjectKind::Entity {
         return false;
     }
-    let Some(entity) = entities.get(object) else {
+    let Some((entity, status)) = entities.get_with_status(object) else {
         return false;
     };
-    if entity.in_limbo()
-        || entity.deactivated.is_offline()
+    if !rules.ares() {
+        return status.in_limbo()
+            || (entity.category() == EntityCategory::Structure
+                && entities
+                    .mission(object)
+                    .is_some_and(|mission| mission.is_construction())
+                && building_no_alpha_image_on_buildup(entities, interner, object, rules));
+    }
+    if status.in_limbo()
+        || status.is_offline()
         || entity.cloak().is_some_and(|cloak| cloak.state() == 2)
-        || crate::sim::movement::air_movement::current_fly_height(entity, terrain) < -10
+        || crate::sim::movement::air_movement::current_fly_height(
+            entity,
+            status.on_bridge(),
+            terrain,
+        ) < -10
     {
         return true;
     }
@@ -616,7 +694,14 @@ fn alpha_shape_withheld(
         });
     disguised_as_terrain
         || (entity.category() == EntityCategory::Structure
-            && entity.mission.effective().raw() != 0x12
+            && entities
+                .mission(object)
+                .is_some_and(|mission| mission.is_construction())
+            && building_no_alpha_image_on_buildup(entities, interner, object, rules))
+        || (entity.category() == EntityCategory::Structure
+            && entities
+                .mission(object)
+                .is_some_and(|mission| mission.effective().raw() != 0x12)
             && building_operational_state(
                 entities,
                 interner,
@@ -733,7 +818,11 @@ pub fn alpha_shape_draws<'a>(
             // The frame picker (Ares.dll `0x100431A0`) reads PrimaryFacing
             // through Ares' own FacingClass::Current (`0x10009CC0`).
             draw.frame = rules.alpha_image(&shape.image).map_or(0, |image| {
-                image.facing_frame(techno.body_facing_current_ares(frame))
+                image.facing_frame(
+                    entities
+                        .body_facing_current_ares(shape.object, frame)
+                        .unwrap_or(0),
+                )
             });
         }
         Some(draw)
@@ -743,3 +832,7 @@ pub fn alpha_shape_draws<'a>(
 #[cfg(all(test, tests_sim_world_a_b))]
 #[path = "alpha_shape_tests.rs"]
 mod tests;
+
+#[cfg(all(test, tests_sim_world_a_b))]
+#[path = "no_alpha_buildup_tests.rs"]
+mod no_alpha_buildup;

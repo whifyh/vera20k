@@ -24,6 +24,7 @@ use crate::sim::scenario_session::ScenarioSession;
 use crate::sim::vision::FogState;
 use crate::sim::world::CallFollowUps;
 use crate::sim::world::FrameChannel;
+#[cfg(all(test, tests_sim_p_s))]
 use crate::sim::world::Simulation;
 use crate::sim::world::building_operational_state;
 use crate::sim::world::building_operational_state_ignoring_construction;
@@ -218,7 +219,7 @@ pub(crate) fn add_unit_sensors_at_current(
 /// even when the circle was last added elsewhere (a unit between cells,
 /// a Magnetron-lifted ship). An airborne Jumpjet unit has its circle
 /// here: VERA moves it in flight
-/// ([`Simulation::refresh_airborne_sensor_at_cell_change`]), where gamemd leaves
+/// ([`refresh_airborne_sensor_at_cell_change`]), where gamemd leaves
 /// it behind.
 pub(crate) fn remove_unit_sensors_at_current(
     occupancy: &OccupancyGrid,
@@ -463,7 +464,7 @@ pub(crate) fn add_building_sensor_circles_at_opening(
     // mission the build path still holds, so the circle was never stamped.
     // Stamp both circles here, ignoring only that mission, and remember the
     // deposit for the paired removal.
-    if rules.npatch_fixes() {
+    if rules.stamps_built_sensor_array() {
         if building_sensor_deposit(fog, stable_id).is_some()
             || (sight.is_none() && detect_radius.is_none())
         {
@@ -606,7 +607,7 @@ pub(crate) fn remove_building_sensor_before_limbo(
     // captor instead of the builder). A building that stamped nothing
     // removes nothing. The builder keeps its circle after a capture —
     // the native owner asymmetry, recorded as a residual.
-    if rules.npatch_fixes() {
+    if rules.stamps_built_sensor_array() {
         let Some(deposit) = building_sensor_deposit(fog, stable_id) else {
             return;
         };
@@ -632,8 +633,8 @@ pub(crate) fn remove_building_sensor_before_limbo(
         return;
     }
     let Some((owner, center, cloak_radius, detect_radius)) =
-        entities.get(stable_id).and_then(|entity| {
-            if entity.category() != EntityCategory::Structure || entity.lifecycle.in_limbo() {
+        entities.get_with_status(stable_id).and_then(|(entity, status)| {
+            if entity.category() != EntityCategory::Structure || status.in_limbo() {
                 return None;
             }
             let object = interner.object_type(entity.type_ref(), rules)?;
@@ -712,7 +713,7 @@ pub(crate) fn ares_sensor_array_activate(
 ) {
     // NPATCH (#2972) owns the building array's circles through its stamped
     // deposit; do not also run Ares' counted slot.
-    if rules.npatch_fixes() {
+    if rules.stamps_built_sensor_array() {
         return;
     }
     if building_operational_state(
@@ -726,10 +727,10 @@ pub(crate) fn ares_sensor_array_activate(
     {
         return;
     }
-    let Some(entity) = entities.get_mut(stable_id) else {
+    let Some((entity, status)) = entities.get_mut_with_status(stable_id) else {
         return;
     };
-    if entity.deactivated.is_offline() {
+    if status.is_offline() {
         return;
     }
     if !entity.seldom.ares.sensor_array_counter.activate() {
@@ -779,7 +780,7 @@ pub(crate) fn ares_sensor_array_deactivate(
 ) {
     // NPATCH (#2972): the building removes through its stamped deposit in
     // limbo; the Ares counted slot is not in use.
-    if rules.npatch_fixes() {
+    if rules.stamps_built_sensor_array() {
         return;
     }
     let Some(entity) = entities.get_mut(stable_id) else {
@@ -833,7 +834,7 @@ pub(crate) fn update_ares_sensor_array(
     rules: &RuleSet,
     registry: Option<&OverlayTypeRegistry>,
 ) {
-    let Some(entity) = entities.get(stable_id) else {
+    let Some((entity, status)) = entities.get_with_status(stable_id) else {
         return;
     };
     if entity.category() != EntityCategory::Structure
@@ -844,7 +845,7 @@ pub(crate) fn update_ares_sensor_array(
         return;
     }
     let was_active = entity.seldom.ares.sensor_array_counter.is_active();
-    let active = !entity.deactivated.is_offline()
+    let active = !status.is_offline()
         && building_operational_state(
             &*entities,
             interner,
@@ -972,74 +973,72 @@ fn is_jumpjet_unit(entity: &GameEntity) -> bool {
         .is_some_and(|locomotor| locomotor.effective_kind() == LocomotorKind::Jumpjet)
 }
 
-impl Simulation {
-    /// `JumpjetLocomotionClass` runs PerCell(2) only at touchdown
-    /// (`tools/spatial_oracle/jumpjet_states.md`), so in gamemd a flying
-    /// Jumpjet's `SensorsSight=` circle stays where it last unlimboed or
-    /// landed; one that stays airborne (`BalloonHover=yes`) keeps it at its
-    /// unlimbo cell, and a Limbo or ChangeOwner in flight then removes at the
-    /// wrong cell and leaves it behind for good. A deliberate difference from
-    /// gamemd for a Jumpjet unit ([`is_jumpjet_unit`]): VERA moves its circle
-    /// on every airborne cell change, from the cell it recorded (high flight
-    /// leaves +55C alone). A Magnetron-lifted ship keeps gamemd's circle
-    /// where it was. Everything else about PerCell (sight, threat, crush,
-    /// crates) stays native.
-    pub(crate) fn refresh_airborne_sensor_at_cell_change(
-        &mut self,
-        stable_id: u64,
-        rules: &RuleSet,
-        registry: Option<&OverlayTypeRegistry>,
-    ) {
-        if !self
-            .substrate
-            .entities
-            .get(stable_id)
-            .is_some_and(|entity| !entity.lifecycle.in_limbo() && is_jumpjet_unit(entity))
-        {
-            return;
-        }
-        let Some((_, current, _)) =
-            unit_sensor_parameters(&self.substrate.entities, &self.interner, stable_id, rules)
-        else {
-            return;
-        };
-        let Some(old) = unit_sensor_deposit_cell(&self.substrate.entities, &self.fog, stable_id)
-        else {
-            return;
-        };
-        if old == (current.0 as i16, current.1 as i16) {
-            return;
-        }
-        remove_unit_sensors_at(
-            &self.substrate.occupancy,
-            &mut self.substrate.entities,
-            &mut self.substrate.call_follow_ups,
-            &self.interner,
-            &self.session,
-            &mut self.fog,
-            &mut self.lifecycle_outputs,
-            &self.houses,
-            stable_id,
-            Some(old),
-            rules,
-            registry,
-        );
-        self.apply_call_follow_ups(rules, &mut crate::sim::world::FrameEffects::default());
-        add_unit_sensors_at_current(
-            &self.substrate.occupancy,
-            &mut self.substrate.entities,
-            &mut self.substrate.call_follow_ups,
-            &self.interner,
-            &self.session,
-            &mut self.fog,
-            &mut self.lifecycle_outputs,
-            &self.houses,
-            stable_id,
-            rules,
-            registry,
-        );
-        self.apply_call_follow_ups(rules, &mut crate::sim::world::FrameEffects::default());
+/// `JumpjetLocomotionClass` runs PerCell(2) only at touchdown
+/// (`tools/spatial_oracle/jumpjet_states.md`), so in gamemd a flying
+/// Jumpjet's `SensorsSight=` circle stays where it last unlimboed or
+/// landed; one that stays airborne (`BalloonHover=yes`) keeps it at its
+/// unlimbo cell, and a Limbo or ChangeOwner in flight then removes at the
+/// wrong cell and leaves it behind for good. A deliberate difference from
+/// gamemd for a Jumpjet unit ([`is_jumpjet_unit`]): VERA moves its circle
+/// on every airborne cell change, from the cell it recorded (high flight
+/// leaves +55C alone). A Magnetron-lifted ship keeps gamemd's circle
+/// where it was. Everything else about PerCell (sight, threat, crush,
+/// crates) stays native.
+pub(crate) fn refresh_airborne_sensor_at_cell_change(
+    occupancy: &OccupancyGrid,
+    entities: &mut EntityStore,
+    call_follow_ups: &mut CallFollowUps,
+    interner: &StringInterner,
+    session: &ScenarioSession,
+    fog: &mut FogState,
+    lifecycle_outputs: &mut FrameChannel<LifecycleOutput>,
+    houses: &Houses,
+    stable_id: u64,
+    rules: &RuleSet,
+    registry: Option<&OverlayTypeRegistry>,
+) {
+    if !entities
+        .get_with_status(stable_id)
+        .is_some_and(|(entity, status)| !status.in_limbo() && is_jumpjet_unit(entity))
+    {
+        return;
     }
+    let Some((_, current, _)) = unit_sensor_parameters(entities, interner, stable_id, rules) else {
+        return;
+    };
+    let Some(old) = unit_sensor_deposit_cell(entities, fog, stable_id) else {
+        return;
+    };
+    if old == (current.0 as i16, current.1 as i16) {
+        return;
+    }
+    remove_unit_sensors_at(
+        occupancy,
+        entities,
+        call_follow_ups,
+        interner,
+        session,
+        fog,
+        lifecycle_outputs,
+        houses,
+        stable_id,
+        Some(old),
+        rules,
+        registry,
+    );
+    add_unit_sensors_at_current(
+        occupancy,
+        entities,
+        call_follow_ups,
+        interner,
+        session,
+        fog,
+        lifecycle_outputs,
+        houses,
+        stable_id,
+        rules,
+        registry,
+    );
 }
 
 /// Foot4D8611/4D8621 executes both receivers for PerCellProcess(2),
@@ -1048,7 +1047,7 @@ impl Simulation {
 /// circle elsewhere (it keeps +55C, `0x004DBF37..0x004DBF53`), whose add
 /// then stays with the new owner. A Jumpjet unit ([`is_jumpjet_unit`])
 /// has its circle where VERA recorded it, which
-/// [`Self::refresh_airborne_sensor_at_cell_change`] moves in flight: VERA
+/// [`refresh_airborne_sensor_at_cell_change`] moves in flight: VERA
 /// removes it there and leaves one already in the current cell alone, so
 /// it is not credited twice. What the two walks leave is left for the
 /// world caller, which applies it when this call returns.
@@ -1068,6 +1067,9 @@ pub(crate) fn refresh_unit_sensor_at_per_cell(
     let Some(entity) = entities.get(stable_id) else {
         return;
     };
+    if unit_sensor_parameters(&*entities, interner, stable_id, rules).is_none() {
+        return;
+    }
     let old = if is_jumpjet_unit(entity) {
         let current = (entity.position.rx() as i16, entity.position.ry() as i16);
         match unit_sensor_deposit_cell(&*entities, &*fog, stable_id) {
@@ -1169,7 +1171,20 @@ mod tests {
             entity.position.set_rx_for_test(x);
         };
         move_to(&mut sim, 23);
-        sim.refresh_airborne_sensor_at_cell_change(ship, &rules, None);
+        refresh_airborne_sensor_at_cell_change(
+            &sim.substrate.occupancy,
+            &mut sim.substrate.entities,
+            &mut sim.substrate.call_follow_ups,
+            &sim.interner,
+            &sim.session,
+            &mut sim.fog,
+            &mut sim.lifecycle_outputs,
+            &sim.houses,
+            ship,
+            &rules,
+            None,
+        );
+        sim.apply_call_follow_ups_for_test(&rules);
         assert!(
             sim.fog.has_sensor_for_house(americans, 13, 40),
             "the circle stays around the spawn cell"
@@ -1622,10 +1637,10 @@ mod tests {
         // ReadScenario/FullInit keep A8E7AC nonzero through authored
         // readers, so Object5F4F1B skips the ordinary class gate. The
         // successful Techno6F6CFE tail still establishes mode-one membership.
-        let authored_outside = sim.substrate.entities.get(2).unwrap();
+        let authored_outside = sim.substrate.entities.status(2).unwrap();
         assert!(!authored_outside.in_playfield());
-        assert!(!authored_outside.lifecycle.in_limbo());
-        assert!(authored_outside.lifecycle.cell_marked());
+        assert!(!authored_outside.in_limbo());
+        assert!(authored_outside.cell_marked());
 
         let inside = sim
             .spawn_object_at_height("SUB", "Soviet", inside.0, inside.1, 0, 0, &rules)
@@ -1647,19 +1662,19 @@ mod tests {
         // the authored one. This map-less fixture skips class admission; with
         // terrain, a Unit whose +3D5 is clear also passes its Can_Enter_Cell
         // boundary test (`0x0073F37B`).
-        let outside = sim.substrate.entities.get(outside.unwrap()).unwrap();
+        let outside = sim.substrate.entities.status(outside.unwrap()).unwrap();
         assert!(!outside.in_playfield());
-        assert!(outside.lifecycle.cell_marked());
+        assert!(outside.cell_marked());
     }
 
     /// NPATCH #2972: a player-built NAPSIS stamps its SensorsSight and
     /// DetectDisguise circles at opening despite the Construction mission,
     /// and limbo removes exactly that deposit — no negative fringe and no
     /// `CloakRadiusInCells=` debit.
-    #[test]
-    fn npatch_a_built_napsis_stamps_and_removes_the_same_circles() {
+    fn npatch_a_built_napsis_stamps_and_removes_the_same_circles_with(npatch: bool, fix: bool) {
         let mut rules = rules();
-        rules.set_npatch_fixes_for_test(true);
+        rules.set_npatch_fixes_for_test(npatch);
+        rules.general.fix_original_bugs = fix;
         let mut sim = sim_with_map_authority();
         sim.spawn_object_at_height("NAPOWR", "Soviet", 30, 40, 0, 0, &rules)
             .unwrap();
@@ -1667,14 +1682,11 @@ mod tests {
             .spawn_object_limbo_at_height("NAPSIS", "Soviet", 40, 40, 0, 0, &rules)
             .unwrap();
         let owner = sim.substrate.entities.get(id).unwrap().owner();
-        sim.substrate
-            .entities
-            .get_mut(id)
-            .unwrap()
-            .install_building_up(
-                crate::sim::building_construction::BuildingUp::completing_in_ticks(1, 0),
-                0,
-            );
+        sim.substrate.entities.install_building_up_for_test(
+            id,
+            crate::sim::building_construction::BuildingUp::completing_in_ticks(1, 0),
+            0,
+        );
         assert!(
             sim.reveal_constructed_object_at_height(
                 id,
@@ -1704,5 +1716,16 @@ mod tests {
         assert_eq!(sim.fog.disguise_detect_by_house()[&owner][row + 41], 0);
         assert_eq!(sim.fog.disguise_detect_by_house()[&owner][row + 55], 0);
         assert!(sim.fog.npatch_sensor_deposit(id).is_none());
+    }
+
+    #[test]
+    fn npatch_a_built_napsis_stamps_and_removes_the_same_circles() {
+        npatch_a_built_napsis_stamps_and_removes_the_same_circles_with(true, false);
+    }
+
+    /// Fix Original Gameplay Bugs plays the same fix without NPatch.
+    #[test]
+    fn fix_original_bugs_a_built_napsis_stamps_and_removes_the_same_circles() {
+        npatch_a_built_napsis_stamps_and_removes_the_same_circles_with(false, true);
     }
 }

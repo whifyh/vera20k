@@ -15,6 +15,7 @@ use crate::sim::projectile::{ProjectileDetonation, ProjectilePayload, Projectile
 use crate::sim::rng::SimRng;
 use crate::sim::terrain_object::TerrainObjectStore;
 use crate::sim::world::ObjectSubstrate;
+#[cfg(all(test, tests_sim_combat_a_c, not(feature = "phobos")))]
 use crate::sim::world::Simulation;
 use crate::sim::world::WorldMap;
 
@@ -27,35 +28,45 @@ use crate::sim::world::WorldMap;
     feature = "phobos",
     expect(dead_code, reason = "Phobos owns Airburst=")
 )]
-pub(super) fn emit(world: &mut Simulation, rules: &RuleSet, detonation: &ProjectileDetonation) {
+pub(super) fn emit(
+    substrate: &mut ObjectSubstrate,
+    interner: &mut StringInterner,
+    terrain_objects: &TerrainObjectStore,
+    rng: &mut SimRng,
+    native_unique_ids_slot: &mut Option<NativeUniqueIdCursor>,
+    alliances: &HouseAlliances,
+    projectiles: &ProjectileStore,
+    map: &WorldMap,
+    rules: &RuleSet,
+    detonation: &ProjectileDetonation,
+) {
     if rules.ares() {
         ares_emit(
-            &mut world.substrate,
-            &mut world.interner,
-            &world.terrain_objects,
-            &mut world.scenario_rng,
-            &mut world.native_unique_ids,
-            &world.house_alliances,
-            &world.projectiles,
-            &world.map,
+            substrate,
+            interner,
+            terrain_objects,
+            rng,
+            native_unique_ids_slot,
+            alliances,
+            projectiles,
+            map,
             rules,
             detonation,
         );
     } else {
         stock_emit(
-            &mut world.substrate,
-            &mut world.interner,
-            &world.terrain_objects,
-            &mut world.scenario_rng,
-            &mut world.native_unique_ids,
-            &world.projectiles,
-            &world.map,
+            substrate,
+            interner,
+            terrain_objects,
+            rng,
+            native_unique_ids_slot,
+            projectiles,
+            map,
             rules,
             detonation,
         );
     }
-    // The children's Fires, which both emitters leave.
-    world.apply_call_follow_ups(rules, &mut crate::sim::world::FrameEffects::empty());
+    // The children's Fires wait as CallFollowUp::AdmitBullet for the caller.
 }
 
 /// Eight native compass neighbors followed by the retained center identity;
@@ -220,7 +231,7 @@ fn ares_emit(
         .payload()
         .projectile_type()
         .and_then(|id| interner.projectile_type(id, rules))
-        .filter(|kind| kind.airburst_arm())
+        .filter(|kind| kind.airburst_arm(rules.phobos()))
     else {
         return;
     };
@@ -272,10 +283,11 @@ fn ares_emit(
         let defaults = crate::rules::ares_warhead::AresWarheadRules::default();
         let affects = warhead.ares_rules().unwrap_or(&defaults);
         let terrain = map.resolved_terrain.as_ref();
-        for candidate in substrate.entities.values_sorted() {
-            if !candidate.in_playfield()
-                || !candidate.lifecycle.cell_marked()
-                || candidate.health.current() <= 0
+        for (_, candidate, core) in substrate.entities.iter_with_core() {
+            let status = core.status();
+            if !status.in_playfield()
+                || !status.cell_marked()
+                || !core.is_alive()
                 || (!ext.retarget_self && candidate.stable_id() == firer)
             {
                 continue;
@@ -296,7 +308,11 @@ fn ares_emit(
             ) {
                 continue;
             }
-            let at = crate::sim::movement::ground_pose::object_get_coords(candidate, terrain);
+            let at = crate::sim::movement::ground_pose::object_get_coords(
+                candidate,
+                status.on_bridge(),
+                terrain,
+            );
             let (dx, dy, dz) = (
                 i64::from(destination.x) - i64::from(at.x),
                 i64::from(destination.y) - i64::from(at.y),
@@ -309,6 +325,7 @@ fn ares_emit(
             if child.aa
                 || !crate::sim::movement::air_movement::is_high_flying(
                     candidate,
+                    status,
                     terrain,
                     Some((rules, &*interner)),
                 )
@@ -454,8 +471,12 @@ fn target_get_coords(
     let terrain = resolved_terrain;
     match target {
         ProjectileTarget::Entity(id) => {
-            let at =
-                crate::sim::movement::ground_pose::object_get_coords(entities.get(id)?, terrain);
+            let (entity, status) = entities.get_with_status(id)?;
+            let at = crate::sim::movement::ground_pose::object_get_coords(
+                entity,
+                status.on_bridge(),
+                terrain,
+            );
             Some(crate::sim::projectile::ProjectileCoord::new(
                 at.x, at.y, at.z,
             ))

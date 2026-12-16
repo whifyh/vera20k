@@ -159,72 +159,35 @@ pub fn local_takes_rally_point_with(
     })
 }
 
-impl Simulation {
-    /// Replace the current selection with exactly the given stable entity IDs.
-    ///
-    /// Mirrors gamemd's mutation flow: omitted old members are deselected,
-    /// requested old members retain their existing admission, and only genuinely
-    /// new members run through `ObjectClass::Select`. This distinction matters
-    /// for an already-selected Chrono unit in warp-out: warp blocks a fresh
-    /// selection, but does not retroactively remove an existing one.
-    /// VERA-only: applies the local `Command::Select` snapshot, its source of truth, to
-    /// IsSelected `Object+0x83` through `Deselect @ 0x005F44A0` and `Select @ 0x005F4520`.
-    ///
-    /// RESIDUAL: the input ledger resolves a mutation's Select calls, their
-    /// planning expansion (`0x00637840`) and Unselect_All drains included;
-    /// this then Selects only the final new members, in vector order, with
-    /// the `0x00AC4CF6` guard clear. So (a) a Select a partner's Selected tag
-    /// event (33) starts expands its own tail node, where native's guard
-    /// returns early; (b) an object Selected and then drained within one
-    /// mutation, or a selected object drained and Selected again within it,
-    /// raises no event 33 (native raises one per Select, `0x006FBFE4`; the
-    /// re-Selected object keeps its bit here, so `try_select_object` sees it
-    /// already selected); (c) the new members' events run in vector order, not
-    /// call order. Trigger: a tag with event 33 on a planning partner (a);
-    /// on an object a later Select of the same mutation drains, which takes
-    /// another house's object on the player's planning node (b); or on two
-    /// objects one mutation selects (c). Effect: extra partners selected, or
-    /// a missing or reordered event 33 and the actions it runs (RNG draws
-    /// included). Frequency: rare; needs Selected triggers, and (a, b)
-    /// Planning Mode. Downstream risk: the selection's later orders, and
-    /// whatever those trigger actions change.
-    pub(super) fn apply_selection_snapshot(
-        &mut self,
-        stable_ids: &[u64],
-        mut context: super::super::UninitContext<'_>,
-    ) -> bool {
-        let requested: BTreeSet<u64> = stable_ids.iter().copied().collect();
-        // Deselect only omitted old members. Requested old members remain set,
-        // so the final-admission gates below are never reapplied to them.
-        // Each omitted entity is handed out, as a lookup by its id would.
-        self.substrate.entities.for_each_entry_mut(
-            |_| true,
-            |entry| {
-                if !requested.contains(&entry.id()) {
-                    entry.into_mut().seldom.selection.deselect();
-                }
-            },
-        );
-        // Iterate the original payload, not the membership set: source order is
-        // authoritative even though this sim layer stores only selected bits.
-        for &stable_id in stable_ids {
-            try_select_object(
-                &mut self.substrate.entities,
-                &mut self.substrate.call_follow_ups,
-                &self.interner,
-                &self.session,
-                &self.fog,
-                &self.house_alliances,
-                &mut self.lifecycle_outputs,
-                &self.houses,
-                stable_id,
-                context.reborrow(),
-            );
-            self.apply_call_follow_ups(context.rules(), context.effects());
-        }
-        true
-    }
+/// Deselect every currently selected entity absent from `stable_ids` before
+/// the `Command::Select` snapshot's member-selection pass runs. Mirrors
+/// gamemd's mutation flow: omitted old members are deselected, requested old
+/// members retain their existing admission, and only genuinely new members run
+/// through `ObjectClass::Select`.
+///
+/// RESIDUAL: the input ledger resolves a mutation's Select calls, their
+/// planning expansion (`0x00637840`) and Unselect_All drains included; the
+/// command handler then Selects only the final new members, in vector order,
+/// with the `0x00AC4CF6` guard clear. So (a) a Select a partner's Selected tag
+/// event (33) starts expands its own tail node, where native's guard returns
+/// early; (b) an object Selected and then drained within one mutation, or a
+/// selected object drained and Selected again within it, raises no event 33
+/// (native raises one per Select, `0x006FBFE4`; the re-Selected object keeps
+/// its bit here, so `try_select_object` sees it already selected); (c) the new
+/// members' events run in vector order, not call order. Trigger: a tag with
+/// event 33 on a planning partner (a); on an object a later Select of the same
+/// mutation drains, which takes another house's object on the player's
+/// planning node (b); or on two objects one mutation selects (c). Effect:
+/// extra partners selected, or a missing or reordered event 33 and the actions
+/// it runs (RNG draws included). Frequency: rare; needs Selected triggers, and
+/// (a, b) Planning Mode. Downstream risk: the selection's later orders, and
+/// whatever those trigger actions change.
+pub(super) fn deselect_omitted_snapshot_members(entities: &mut EntityStore, stable_ids: &[u64]) {
+    let requested: BTreeSet<u64> = stable_ids.iter().copied().collect();
+    entities.deselect_where_without_waking(|id| requested.contains(&id), |_| {});
+}
 
+impl Simulation {
     /// Object5F6C30 (+138), with Foot4DFA50's +6AD guard for mobile objects.
     /// Its disguise arm (+C8 with a NULL +D0(1)) is
     /// [`crate::sim::game_entity::GameEntity::disguise_hides_house_from`]; it
@@ -259,7 +222,7 @@ pub fn object_is_selectable(
         return false;
     };
     if entity.category() != crate::map::entities::EntityCategory::Structure
-        && entity.lift.swap_active()
+        && entity.lift().swap_active()
     {
         return false;
     }
@@ -271,11 +234,12 @@ pub fn object_is_selectable(
     let Some(object) = interner.object_type(entity.type_ref(), rules) else {
         return true;
     };
-    // NPExt item 15 / hook ext173 (0x5F6C5C -> 0xC2D1DB): an Aircraft whose
+    // VERA improvement (`[General] UnselectableSpawnedAircraft=`, default true)
+    // and NPExt item 15 / hook ext173 (0x5F6C5C -> 0xC2D1DB): an Aircraft whose
     // type holds Spawned=yes (TechnoType+0xD54) never joins the selection.
     // Stock's ObjectClass::CanBeSelected reads only Selectable=;
     // TechnoClass::IsControllable already refuses its orders.
-    if rules.npatch_fixes()
+    if (rules.npatch_fixes() || rules.general.unselectable_spawned_aircraft)
         && entity.category() == crate::map::entities::EntityCategory::Aircraft
         && object.spawned
     {
@@ -317,17 +281,17 @@ pub fn can_select_object(
     stable_id: u64,
     rules: &RuleSet,
 ) -> bool {
-    let Some(entity) = entities.get(stable_id) else {
+    let Some((entity, status)) = entities.get_with_status(stable_id) else {
         return false;
     };
-    !entity.lifecycle.in_limbo()
+    !status.in_limbo()
         && object_is_selectable(
             entities, interner, session, fog, alliances, stable_id, rules,
         )
         && !(entity.is_mission_only()
             && !control_projection(session, houses).assist_selects_foreign()
             && local_techno_controllable(entities, interner, session, houses, stable_id, rules))
-        && !entity.is_warped_out()
+        && !status.is_warped_out()
 }
 
 /// Commit an input-admitted Techno selection through Object5F4520, then
@@ -457,8 +421,8 @@ pub(crate) fn object_deselect(
     lifecycle_outputs: &mut crate::sim::world::FrameChannel<crate::sim::world::LifecycleOutput>,
     stable_id: u64,
 ) {
-    if let Some(entity) = entities.get_mut(stable_id) {
-        deselect_entity(entity, &mut *lifecycle_outputs);
+    if entities.set_selected_without_waking(stable_id, false) == Some(true) {
+        lifecycle_outputs.emit(crate::sim::world::LifecycleOutput::FollowReleased { stable_id });
     }
 }
 
@@ -534,17 +498,21 @@ fn object_select(
         if first.is_some_and(|first| {
             select_unselects_all(&*entities, session, houses, first, stable_id)
         }) {
-            // Deselect writes only the visited object and the output
-            // channel, so the store is walked in place, in id order.
+            // Deselect writes only the visited object's client-local selection
+            // and the output channel, so the store is walked in place, in id
+            // order, without waking sleeping/steady/quiet entities.
             let outputs = &mut *lifecycle_outputs;
-            entities
-                .for_each_entry_mut(|_| true, |entry| deselect_entity(entry.into_mut(), outputs));
+            entities.deselect_where_without_waking(
+                |_| false,
+                |stable_id| {
+                    outputs.emit(crate::sim::world::LifecycleOutput::FollowReleased { stable_id });
+                },
+            );
         }
     }
-    let Some(entity) = entities.get_mut(stable_id) else {
+    if entities.set_selected_without_waking(stable_id, true).is_none() {
         return false;
-    };
-    entity.seldom.selection.select();
+    }
     if logic {
         lifecycle_outputs.emit(super::super::LifecycleOutput::ObjectSelected { stable_id });
     }
@@ -573,7 +541,7 @@ impl Simulation {
     /// or passive house's object while the selection-voice latch
     /// `0x00822CF2` is set (`0x006FBFE9..0x006FC018`), VoiceSelect (vt+0x360)
     /// through [`Self::selection_voice_request`]; last, the planning-node add
-    /// (`0x006FC020`, [`Self::planning_select_tail_node`]), which in the local
+    /// (`0x006FC020`, `PlanningState::begin_select_expansion`), which in the local
     /// player's Planning Mode Selects this object's tail-node partners
     /// through this same function. A passenger or parasite keeps its path
     /// through Limbo, so a reselected escapee or released parasite pulls in
@@ -609,7 +577,7 @@ impl Simulation {
 /// or passive house's object while the selection-voice latch
 /// `0x00822CF2` is set (`0x006FBFE9..0x006FC018`), VoiceSelect (vt+0x360)
 /// through [`Self::selection_voice_request`]; last, the planning-node add
-/// (`0x006FC020`, [`Self::planning_select_tail_node`]), which in the local
+/// (`0x006FC020`, `PlanningState::begin_select_expansion`), which in the local
 /// player's Planning Mode Selects this object's tail-node partners
 /// through this same function. A passenger or parasite keeps its path
 /// through Limbo, so a reselected escapee or released parasite pulls in
@@ -676,19 +644,6 @@ pub(crate) fn techno_select_voice(
         sounds.emit(SimSoundEvent::UnitVoiceRequested {
             owner: stable_id,
             sound_id,
-        });
-    }
-}
-
-/// [`Simulation::object_deselect`] on an entity already handed out.
-fn deselect_entity(
-    entity: &mut crate::sim::game_entity::GameEntity,
-    outputs: &mut crate::sim::world::FrameChannel<crate::sim::world::LifecycleOutput>,
-) {
-    if entity.seldom.selection.is_selected() {
-        entity.seldom.selection.deselect();
-        outputs.emit(crate::sim::world::LifecycleOutput::FollowReleased {
-            stable_id: entity.stable_id(),
         });
     }
 }

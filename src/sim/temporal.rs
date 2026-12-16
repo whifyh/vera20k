@@ -128,6 +128,7 @@ use crate::rules::warhead_type::WarheadType;
 use crate::sim::anim_class::AnimWorldCoord;
 use crate::sim::anim_class::anim_owner_coords;
 use crate::sim::anim_class::spawn_anim_at_world;
+use crate::sim::attach_effect::{AttachEffectAnimOwners, update_phobos_attach_effects_temporal};
 use crate::sim::combat::building_death_announcement;
 use crate::sim::combat::gattling::gattling_update;
 use crate::sim::combat::in_range::assign_target_fire_teardown;
@@ -210,6 +211,17 @@ pub struct TemporalState {
     head: Option<u64>,
 }
 
+const DEFAULT_TEMPORAL_STATE: TemporalState = TemporalState {
+    link: None,
+    head: None,
+};
+
+impl crate::util::sparse::SparseDefault for TemporalState {
+    fn sparse_default() -> &'static Self {
+        &DEFAULT_TEMPORAL_STATE
+    }
+}
+
 impl TemporalState {
     /// Whether an erase chain currently targets this object (`Techno+278`).
     pub fn is_warped(&self) -> bool {
@@ -266,11 +278,15 @@ impl GameEntity {
     /// Native ClearLinkedList's exceptional still-offline state is configured
     /// independently with the building power owner's fixture hook.
     #[cfg(any(test, feature = "test-support"))]
-    pub fn set_temporal_for_test(&mut self, state: TemporalState) {
+    pub fn set_temporal_for_test(
+        &mut self,
+        status: &mut crate::sim::entity_store::HotStatus,
+        state: TemporalState,
+    ) {
         let _ = self.note_names();
-        self.temporal = state;
-        self.set_warped_out(self.temporal.is_warped());
-        self.set_building_online_for_test(!self.temporal.is_warped());
+        self.set_temporal(state);
+        status.set_warped_out_for_test(self.temporal().is_warped());
+        self.set_building_online_for_test(!self.temporal().is_warped());
     }
 
     /// The frozen branch of every class's AI while the object is warped
@@ -282,23 +298,30 @@ impl GameEntity {
     /// parts of that AI in their own frame phases; each consults this. The
     /// Unit (7362FB) and Aircraft (414CCC) also hold while warping in under
     /// an erase head. Infantry (51BBD1) tests only the shared +270 byte.
-    pub fn ai_frozen(&self) -> bool {
-        self.is_warped_out()
+    #[inline]
+    pub fn ai_frozen(&self, status: crate::sim::entity_store::HotStatus) -> bool {
+        status.is_warped_out()
+            || self.seldom.warp_in_extra_delay.get() > 0
             || (matches!(
                 self.category(),
                 EntityCategory::Unit | EntityCategory::Aircraft
-            ) && self.temporal.chain_head().is_some()
+            ) && self.temporal().chain_head().is_some()
                 && self.is_warping_in())
     }
 
     /// The native class visits the erase head even after +270 clears. A quiet
     /// turn may skip this prologue only when it has no warp work at all.
-    pub(crate) fn needs_warp_ai(&self) -> bool {
-        self.temporal.chain_head().is_some() || self.is_warped_out() || self.is_warping_in()
+    #[inline]
+    pub(crate) fn needs_warp_ai(&self, status: crate::sim::entity_store::HotStatus) -> bool {
+        self.temporal().chain_head().is_some()
+            || status.is_warped_out()
+            || self.seldom.warp_in_extra_delay.get() > 0
+            || self.is_warping_in()
     }
 
     /// `TechnoClass+0x271` (vtable `+0x1D8`, `0x0070C5C0`): the teleport's
     /// warp-in.
+    #[inline]
     pub fn is_warping_in(&self) -> bool {
         self.teleport_state()
             .is_some_and(|teleport| teleport.warp_in_active())
@@ -338,7 +361,7 @@ impl Simulation {
         substrate
             .entities
             .get(attacker)
-            .and_then(|entity| entity.temporal.link.as_deref())
+            .and_then(|entity| entity.temporal().link.as_deref())
     }
 
     /// The Temporal arm of `BulletClass::DetonateAtCoord` (`0x00469423..
@@ -369,7 +392,7 @@ impl Simulation {
             TemporalShotTarget::None => return,
             TemporalShotTarget::Cell => None,
             TemporalShotTarget::Object(id) => {
-                let Some(entity) = self.substrate.entities.get(id) else {
+                let Some((entity, status)) = self.substrate.entities.get_with_status(id) else {
                     return;
                 };
                 let foot = matches!(
@@ -380,6 +403,7 @@ impl Simulation {
                     use crate::sim::world::display_layers::DisplayLayer;
                     let layer = crate::sim::world::entity_layer(
                         entity,
+                        status,
                         self.map.resolved_terrain.as_ref(),
                         Some((rules, &self.interner)),
                     );
@@ -409,13 +433,20 @@ impl Simulation {
                             requested,
                             Some((rules, &self.interner)),
                         );
-                        if let Some(firer_entity) = self.substrate.entities.get_mut(firer)
+                        if let Some(firer_mission) = self.substrate.entities.mission(firer)
+                            && let Some((firer_entity, attack_target, passive_scan)) = self
+                                .substrate
+                                .entities
+                                .get_mut_with_target_and_passive_scan(firer)
                             && crate::sim::mission::concrete_effects::represented_assign_target_admitted(
                                 firer_entity,
+                                firer_mission,
+                                attack_target,
+                                passive_scan,
                                 requested,
                                 stored,
                                 rules.ares_form(),
-                                rules.npatch_fixes(),
+                                rules.keeps_interrupted_burst(),
                             )
                         {
                             assign_target_fire_teardown(&self.substrate.occupancy, &mut self.substrate.entities, &self.interner, &self.terrain_objects, &self.house_alliances, self.map.resolved_terrain.as_ref(), self.map.overlay_grid.as_ref(), self.session.binary_frame(), firer, rules, registry);
@@ -523,13 +554,13 @@ impl Simulation {
             .substrate
             .entities
             .get(attacker)
-            .is_none_or(|entity| entity.temporal.head.is_some())
+            .is_none_or(|entity| entity.temporal().head.is_some())
         {
             return;
         }
         let Some((existing_head, strength)) = self.substrate.entities.get(target).map(|entity| {
             (
-                entity.temporal.head,
+                entity.temporal().head,
                 self.object_type(entity.type_ref(), rules)
                     .map_or(0, |object| object.strength),
             )
@@ -600,8 +631,8 @@ impl Simulation {
         }
         // 71B0EA also reasserts +270 when another firer joins an existing
         // head after Teleport state 2 has cleared the byte.
-        if let Some(entity) = self.substrate.entities.get_mut(target) {
-            entity.set_warped_out(true);
+        if let Some(status) = self.substrate.entities.status_mut(target) {
+            status.enter_warp_out();
         }
         // 0x0071B0FC..0x0071B10B: a gattling victim winds down one tick.
         if self
@@ -794,7 +825,7 @@ fn can_warp_target(
         return false;
     }
     if crate::sim::superweapon::invulnerability::is_invulnerable(
-        entity.invulnerability.as_ref(),
+        entity.invulnerability(),
         binary_frame,
     ) {
         return false;
@@ -838,7 +869,7 @@ impl Simulation {
                 .substrate
                 .entities
                 .get(target)
-                .is_some_and(|entity| entity.temporal.head == Some(head))
+                .is_some_and(|entity| entity.temporal().head == Some(head))
         {
             self.substrate.clear_temporal_target(target);
             temporal_clear_linked_list(&mut self.substrate, head, rules, effects);
@@ -885,14 +916,20 @@ impl Simulation {
                 return;
             }
         }
-        // Ares 3.0 TemporalClass_UpdateA (1004BB60, hook 0x71A84E): the
-        // target's JammerClass unjams everything and is freed (its next
-        // TechnoClass_Update makes a new one). Its AttachEffect anim hiding
-        // (`TemporalHidesAnim`) belongs to the AttachEffect owner's residual.
+        // A temporal attack interrupts radar jamming and can hide
+        // selected effect animations until the target resumes activity.
         if rules.ares_form()
             && let Some(target) = link.target
         {
             remove_radar_jammer(&mut self.substrate.entities, &mut self.power_states, target);
+        }
+        if rules.ares()
+            && let Some(target) = link.target
+            && let Some(victim) = self.substrate.entities.get_mut(target)
+        {
+            for anim in victim.take_temporal_effect_anims(rules, &self.interner) {
+                self.destroy_anim_with_context(anim, rules);
+            }
         }
         // 0x0071A84E..0x0071A88A: the chain first, then the head's own weapon.
         let chain = link.next.map_or(0, |next| {
@@ -905,12 +942,42 @@ impl Simulation {
         }
         // Phobos TemporalClass_AI hooks 71A88D after the remaining write;
         // early releases above never visit this target's shield.
-        #[cfg(feature = "phobos")]
         if let Some(target) = link.target {
             crate::sim::shield::enter_temporal(
                 &mut self.substrate,
                 target,
                 self.session.binary_frame() as i32,
+            );
+            let scope_depth = self.object_placement_scope_depth();
+            update_phobos_attach_effects_temporal(
+                target,
+                rules,
+                &mut AttachEffectAnimOwners {
+                    object_placement_scope_depth: scope_depth,
+                    substrate: &mut self.substrate,
+                    interner: &mut self.interner,
+                    building_upgrade_art_names: &self.building_upgrade_art_names,
+                    terrain_objects: &mut self.terrain_objects,
+                    ore_growth_config: &self.ore_growth_config,
+                    ore_growth_state: &mut self.ore_growth_state,
+                    houses: &self.houses,
+                    session: &self.session,
+                    rng: &mut self.scenario_rng,
+                    native_unique_ids: &mut self.native_unique_ids,
+                    fog: &mut self.fog,
+                    lifecycle_test_events: &mut self.lifecycle_test_events,
+                    sounds: &mut self.sound_events,
+                    projectiles: &mut self.projectiles,
+                    waves: &mut self.waves,
+                    expiry_listeners: &mut self.expiry_listeners,
+                    resolved_terrain: &mut self.map.resolved_terrain,
+                    shared_cell_dummy: &self.map.shared_cell_dummy,
+                    overlay_grid: &mut self.map.overlay_grid,
+                    smudge_grid_slot: &mut self.map.smudge_grid,
+                    dirty_cells: &mut self.dirty_cells,
+                    power_states: &self.power_states,
+                    alpha_shapes: &mut self.alpha_shapes,
+                },
             );
         }
         if remaining > 0 {
@@ -948,13 +1015,13 @@ fn temporal_owner_damage(
     attacker: u64,
     rules: &RuleSet,
 ) -> i32 {
-    let Some(entity) = entities.get(attacker) else {
+    let Some((entity, hot)) = entities.get_with_hot(attacker) else {
         return 0;
     };
     let Some(object) = interner.object_type(entity.type_ref(), rules) else {
         return 0;
     };
-    let facts = crate::sim::combat::combat_weapon::attacker_facts(entity, object);
+    let facts = crate::sim::combat::combat_weapon::attacker_facts(entity, hot.mission(), object);
     let index = crate::sim::combat::combat_weapon::what_weapon_should_i_use(
         rules,
         object,
@@ -1017,12 +1084,31 @@ impl Simulation {
         } else {
             None
         };
-        let warp_away = match warp_combat {
-            Some(combat) => combat.temporal_warp_away(&rules.general.warp_away.name),
-            None => Some(rules.general.warp_away.name.as_str()),
+        // Phobos `TechnoTypeExt::WarpAway` overrides Ares' warhead anim.
+        let type_warp_away = self
+            .substrate
+            .entities
+            .get(target)
+            .and_then(|entity| self.interner.object_type(entity.type_ref(), rules))
+            .and_then(|object| object.warp_away_anims(rules))
+            .map(|list| {
+                let index = self
+                    .scenario_rng
+                    .next_range_u32_inclusive(0, list.len() as u32 - 1)
+                    as usize;
+                list[index].clone()
+            });
+        let warp_away = match type_warp_away {
+            Some(name) => Some(name),
+            None => match warp_combat {
+                Some(combat) => combat
+                    .temporal_warp_away(&rules.general.warp_away.name)
+                    .map(str::to_owned),
+                None => Some(rules.general.warp_away.name.clone()),
+            },
         };
         if let Some(entity) = self.substrate.entities.get(target)
-            && let Some(warp_away) = warp_away
+            && let Some(warp_away) = warp_away.as_deref()
         {
             let location = location_coord(entity);
             spawn_once_anim(
@@ -1064,7 +1150,7 @@ impl Simulation {
             // still pay, and enemy victims pay twice. Skipping it leaves the
             // single, alliance-gated Record_The_Kill award as the whole
             // payment.
-            if !rules.npatch_fixes() {
+            if !rules.pays_temporal_erase_once() {
                 temporal_veterancy(
                     &mut self.substrate.entities,
                     &self.interner,
@@ -1133,6 +1219,7 @@ impl Simulation {
                 &self.map.resolved_terrain,
                 &self.map.shared_cell_dummy,
                 self.map.overlay_grid.as_ref(),
+                self.map.zone_grid.as_ref(),
                 &self.ares_tunnels,
                 self.session.binary_frame(),
                 target,
@@ -1367,9 +1454,7 @@ fn ares_health_factor_warp(
     else {
         return warp;
     };
-    let health = entities
-        .get(target)
-        .map_or(0, |entity| entity.health.current());
+    let health = entities.health(target).map_or(0, |health| health.current());
     let one = || X87::load_f64(NativeF64Bits::ONE);
     let factor = X87::mul(
         X87::sub(
@@ -1467,7 +1552,7 @@ impl Simulation {
         if substrate
             .entities
             .get(attacker)
-            .is_some_and(|entity| entity.temporal.is_warping_someone())
+            .is_some_and(|entity| entity.temporal().is_warping_someone())
         {
             Self::temporal_let_go(substrate, houses, power_states, attacker, ares);
         }
@@ -1536,18 +1621,42 @@ pub(crate) fn temporal_clear_linked_list(
     rules: &RuleSet,
     effects: &mut FrameEffects<'_>,
 ) {
-    // A link without a target faults natively (`0x0071ADE9` writes
-    // through it); VERA stops, which also ends any walk of a cycle.
-    let Some(target) =
-        Simulation::temporal_link(&*substrate, attacker).and_then(|link| link.target)
-    else {
+    clear_linked_list_walk(substrate, attacker, rules, effects, &mut Vec::new());
+}
+
+/// [`temporal_clear_linked_list`]'s walk. `entered` holds the links this
+/// release has already entered; entering one again returns at once, which
+/// ends any walk of a cycle. For a chain whose links all hold a target this
+/// is exactly gamemd's walk: a link it has entered is one whose target it
+/// has cleared.
+fn clear_linked_list_walk(
+    substrate: &mut ObjectSubstrate,
+    attacker: u64,
+    rules: &RuleSet,
+    effects: &mut FrameEffects<'_>,
+    entered: &mut Vec<u64>,
+) {
+    if entered.contains(&attacker) {
+        return;
+    }
+    entered.push(attacker);
+    let Some(link) = Simulation::temporal_link(&*substrate, attacker).copied() else {
         return;
     };
-    substrate.clear_temporal_target(target);
-    //71ADE9..71ADF2 clears Warp/Head, without ForceOnline or House
-    //dirty writes. This is not ClearWarp71ACD0 and can leave660 false.
-    if let Some(stored) = substrate.temporal_link_mut(attacker) {
-        stored.target = None;
+    // A link without a target faults natively (`0x0071ADE9` writes
+    // through it). Phobos P124 (`TemporalClass_Release_SlaveTargetFix`,
+    // `0x0071ADE4`) returns from the whole call for it (`0x0071AE47`), which
+    // leaves the links past it pointing at the released target. VERA skips
+    // only what concerns a target (the write and the idle below: its attacker
+    // is not warping anything), keeps walking, and clears the link like any
+    // other.
+    if let Some(target) = link.target {
+        substrate.clear_temporal_target(target);
+        //71ADE9..71ADF2 clears Warp/Head, without ForceOnline or House
+        //dirty writes. This is not ClearWarp71ACD0 and can leave660 false.
+        if let Some(stored) = substrate.temporal_link_mut(attacker) {
+            stored.target = None;
+        }
     }
     if let Some(next) = Simulation::temporal_link(&*substrate, attacker).and_then(|link| link.next)
     {
@@ -1556,7 +1665,7 @@ pub(crate) fn temporal_clear_linked_list(
         {
             next_link.prev = None;
         }
-        temporal_clear_linked_list(substrate, next, rules, effects);
+        clear_linked_list_walk(substrate, next, rules, effects, entered);
     }
     // Prev is read again after the Next walk (`0x0071AE12`).
     if let Some(prev) = Simulation::temporal_link(&*substrate, attacker).and_then(|link| link.prev)
@@ -1566,9 +1675,12 @@ pub(crate) fn temporal_clear_linked_list(
         {
             prev_link.next = None;
         }
-        temporal_clear_linked_list(substrate, prev, rules, effects);
+        clear_linked_list_walk(substrate, prev, rules, effects, entered);
     }
     substrate.temporal_clear_fields(attacker);
+    if link.target.is_none() {
+        return;
+    }
     // Sim-scale deviation (notes wait for the world caller): each attacker's
     // idle applies after the whole walk, in the order gamemd makes them as
     // the walk unwinds (0x0071ADE0).
@@ -1593,6 +1705,8 @@ pub(crate) fn temporal_release_chain_no_idle(
     else {
         return;
     };
+    // The head counts as entered: a walk that comes back to it stops there.
+    let mut entered = vec![attacker];
     if let Some(target) = target {
         //71AD40 clears only +270/+278 here. Unlike ClearWarp71ACD0,
         //it never calls ForceOnline452210 or dirties the target House.
@@ -1608,7 +1722,7 @@ pub(crate) fn temporal_release_chain_no_idle(
         {
             next_link.prev = None;
         }
-        temporal_clear_linked_list(substrate, next, rules, effects);
+        clear_linked_list_walk(substrate, next, rules, effects, &mut entered);
     }
     if let Some(prev) = Simulation::temporal_link(&*substrate, attacker).and_then(|link| link.prev)
     {
@@ -1617,7 +1731,7 @@ pub(crate) fn temporal_release_chain_no_idle(
         {
             prev_link.next = None;
         }
-        temporal_clear_linked_list(substrate, prev, rules, effects);
+        clear_linked_list_walk(substrate, prev, rules, effects, &mut entered);
     }
     substrate.temporal_clear_fields(attacker);
 }
@@ -1825,8 +1939,8 @@ impl Simulation {
         let Some((category, untouched)) = self
             .substrate
             .entities
-            .get(id)
-            .map(|entity| (entity.category(), !entity.needs_warp_ai()))
+            .get_with_status(id)
+            .map(|(entity, status)| (entity.category(), !entity.needs_warp_ai(status)))
         else {
             return true;
         };
@@ -1867,7 +1981,7 @@ impl Simulation {
             .substrate
             .entities
             .get(id)
-            .and_then(|entity| entity.temporal.head)
+            .and_then(|entity| entity.temporal().head)
         {
             self.temporal_update_head(head, rules, registry, &mut ctx.effects);
         }
@@ -1897,9 +2011,13 @@ impl Simulation {
             );
         }
         if category != EntityCategory::Structure
-            && self.substrate.entities.get(id).is_some_and(|entity| {
-                entity.is_warping_in() || (entity.is_warped_out() && entity.chrono_warp_latch())
-            })
+            && self
+                .substrate
+                .entities
+                .get_with_status(id)
+                .is_some_and(|(entity, status)| {
+                    entity.is_warping_in() || (status.is_warped_out() && entity.chrono_warp_latch())
+                })
         {
             if self
                 .substrate
@@ -1928,17 +2046,27 @@ impl Simulation {
             if self
                 .substrate
                 .entities
-                .get(id)
-                .is_none_or(|entity| entity.death.is_dying() || !entity.lifecycle.object_alive())
+                .status(id)
+                .is_none_or(|status| status.is_dying() || !status.is_object_alive())
             {
                 return true;
             }
         }
-        if !self
+        // Phobos `FootExt::UpdateWarpInDelay` runs from `FootClass_AI`'s tail
+        // (`0x004DA54E`), after the object's AI. A live `LastWarpInDelay`
+        // therefore freezes that frame and the tail then takes one, so the
+        // object resumes on the frame after the count reaches zero.
+        let extra_frozen = self
             .substrate
             .entities
-            .get(id)
-            .is_some_and(GameEntity::ai_frozen)
+            .get_mut(id)
+            .is_some_and(|entity| entity.seldom.warp_in_extra_delay.take_frame());
+        if !extra_frozen
+            && !self
+                .substrate
+                .entities
+                .get_with_status(id)
+                .is_some_and(|(entity, status)| entity.ai_frozen(status))
         {
             return false;
         }
@@ -1978,12 +2106,7 @@ impl Simulation {
         // unit only finishes its current track. The locomotor's Move_To
         // refuses while warped (Drive `0x004AFD71`, Walk `0x0075ACD0`), and it
         // does not process.
-        if self
-            .substrate
-            .entities
-            .get(id)
-            .is_some_and(|entity| entity.attack_target.target().is_some())
-        {
+        if self.substrate.entities.attack_target_of(id).is_some() {
             // Each frozen class calls virtual +3C8 (Infantry51BBEF), not
             // the Techno base write set. Its reached tail also clears a
             // Tesla Trooper's automatic charging intent at51B33F.
@@ -2010,7 +2133,7 @@ impl Simulation {
                 &self.house_alliances,
                 &mut self.lifecycle_test_events,
                 &mut self.sound_events,
-                &self.team_script_vm,
+                &*self.team_script_vm,
                 &self.houses,
                 self.map.zone_grid.as_ref(),
                 &self.map.path_grid,
@@ -2056,11 +2179,11 @@ fn warp_foot_sparkle(
     id: u64,
     rules: &RuleSet,
 ) {
-    let Some(entity) = substrate.entities.get(id) else {
+    let Some((entity, status)) = substrate.entities.get_with_status(id) else {
         return;
     };
-    if !(entity.is_warped_out() || entity.is_warping_in())
-        || !sparkle_frame(session.binary_frame(), 0)
+    if !(status.is_warped_out() || entity.is_warping_in())
+        || !sparkle_frame(session.binary_frame(), 0, sparkle_period(rules))
     {
         return;
     }
@@ -2137,72 +2260,104 @@ fn temporal_building_sparkle(
         return;
     };
     let frame = session.binary_frame();
+    let period = sparkle_period(rules);
     let location = location_coord(entity);
     let name = &rules.general.chrono_sparkle1.name;
-    let ports = object.max_number_occupants;
-    if ports == 0 {
-        if sparkle_frame(frame, 0) {
-            spawn_once_anim(
-                object_placement_scope_depth,
-                substrate,
-                interner,
-                terrain_objects,
-                ore_growth_config,
-                ore_growth_state,
-                session,
-                rng,
-                native_unique_ids_slot,
-                lifecycle_test_events,
-                sounds,
-                projectiles,
-                waves,
-                resolved_terrain,
-                shared_cell_dummy,
-                overlay_grid,
-                smudge_grid_slot,
-                dirty_cells,
-                alpha_shapes,
-                name,
-                location,
-                None,
-                rules,
-            );
+    // Phobos `ChronoSparkleBuildingDisplayPositions`; stock shows every port of
+    // a building with `MaxNumberOccupants > 0`, which is the `occupantslots`
+    // default, and only the building itself otherwise.
+    let positions = if rules.phobos() {
+        rules
+            .general
+            .phobos_chrono_sparkle_building_display_positions
+    } else {
+        0x4
+    };
+    let display_on_building = positions & 0x1 != 0;
+    let display_on_occupants = positions & 0x2 != 0;
+    let display_on_slots = positions & 0x4 != 0;
+    let max_ports = crate::rules::art_data::MUZZLE_FLASH_SLOTS as u32;
+    let occupant_count = if display_on_slots {
+        object.max_number_occupants.min(max_ports)
+    } else {
+        (entity.passenger_role().occupants().count() as u32).min(max_ports)
+    };
+    let show_occupy = occupant_count > 0 && (display_on_occupants || display_on_slots);
+    // Phobos draws the building's sparkle at `GetCenterCoords`, the
+    // foundation centre; stock uses the Object Location (its north-west
+    // cell's centre). Read it before any spawn borrows the substrate again.
+    let building_coord = if rules.phobos() {
+        let [x, y] = crate::sim::movement::ground_pose::object_center_xy(entity);
+        AnimWorldCoord {
+            x,
+            y,
+            z: location.z,
         }
-        return;
+    } else {
+        location
+    };
+    if show_occupy {
+        for port in 0..occupant_count as usize {
+            if !sparkle_frame(frame, port as u32, period) {
+                continue;
+            }
+            if let Some(coord) =
+                occupant_port_coord(&substrate.entities, &*interner, id, port, rules)
+            {
+                spawn_once_anim(
+                    object_placement_scope_depth,
+                    substrate,
+                    interner,
+                    terrain_objects,
+                    ore_growth_config,
+                    ore_growth_state,
+                    session,
+                    rng,
+                    native_unique_ids_slot,
+                    lifecycle_test_events,
+                    sounds,
+                    projectiles,
+                    waves,
+                    resolved_terrain,
+                    shared_cell_dummy,
+                    overlay_grid,
+                    smudge_grid_slot,
+                    dirty_cells,
+                    alpha_shapes,
+                    name,
+                    coord,
+                    Some(PORT_ANIM_Z_ADJUST),
+                    rules,
+                );
+            }
+        }
     }
-    for port in 0..ports {
-        if !sparkle_frame(frame, port) {
-            continue;
-        }
-        if let Some(coord) =
-            occupant_port_coord(&substrate.entities, &*interner, id, port as usize, rules)
-        {
-            spawn_once_anim(
-                object_placement_scope_depth,
-                substrate,
-                interner,
-                terrain_objects,
-                ore_growth_config,
-                ore_growth_state,
-                session,
-                rng,
-                native_unique_ids_slot,
-                lifecycle_test_events,
-                sounds,
-                projectiles,
-                waves,
-                resolved_terrain,
-                shared_cell_dummy,
-                overlay_grid,
-                smudge_grid_slot,
-                dirty_cells,
-                alpha_shapes,
-                name,
-                coord,
-                Some(PORT_ANIM_Z_ADJUST),
-                rules,
-            );
-        }
+    if (!show_occupy || display_on_building) && sparkle_frame(frame, 0, period) {
+        spawn_once_anim(
+            object_placement_scope_depth,
+            substrate,
+            interner,
+            terrain_objects,
+            ore_growth_config,
+            ore_growth_state,
+            session,
+            rng,
+            native_unique_ids_slot,
+            lifecycle_test_events,
+            sounds,
+            projectiles,
+            waves,
+            resolved_terrain,
+            shared_cell_dummy,
+            overlay_grid,
+            smudge_grid_slot,
+            dirty_cells,
+            alpha_shapes,
+            name,
+            building_coord,
+            None,
+            rules,
+        );
     }
 }
 
@@ -2251,22 +2406,26 @@ impl crate::sim::world::ObjectSubstrate {
     fn temporal_link_mut(&mut self, attacker: u64) -> Option<&mut TemporalLink> {
         self.entities.get_mut(attacker).and_then(|entity| {
             let _ = entity.note_names();
-            entity.temporal.link.as_deref_mut()
+            entity
+                .temporal_if_stored_mut()
+                .and_then(|temporal| temporal.link.as_deref_mut())
         })
     }
     // Reparenting (71ABDF) and IFV link transfers change the head alone.
     fn set_temporal_head(&mut self, target: u64, head: u64) {
         if let Some(entity) = self.entities.get_mut(target) {
-            entity.temporal.head = Some(head);
+            entity.temporal_mut().head = Some(head);
         }
     }
 
     // Invalid-head Update, lone-head LetGo, ReleaseChainNoIdle and
     // ClearLinkedList clear both fields (71A78A, 71AC17, 71AD4D, 71ADE9).
     fn clear_temporal_target(&mut self, target: u64) {
-        if let Some(entity) = self.entities.get_mut(target) {
-            entity.temporal.head = None;
-            entity.set_warped_out(false);
+        if let Some((entity, status)) = self.entities.get_mut_with_status(target) {
+            if let Some(temporal) = entity.temporal_if_stored_mut() {
+                temporal.head = None;
+            }
+            status.exit_warp_out();
         }
     }
     fn temporal_clear_fields(&mut self, attacker: u64) {
@@ -2291,7 +2450,8 @@ impl crate::sim::world::ObjectSubstrate {
         let Some(link) = self
             .entities
             .get_mut(from)
-            .and_then(|entity| entity.temporal.link.take())
+            .and_then(|entity| entity.temporal_if_stored_mut())
+            .and_then(|temporal| temporal.link.take())
         else {
             return false;
         };
@@ -2299,7 +2459,7 @@ impl crate::sim::world::ObjectSubstrate {
             && self
                 .entities
                 .get(target)
-                .is_some_and(|entity| entity.temporal.head == Some(from))
+                .is_some_and(|entity| entity.temporal().head == Some(from))
         {
             self.set_temporal_head(target, to);
         }
@@ -2316,7 +2476,7 @@ impl crate::sim::world::ObjectSubstrate {
         if let Some(entity) = self.entities.get_mut(to) {
             // The moved link's target is a name the pointer-expiry index reads.
             let _ = entity.note_names();
-            entity.temporal.link = Some(link);
+            entity.temporal_mut().link = Some(link);
         }
         true
     }
@@ -2335,9 +2495,29 @@ fn take_idle_trace() -> Vec<u64> {
     IDLE_TRACE.with(|trace| std::mem::take(&mut *trace.borrow_mut()))
 }
 
-/// `(frame + phase) % 24 == 0` under the native signed IDIV.
-fn sparkle_frame(frame: u32, phase: u32) -> bool {
-    (frame as i32).wrapping_add(phase as i32) % SPARKLE_PERIOD_FRAMES == 0
+/// Phobos `ChronoSparkleDisplayDelay` with the stock 24-frame cadence when the
+/// extension is off; a non-positive authored value is refused so the modulo
+/// cannot divide by zero.
+fn sparkle_period(rules: &RuleSet) -> i32 {
+    if rules.phobos() {
+        rules.general.phobos_chrono_sparkle_display_delay.max(1)
+    } else {
+        SPARKLE_PERIOD_FRAMES
+    }
+}
+
+/// Test hook for the clamped Phobos sparkle cadence.
+#[cfg(any(test, feature = "test-support"))]
+pub(crate) fn sparkle_period_for_test(rules: &RuleSet) -> i32 {
+    sparkle_period(rules)
+}
+
+/// `(frame + phase) % period == 0` under the native signed IDIV.
+fn sparkle_frame(frame: u32, phase: u32, period: i32) -> bool {
+    (frame as i32)
+        .wrapping_add(phase as i32)
+        .wrapping_rem(period.max(1))
+        == 0
 }
 
 /// `ObjectClass+0x9C` Location, the coordinate WarpAway and the sparkle use.

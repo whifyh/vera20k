@@ -68,6 +68,7 @@
 
 use super::{IniSection, is_native_none_type_name};
 use crate::rules::locomotor_type::SpeedType;
+use crate::rules::mission_data::MissionType;
 use crate::util::native_x87::{MaskedX87Chop53, NativeF32Bits, NativeF64Bits};
 
 /// 0x20 = ASCII space; gamemd `strtrim` strips bytes <= 0x20 (space + all ASCII
@@ -155,6 +156,18 @@ const ACTION_NAMES: [&str; 73] = [
     "Airstrike",
     "PsychicReveal",
 ];
+
+/// NPatch Extended's own `Action=` names, which its `ReadAction474EE0`
+/// replacement accepts beside gamemd's 73: the patch keys them by its
+/// `[MouseCursors]` entries, so `NewIronCurtain` and friends name an animated
+/// cursor, not a stock action.
+///
+/// Kept verbatim rather than folded onto the stock name: the armed type's
+/// `Action=` is also the string the release lookup matches, so both sides must
+/// spell the action the same way (see `special_place_type` in
+/// `app/input/commands.rs`). Retail rules contain none of these names.
+pub(crate) const NPATCH_ACTION_NAMES: [&str; 3] =
+    ["NewIronCurtain", "NewChronoSphere", "NewChronoWarp"];
 
 /// AbstractType_From_Name40DCE0's compiled table at816EE0, read from Steam
 /// gamemd. Values are explicit: Temporal precedes RadSite in
@@ -308,16 +321,16 @@ impl IniSection {
     /// This projection keeps an absent constructor value as Option::None and
     /// returns canonical names for actual reads, including action0's "None".
     pub(crate) fn read_action_name(&self, key: &str) -> Option<&'static str> {
-        self.read_action_name_with(key, None)
+        self.read_action_name_with(key, &[])
     }
 
-    /// [`Self::read_action_name`] that also knows `extra`, an action past
+    /// [`Self::read_action_name`] that also knows `extra`, actions past
     /// gamemd's table (a VERA type's own action, such as Tiberian Sun's
-    /// IonCannon).
+    /// IonCannon, or a patch's [`NPATCH_ACTION_NAMES`]).
     pub(crate) fn read_action_name_with(
         &self,
         key: &str,
-        extra: Option<&'static str>,
+        extra: &[&'static str],
     ) -> Option<&'static str> {
         self.fold_rules_values(key, None, |_, raw| {
             let name = strtrim_ascii(truncate_native_bytes(raw, 0x1f));
@@ -325,7 +338,7 @@ impl IniSection {
                 ACTION_NAMES
                     .iter()
                     .copied()
-                    .chain(extra)
+                    .chain(extra.iter().copied())
                     .find(|candidate| candidate.eq_ignore_ascii_case(name))
                     .unwrap_or(ACTION_NAMES[0]),
             )
@@ -354,8 +367,8 @@ impl IniSection {
     /// frames11/12 index the adjacent Ammo/Tiberium names on the next pass;
     /// neither name belongs to the11-entry pip scan. Original executable:
     /// procedural_drawing_oracle/passenger_pips.json/read_pip.
-    #[cfg(test)]
-    pub(crate) fn read_pip(&self, key: &str, current: u32) -> u32 {
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn read_pip(&self, key: &str, current: u32) -> u32 {
         self.read_pip_with(key, current, false)
     }
 
@@ -363,7 +376,7 @@ impl IniSection {
     /// keeps the current frame when this pass holds neither the key nor an
     /// empty value; a held name still scans and an unknown name still returns
     /// 1. Ares's reader wins before either behavior.
-    pub(crate) fn read_pip_with(&self, key: &str, current: u32, npatch_fixes: bool) -> u32 {
+    pub fn read_pip_with(&self, key: &str, current: u32, npatch_fixes: bool) -> u32 {
         const PIPS: [(&str, u32); 11] = [
             ("green", 1),
             ("yellow", 2),
@@ -449,7 +462,7 @@ impl IniSection {
     ///
     /// The catalog is the one present at this read, not a later rules-pass
     /// projection. Native House500DF7 validates the result separately.
-    pub(crate) fn read_color_scheme<'a>(
+    pub fn read_color_scheme<'a>(
         &self,
         key: &str,
         current: i32,
@@ -602,6 +615,25 @@ impl IniSection {
         })
     }
 
+    /// Phobos `ValueableIdx<Lookuper>::Read`: a found index replaces the
+    /// reference, `none` / `<none>` clears it, and an empty, absent or unknown
+    /// nonblank name retains it. `find` performs the case-insensitive lookup.
+    pub fn read_phobos_index_reference(
+        &self,
+        key: &str,
+        current: Option<String>,
+        mut find: impl FnMut(&str) -> Option<String>,
+    ) -> Option<String> {
+        self.fold_rules_values(key, current, |previous, raw| {
+            let value = strtrim_ascii(truncate_native_bytes(raw, 2047));
+            if is_native_none_type_name(value) {
+                None
+            } else {
+                find(value).or(previous)
+            }
+        })
+    }
+
     /// Ares/Phobos `PartialVector2D<int>` (`Utilities/TemplateDef.h`'s
     /// `read<PartialVector2D<int>>` over `MultiParser<int>::Parse(value, out, 2)`):
     /// ReadString(2048), then at most two comma-separated [`parse_ares_int`]
@@ -697,6 +729,18 @@ impl IniSection {
     /// a present one replaces it, even with no usable token.
     pub fn read_ares_int_list(&self, key: &str) -> Option<Vec<i32>> {
         let _ares = crate::rules::ares_switch::ares_reads();
+        self.read_comma_int_list(key)
+    }
+
+    /// Phobos `ValueableVector<int>` (`detail::parse_values<int>` at
+    /// `Utilities/TemplateDef.h:1799..1814`): the same comma split, valid
+    /// tokens kept, invalid tokens skipped. The caller wraps this read in
+    /// [`crate::rules::phobos_switch::phobos_read`] so the key selects Phobos.
+    pub fn read_phobos_int_list(&self, key: &str) -> Option<Vec<i32>> {
+        self.read_comma_int_list(key)
+    }
+
+    fn read_comma_int_list(&self, key: &str) -> Option<Vec<i32>> {
         Some(
             self.read_list(key, 2048)?
                 .iter()
@@ -803,6 +847,16 @@ impl IniSection {
         self.fold_rules_values(key, default, parse_read_bool)
     }
 
+    /// Phobos `Valueable<bool>` (`INI_EX::ReadBool`): ReadString(2048), then
+    /// the same first-byte verdict as [`Self::read_bool`]. Absent, empty and
+    /// invalid text keep the current value. The caller opens the Phobos read
+    /// scope, as for the other `read_phobos_*` readers.
+    pub fn read_phobos_bool(&self, key: &str, current: bool) -> bool {
+        self.read_string_with(key, 2048, current, |current, raw| {
+            read_bool_decision(raw).unwrap_or(current)
+        })
+    }
+
     /// Ares Valueable<bool>: ReadString(2048), then the same first-byte
     /// verdict as ReadBool. The string reader trims the copied buffer;
     /// absent, empty and invalid values retain the current field.
@@ -847,6 +901,29 @@ impl IniSection {
         })
     }
 
+    /// Phobos `NullableIdx<Lookuper>::Read`: a registered name sets the index,
+    /// `none`/`<none>` sets an explicit `None` (suppressing a fallback), and
+    /// absent, empty, `<default>` or an unknown name retains `current`.
+    /// Source: Phobos b90ab4bc, `Utilities/TemplateDef.h:1922..1939`; the
+    /// native `FindIndex` returns `-1` for both an unknown name and blanks,
+    /// and `INIClass::IsBlank` accepts exactly `none`/`<none>`.
+    pub(crate) fn read_phobos_nullable_index(
+        &self,
+        key: &str,
+        current: Option<Option<String>>,
+        mut find: impl FnMut(&str) -> Option<String>,
+    ) -> Option<Option<String>> {
+        self.read_string_with(key, 2048, current, |current, raw| {
+            if let Some(found) = find(raw) {
+                Some(Some(found))
+            } else if is_native_none_type_name(raw) {
+                Some(None)
+            } else {
+                current
+            }
+        })
+    }
+
     /// Phobos `Valueable<Point2D>`: `INI_EX::Read2Integers` (ReadString(2048),
     /// then `Parser<int, 2>`, the [`scan_partial_int_fields`] scan) converts
     /// each token straight into the value, so a one-token read changes only X
@@ -878,9 +955,62 @@ impl IniSection {
         })
     }
 
+    /// Phobos `Nullable<PartialVector2D<int>>` with its default
+    /// `allowNone=false`: `<default>`, `none`, and `<none>` clear; absent,
+    /// empty, and rejected reads keep `current`; the in-place
+    /// `ReadMultipleIntegers` scan stores one or two values, keeping the last
+    /// scan's count so a one-token read stays a single value.
+    pub(crate) fn read_phobos_nullable_partial_int_pair(
+        &self,
+        key: &str,
+        current: Option<PartialIntPair>,
+    ) -> Option<PartialIntPair> {
+        self.read_string_with(key, 2048, current, |current, raw| {
+            if raw.eq_ignore_ascii_case("<default>") || is_native_none_type_name(raw) {
+                return None;
+            }
+            let mut pair = current.unwrap_or(PartialIntPair {
+                low: 0,
+                high: 0,
+                values: 0,
+            });
+            let mut fields = [pair.low, pair.high];
+            let values = scan_partial_int_fields(raw, &mut fields);
+            if values == 0 {
+                return current;
+            }
+            pair.low = fields[0];
+            pair.high = fields[1];
+            pair.values = values;
+            Some(pair)
+        })
+    }
+
     /// Phobos shares Ares's `Parser<int>::TryParse`, including `$%d`.
     pub fn read_phobos_nullable_int(&self, key: &str, current: Option<i32>) -> Option<i32> {
         self.read_phobos_nullable_with(key, current, parse_ares_int)
+    }
+
+    /// Phobos `Valueable<Mission>` (`Utilities/TemplateDef.h`, `read<Mission>`):
+    /// `MissionControlClass::FindIndex` accepts the 32 case-insensitive mission
+    /// names and rejects `Mission::None`; absent, empty and rejected text keep
+    /// the current value. [`MissionType::from_map_name`] is that same name
+    /// table and returns `None` for an unknown or `none` token.
+    pub(crate) fn read_phobos_mission(&self, key: &str, current: MissionType) -> MissionType {
+        self.read_string_with(key, 2048, current, |current, raw| {
+            MissionType::from_map_name(raw).unwrap_or(current)
+        })
+    }
+
+    /// Phobos `Nullable<Mission>`: the clearing tokens of
+    /// [`Self::read_phobos_nullable_with`] (`<default>`, `none`, `<none>`), then
+    /// the same mission-name parse. A rejected name keeps the existing value.
+    pub(crate) fn read_phobos_nullable_mission(
+        &self,
+        key: &str,
+        current: Option<MissionType>,
+    ) -> Option<MissionType> {
+        self.read_phobos_nullable_with(key, current, MissionType::from_map_name)
     }
 
     /// Phobos `Valueable<int>`: `INI_EX::ReadInteger` is ReadString(2048),
@@ -905,6 +1035,27 @@ impl IniSection {
         self.read_string_with(key, 2048, current, |current, raw| {
             parse_phobos_color(raw).unwrap_or(current)
         })
+    }
+
+    /// Phobos `Valueable<CoordStruct>`: `Parser<int, 3>` with the Ares field
+    /// scan; absent, empty and rejected text keep the current coordinate.
+    pub fn read_phobos_coord3(&self, key: &str, current: [i32; 3]) -> [i32; 3] {
+        self.read_string_with(key, 2048, current, |current, raw| {
+            let mut value = current;
+            scan_ares_fields(raw, &mut value);
+            value
+        })
+    }
+
+    /// Phobos `Nullable<CoordStruct>`: the clearing tokens of
+    /// [`Self::read_phobos_nullable_with`], then the shared
+    /// `Parser<int, 3>` coordinate scan.
+    pub(crate) fn read_phobos_nullable_coord3(
+        &self,
+        key: &str,
+        current: Option<[i32; 3]>,
+    ) -> Option<[i32; 3]> {
+        self.read_phobos_nullable_with(key, current, parse_ares_coord3)
     }
 
     /// Phobos `Nullable<ColorStruct>`: the clearing tokens of
@@ -943,6 +1094,21 @@ impl IniSection {
     pub fn read_phobos_leptons(&self, key: &str, current: i32) -> i32 {
         self.read_string_with(key, 2048, current, |current, raw| {
             parse_phobos_double(raw).map_or(current, |cells| {
+                crate::util::native_x87::X87Chop53::ftol_f64_low_masked(
+                    cells * f64::from(crate::util::lepton::LEPTONS_PER_CELL_I32),
+                )
+            })
+        })
+    }
+
+    /// Phobos `Nullable<Leptons>::Read`: a successful `ReadDouble` in cells
+    /// sets the lepton value and presence; the clearing tokens of
+    /// [`Self::read_phobos_nullable_with`] (`<default>`, `none`, `<none>`)
+    /// clear it, while an absent key, an empty value or text `ReadDouble`
+    /// rejects keeps the current pair.
+    pub fn read_phobos_nullable_leptons(&self, key: &str, current: Option<i32>) -> Option<i32> {
+        self.read_phobos_nullable_with(key, current, |raw| {
+            parse_phobos_double(raw).map(|cells| {
                 crate::util::native_x87::X87Chop53::ftol_f64_low_masked(
                     cells * f64::from(crate::util::lepton::LEPTONS_PER_CELL_I32),
                 )
@@ -995,7 +1161,7 @@ impl IniSection {
     /// ReadGeneral671E3B..671E81: unsigned current ticks * the native f32
     /// reciprocal of60, ReadDouble5283D0, then *60 and ftol low32. This runs
     /// even for an omitted key on an admitted General pass. Steam gamemd.
-    pub(crate) fn read_talk_bubble_time(&self, current: i32) -> i32 {
+    pub fn read_talk_bubble_time(&self, current: i32) -> i32 {
         let default = MaskedX87Chop53::mul(
             MaskedX87Chop53::load_f64(NativeF64Bits::from_bits(
                 f64::from(current as u32).to_bits(),
@@ -1126,7 +1292,7 @@ impl IniSection {
     /// supplied mask. House array order, not token order, consumes this mask.
     /// Ares hooks47527C/475297 expand only the buffer to0x800; lookup,
     /// delimiters and directional bits remain with this same reader.
-    pub(crate) fn read_houses_list(
+    pub fn read_houses_list(
         &self,
         key: &str,
         default: u32,
@@ -1463,6 +1629,34 @@ impl IniSection {
         })
     }
 
+    /// Phobos `INIParser::ReadSpeed`: `ReadDouble` rather than `ReadInt`, so a
+    /// fractional `SubterraneanSpeed=7.5` becomes the native 19 whole
+    /// leptons/frame. A negative/absent read keeps `current`; otherwise the
+    /// value is clamped to 100, converted by `(v * 256) / 100`, truncated and
+    /// capped at 255 (`src/Utilities/INIParser.h`).
+    pub fn read_speed_double(&self, key: &str, current: i32) -> i32 {
+        self.read_double_with(key, current, |current, parsed| {
+            if parsed >= 0.0 {
+                phobos_speed_from_double(parsed)
+            } else {
+                current
+            }
+        })
+    }
+
+    /// [`Self::read_speed_double`] for a `Nullable<int>` per-type speed: an
+    /// absent key and a negative read both keep `current`; a present zero is
+    /// `Some(0)`.
+    pub fn read_nullable_speed_double(&self, key: &str, current: Option<i32>) -> Option<i32> {
+        self.read_double_with(key, current, |current, parsed| {
+            if parsed >= 0.0 {
+                Some(phobos_speed_from_double(parsed))
+            } else {
+                current
+            }
+        })
+    }
+
     /// TechnoType ReadINI71464A..71469F reads Speed through ReadInt(-1).
     /// Each -1 keeps the prior rules-pass value; other values are signed
     /// clamped to0..100. Retain that canonical percent representation here;
@@ -1696,7 +1890,7 @@ pub fn encode_comma_hex_utf16(units: &[u16]) -> String {
 /// a leading `$` scans `"$%x"`, a last byte `h`/`H` scans `"%xh"` (a failed
 /// `%x`, `None`, keeps the caller's default), anything else is [`crt_atoi`].
 /// Executed controls: tools/rules_oracle/ini_token_readers.
-pub(crate) fn parse_read_int_value(raw: &str) -> Option<i32> {
+pub fn parse_read_int_value(raw: &str) -> Option<i32> {
     let hex = if let Some(rest) = raw.strip_prefix('$') {
         rest
     } else if raw
@@ -1718,7 +1912,7 @@ pub(crate) fn parse_read_bool(default: bool, raw: &str) -> bool {
 
 /// ReadBool's verdict on the stored value's untrimmed first byte
 /// (`0x0052976B`): `None` where it returns its default.
-pub(crate) fn read_bool_decision(raw: &str) -> Option<bool> {
+pub fn read_bool_decision(raw: &str) -> Option<bool> {
     match raw.bytes().next().map(|byte| byte.to_ascii_uppercase()) {
         Some(b'1') | Some(b'T') | Some(b'Y') => Some(true),
         Some(b'0') | Some(b'F') | Some(b'N') => Some(false),
@@ -1728,7 +1922,7 @@ pub(crate) fn read_bool_decision(raw: &str) -> Option<bool> {
 
 /// The binary64 0.01 at `0x007E3808`: the percent scale of ReadDouble
 /// (`0x0052857E`), ReadPowerups (`0x00673FAF`) and the Verses reader.
-pub(crate) const PERCENT_SCALE: NativeF64Bits = NativeF64Bits::from_bits(0x3f84_7ae1_47ae_147b);
+pub const PERCENT_SCALE: NativeF64Bits = NativeF64Bits::from_bits(0x3f84_7ae1_47ae_147b);
 
 pub(crate) fn parse_read_double(raw: &str) -> f64 {
     let value = strtrim_ascii(raw);
@@ -1738,6 +1932,13 @@ pub(crate) fn parse_read_double(raw: &str) -> f64 {
     }
     // `fld qword; fmul qword [0x007E3808]; fstp qword` (`0x0052857A..0x00528584`).
     scale_percent(widened)
+}
+
+/// Phobos `ReadSpeed`'s conversion after its `ReadDouble`: clamp to 100,
+/// `(v * 256) / 100`, C++ `F2I` truncation and the 255 lepton/frame cap.
+fn phobos_speed_from_double(parsed: f64) -> i32 {
+    let scaled = (parsed.min(100.0) * 256.0) / 100.0;
+    (scaled as i32).min(255)
 }
 
 /// A double times [`PERCENT_SCALE`] under the game's control word 0x0E7F,
@@ -1756,7 +1957,7 @@ pub(crate) fn scale_percent(value: f64) -> f64 {
 /// byte to one character (`util::native_string::widen_bytes`), so the cut
 /// counts characters, not UTF-8 bytes; test text outside that byte domain has
 /// no native identity and is cut the same way.
-pub(crate) fn truncate_native_bytes(value: &str, max_bytes: usize) -> &str {
+pub fn truncate_native_bytes(value: &str, max_bytes: usize) -> &str {
     value
         .char_indices()
         .nth(max_bytes)
@@ -1769,7 +1970,7 @@ pub(crate) fn truncate_native_bytes(value: &str, max_bytes: usize) -> &str {
 /// cleared. A trailing run therefore reaches back no further than that
 /// offset: `"  x  "` -> `"x "`, `"  x "` -> `"x "`, `" ab "` -> `"ab"`.
 /// Executed controls: tools/rules_oracle/ini_token_readers.
-pub(crate) fn strtrim_ascii(s: &str) -> &str {
+pub fn strtrim_ascii(s: &str) -> &str {
     let leading = s.bytes().take_while(|&b| b <= STRTRIM_MAX).count();
     let text = &s[leading..];
     let trimmed = text.trim_end_matches(|c: char| u32::from(c) <= u32::from(STRTRIM_MAX));
@@ -1833,7 +2034,7 @@ pub fn crt_atoi(s: &str) -> i32 {
 /// the caller's literal separators. Decimal arithmetic retains the low32 bits.
 /// Original7CA530 consumers: Building4615CA and Infantry523DB0; executable
 /// fixtures building_body_rules and infantry_sequence_rules preserve both.
-pub(crate) fn scan_decimal_i32(bytes: &mut &[u8]) -> Option<i32> {
+pub fn scan_decimal_i32(bytes: &mut &[u8]) -> Option<i32> {
     while bytes.first().is_some_and(|b| is_crt_space(*b)) {
         *bytes = &bytes[1..];
     }
@@ -2178,6 +2379,34 @@ mod tests {
     use super::{crt_atoi, parse_leading_f32};
     use crate::rules::ini_parser::{IniFile, IniSection};
 
+    /// S0 GATE (design Correction 1): pin the ReadDouble->SimFixed quantization.
+    /// gamemd computes `(double)(float)sscanf("%f")`, times the binary64 0.01
+    /// under its chop control word if the value holds a '%', and keeps the raw
+    /// double ([`super::parse_read_double`], the production reader).
+    /// SimFixed (I16F16) is coarser (16 frac bits), so there is no
+    /// "bit-identical to gamemd" target — the gate is the quantization rounding mode.
+    /// `crate::util::fixed_math::SimFixed::from_num` rounds NEAREST-TIES-EVEN (NOT truncate), so the f32-path
+    /// and f64-path must land on the SAME 16.16 value over the stock boundary domain.
+    #[test]
+    fn test_read_double_precision_matches_gamemd() {
+        let rows = [
+            "0", "1", "7", "0.5", ".9", "0.016", "100%", "50%", "12.5%",
+            "-50%", // NEGATIVE + percent (design §10 requires it)
+            "10%0", // "%f" reads 10 (stops at '%'), strchr('%') matches
+                    // ANYWHERE -> ×0.01 -> 0.1 (plan-review C-R1). NOT 0.0.
+        ];
+        for s in rows {
+            let reference = super::parse_read_double(s);
+            let from_f64 = crate::util::fixed_math::SimFixed::from_num(reference);
+            let from_f32 = crate::util::fixed_math::SimFixed::from_num(reference as f32);
+            // The f32 and f64 paths agree after 16.16 quantization.
+            assert_eq!(
+                from_f64, from_f32,
+                "path divergence for {s:?}: f64={from_f64} f32={from_f32}"
+            );
+        }
+    }
+
     fn sec(body: &str) -> IniFile {
         IniFile::from_str(body)
     }
@@ -2224,6 +2453,95 @@ mod tests {
         let mut section = IniSection::new("Control".to_string());
         section.set("Edge", "air");
         assert_eq!(section.read_edge("Edge", -1), 4);
+    }
+
+    /// Phobos `Nullable<PartialVector2D<int>>` with `allowNone=false`:
+    /// `<default>`, `none`, and `<none>` clear; blank and unparsable text keep
+    /// the current value; one token is single and two are a range.
+    #[test]
+    fn read_phobos_nullable_partial_int_pair_matches_nullable_semantics() {
+        use super::PartialIntPair;
+
+        let mut section = IniSection::new("S".to_owned());
+        section.set("Default", "<default>");
+        section.set("Blank", " ");
+        section.set("None", "none");
+        section.set("AngleNone", "<none>");
+        section.set("Broken", "x");
+        section.set("Single", "7");
+        section.set("Range", "10,20");
+        section.set("Partial", "7,<default>");
+
+        let current = Some(PartialIntPair::single(5));
+        assert_eq!(
+            section.read_phobos_nullable_partial_int_pair("Default", current),
+            None
+        );
+        assert_eq!(
+            section.read_phobos_nullable_partial_int_pair("None", current),
+            None,
+            "none clears under allowNone=false"
+        );
+        assert_eq!(
+            section.read_phobos_nullable_partial_int_pair("AngleNone", current),
+            None,
+            "<none> clears under allowNone=false"
+        );
+        assert_eq!(
+            section.read_phobos_nullable_partial_int_pair("Blank", current),
+            current,
+            "an empty value does not pass ReadString and keeps the prior value"
+        );
+        assert_eq!(
+            section.read_phobos_nullable_partial_int_pair("Broken", current),
+            current
+        );
+        assert_eq!(
+            section.read_phobos_nullable_partial_int_pair("Single", None),
+            Some(PartialIntPair::single(7))
+        );
+        assert_eq!(
+            section.read_phobos_nullable_partial_int_pair("Range", None),
+            Some(PartialIntPair {
+                low: 10,
+                high: 20,
+                values: 2,
+            })
+        );
+        assert_eq!(
+            section.read_phobos_nullable_partial_int_pair("Partial", None),
+            Some(PartialIntPair::single(7)),
+            "one parsed token keeps a single value"
+        );
+    }
+
+    /// Phobos `Nullable<Leptons>`: `<default>`, `none` and `<none>` clear the
+    /// value, a number replaces it in leptons, and text `ReadDouble` rejects
+    /// leaves the value already there.
+    #[test]
+    fn read_phobos_nullable_leptons_clears_on_default_and_none() {
+        let ini = sec("[S]\nDefault=<default>\nNumber=3\nNone=none\nAngle=<none>\nBroken=x\n");
+        let section = ini.section("S").unwrap();
+        assert_eq!(
+            section.read_phobos_nullable_leptons("Default", Some(768)),
+            None
+        );
+        assert_eq!(
+            section.read_phobos_nullable_leptons("Number", None),
+            Some(768)
+        );
+        assert_eq!(
+            section.read_phobos_nullable_leptons("None", Some(768)),
+            None
+        );
+        assert_eq!(
+            section.read_phobos_nullable_leptons("Angle", Some(768)),
+            None
+        );
+        assert_eq!(
+            section.read_phobos_nullable_leptons("Broken", Some(768)),
+            Some(768)
+        );
     }
 
     #[test]
@@ -2413,6 +2731,42 @@ mod tests {
                 section.read_techno_speed("Speed", 7),
             ),
             row["output"]["types"]["MTNK"]["speed"].as_i64().unwrap() as i32,
+        );
+    }
+    /// Phobos `INIParser::ReadSpeed` (`ReadDouble`, then `min(v,100)*256/100`
+    /// truncated and capped at 255). `SubterraneanSpeed=7.5` is the native
+    /// 19 whole leptons/frame; negative and absent keep the current value.
+    #[test]
+    fn read_speed_double_quantizes_like_phobos_read_speed() {
+        let rows = [
+            ("7.5", 19, Some(19)),
+            ("5", 12, Some(12)),
+            ("10", 25, Some(25)),
+            ("100", 255, Some(255)),
+            ("101", 255, Some(255)),
+            ("0", 0, Some(0)),
+            ("-1", 19, None),
+        ];
+        for (raw, expected, nullable) in rows {
+            let ini = sec(&format!("[S]\nSubterraneanSpeed={raw}\n"));
+            let section = ini.section("S").unwrap();
+            assert_eq!(
+                section.read_speed_double("SubterraneanSpeed", 19),
+                expected,
+                "raw {raw:?}"
+            );
+            assert_eq!(
+                section.read_nullable_speed_double("SubterraneanSpeed", None),
+                nullable,
+                "nullable raw {raw:?}"
+            );
+        }
+        let ini = sec("[S]\nOther=1\n");
+        let section = ini.section("S").unwrap();
+        assert_eq!(section.read_speed_double("SubterraneanSpeed", 19), 19);
+        assert_eq!(
+            section.read_nullable_speed_double("SubterraneanSpeed", Some(7)),
+            Some(7)
         );
     }
 }

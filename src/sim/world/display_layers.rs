@@ -1,11 +1,12 @@
 //! DisplayClass's five persistent LayerClass vectors (8A0360, stride 24).
 //!
 //! Display membership is independent of Logic membership and cell occupation.
-//! Crate effects read Ground membership directly. Ground is kept as an
+//! Crate effects read Ground membership directly. Every layer is kept as an
 //! unordered set (a sim-scale deviation, see `DisplayLayers::submit`); the
-//! picture sorts it. Only the vectors are serialized/hashed, without the local
-//! anims only this game draws (a LAN or online MoveFlash); the ID-to-layer and
-//! Ground index maps are derived and never iterated to decide gameplay.
+//! picture sorts Ground by GetYSort and every other layer by submission order.
+//! Only the shared vectors are serialized/hashed, without the local anims only
+//! this game draws (a LAN or online MoveFlash); the registration index map is
+//! derived and never iterated to decide gameplay.
 //! Native membership comparisons: crate_ground_membership.json.
 
 use serde::{Deserialize, Serialize};
@@ -56,16 +57,18 @@ impl DisplayLayer {
     }
 }
 
-/// A member's layer and its place in submission order
-/// ([`DisplayLayers::submission_order`]).
+/// A member's layer, its slot in that layer's vector, and its place in
+/// submission order ([`DisplayLayers::submission_order`]).
 #[derive(Debug, Clone, Copy)]
 struct Registration {
     layer: DisplayLayer,
+    index: u32,
     order: u64,
 }
 
 #[derive(Debug, Default, Clone)]
 pub struct DisplayLayers {
+    /// Shared members per layer, each an unordered set kept by `swap_remove`.
     layers: [Vec<u64>; 5],
     /// Rebuilt from the vectors on deserialize; updated only by submit/remove.
     registered: LookupMap<u64, Registration>,
@@ -73,42 +76,35 @@ pub struct DisplayLayers {
     /// submission order ([`Self::submission_order`]). Derived like
     /// `registered`, never saved or hashed.
     submissions: u64,
-    /// Ground member -> its index in the Ground vector. Derived like
-    /// `registered`, so a Ground removal swaps instead of shifting.
-    ground_index: LookupMap<u64, u32>,
-    /// The local anims on Ground (`crate::sim::anim_class::is_local_anim_id`),
-    /// in submission order. Kept apart so that a swap on their removal never
-    /// moves a shared member: every game holds the shared Ground vector in
-    /// the same order. Never saved or hashed.
-    local_ground: Vec<u64>,
+    /// Local anims per layer (`crate::sim::anim_class::is_local_anim_id`).
+    /// Kept apart from `layers` so that a swap on their removal never moves a
+    /// shared member: every game holds each shared vector in the same order.
+    /// Never saved or hashed.
+    local_layers: [Vec<u64>; 5],
 }
 
 impl DisplayLayers {
-    /// `layer`'s members. Ground is a set in no particular order (see
-    /// [`Self::submit`]) and leaves out its local anims
-    /// ([`Self::local_ground`]); the other layers keep their submission order.
+    /// `layer`'s shared members, as a set in no particular order (see
+    /// [`Self::submit`]) and leaving out local anims ([`Self::local_members`]).
     pub fn members(&self, layer: DisplayLayer) -> &[u64] {
         &self.layers[usize::from(layer.0)]
     }
 
-    /// The local anims on Ground, in submission order.
-    pub fn local_ground(&self) -> &[u64] {
-        &self.local_ground
+    /// The local anims on `layer` (`crate::sim::anim_class::is_local_anim_id`),
+    /// as a set in no particular order.
+    pub fn local_members(&self, layer: DisplayLayer) -> &[u64] {
+        &self.local_layers[usize::from(layer.0)]
     }
 
-    /// Each layer's members, Ground followed by its local anims.
+    /// Each layer's shared members followed by its local anims.
     fn walk(&self) -> impl Iterator<Item = (DisplayLayer, &[u64])> {
-        let ground = usize::from(DisplayLayer::GROUND.0);
         self.layers
             .iter()
+            .zip(&self.local_layers)
             .enumerate()
-            .flat_map(move |(index, members)| {
-                let local: &[u64] = if index == ground {
-                    &self.local_ground
-                } else {
-                    &[]
-                };
-                [members.as_slice(), local].map(|slice| (DisplayLayer(index as u8), slice))
+            .flat_map(|(index, (members, local))| {
+                [members.as_slice(), local.as_slice()]
+                    .map(|slice| (DisplayLayer(index as u8), slice))
             })
     }
 
@@ -126,8 +122,8 @@ impl DisplayLayers {
     /// anim's ([`crate::sim::anim_class::is_local_anim_id`]) takes
     /// [`Self::unshared_order`], so only shared submits advance the count and
     /// every game numbers its shared members alike. After a load the saved
-    /// vectors' order numbers them: Ground ties then follow the saved swap
-    /// order until their members submit again.
+    /// vectors' order numbers them: Ground ties and upper layers then follow
+    /// the saved swap order until their members submit again.
     pub fn submission_order(&self, id: u64) -> Option<u64> {
         self.registered
             .get(&id)
@@ -141,7 +137,8 @@ impl DisplayLayers {
         self.submissions.saturating_mul(2)
     }
 
-    /// Every member, layer by layer, each layer as [`Self::members`] holds it.
+    /// Every member, layer by layer, each layer as [`Self::members`] followed
+    /// by [`Self::local_members`] holds it.
     pub fn ordered_ids(&self) -> impl Iterator<Item = &u64> {
         self.walk().flat_map(|(_, members)| members)
     }
@@ -154,24 +151,25 @@ impl DisplayLayers {
     }
 
     /// Display4A9720 removes any old registration before querying/inserting the
-    /// selected layer. Other layers append (5519B0). Allocation failure leaves
-    /// the object unregistered.
+    /// selected layer. Allocation failure leaves the object unregistered.
     ///
     /// Sim-scale deviation: Ground551A90 inserts before the first member
-    /// whose GetYSort key is strictly greater, and Layer551A30 bubbles the
-    /// vector one adjacent pass each frame (MainTick55DBC8). Here Ground is an
+    /// whose GetYSort key is strictly greater, Layer551A30 bubbles Ground one
+    /// adjacent pass each frame (MainTick55DBC8), and the other layers append
+    /// and shift on removal (5519B0 / Display4A9770). Here every layer is an
     /// unordered set: a submit appends and a removal swaps the last member
-    /// into the hole. Only the picture orders Ground by key
-    /// (`Simulation::ground_draw_order`), on the presentation side; the
-    /// simulation reads Ground in this deterministic set order: crate radius
-    /// effects, whose per-object writes are independent of each other, the
-    /// network checksum, and RefreshTechnoShroud4ADFF0
-    /// (`refresh_techno_shroud`), which reveals each member's sight in this
-    /// order instead of roughly GetYSort order and, when a reveal removes a
-    /// member, skips the member swapped into its place rather than the next
-    /// one. Dropping the ordered insert and pass took 6-7% off the main
-    /// thread's time in a `--release` sim-bench at 20,000 units and 30
-    /// houses.
+    /// into the hole in O(1), with each member's slot cached in `registered`.
+    /// Only the picture orders Ground by GetYSort
+    /// (`Simulation::ground_draw_order`) and the other layers by
+    /// [`Self::submission_order`], on the presentation side; the simulation
+    /// reads Ground in this deterministic set order: crate radius effects,
+    /// whose per-object writes are independent of each other, the network
+    /// checksum, and RefreshTechnoShroud4ADFF0 (`refresh_techno_shroud`),
+    /// which reveals each member's sight in this order instead of roughly
+    /// GetYSort order and, when a reveal removes a member, skips the member
+    /// swapped into its place rather than the next one. Keeping every layer
+    /// O(1) avoids O(N) vector shifts under heavy airborne/projectile churn
+    /// as well as Ground churn.
     pub fn submit(&mut self, id: u64, layer: Option<DisplayLayer>) -> bool {
         if id == 0 {
             return false;
@@ -180,27 +178,19 @@ impl DisplayLayers {
         let Some(layer) = layer else {
             return false;
         };
-        let members = &mut self.layers[usize::from(layer.0)];
+        let local = crate::sim::anim_class::is_local_anim_id(id);
+        let members = if local {
+            &mut self.local_layers[usize::from(layer.0)]
+        } else {
+            &mut self.layers[usize::from(layer.0)]
+        };
         if members.try_reserve(1).is_err() || self.registered.try_reserve(1).is_err() {
             return false;
         }
-        let local = crate::sim::anim_class::is_local_anim_id(id);
+        let index = members.len() as u32;
         let order = self.submissions.saturating_mul(2) | u64::from(!local);
-        if layer == DisplayLayer::GROUND && local {
-            if self.local_ground.try_reserve(1).is_err() {
-                return false;
-            }
-            self.local_ground.push(id);
-        } else {
-            if layer == DisplayLayer::GROUND {
-                if self.ground_index.try_reserve(1).is_err() {
-                    return false;
-                }
-                self.ground_index.insert(id, members.len() as u32);
-            }
-            members.push(id);
-        }
-        self.registered.insert(id, Registration { layer, order });
+        members.push(id);
+        self.registered.insert(id, Registration { layer, index, order });
         if !local {
             self.submissions += 1;
         }
@@ -209,89 +199,71 @@ impl DisplayLayers {
 
     /// Display4A9770: erase from the cached layer, then scan all layers if
     /// that lookup fails. The normal owner cannot produce a stale cache; the
-    /// fallback also has an original-executable witness. Ground swaps its
-    /// last member into the hole ([`Self::submit`]); other layers keep their
-    /// order.
+    /// fallback also has an original-executable witness. Every layer swaps its
+    /// last member into the hole ([`Self::submit`]).
     pub fn remove(&mut self, id: u64) -> bool {
-        let Some(Registration { layer, .. }) = self.registered.remove(&id) else {
+        let Some(Registration { layer, index, .. }) = self.registered.remove(&id) else {
             return false;
         };
-        if !self.erase(usize::from(layer.0), id) {
+        let local = crate::sim::anim_class::is_local_anim_id(id);
+        if !self.erase_at(usize::from(layer.0), local, id, index) {
             for layer in 0..self.layers.len() {
-                self.erase(layer, id);
+                if self.erase_scan(layer, local, id) {
+                    break;
+                }
             }
         }
         true
     }
 
-    /// Erase `id` from `layer`'s vector; whether it was there.
-    fn erase(&mut self, layer: usize, id: u64) -> bool {
-        if layer == usize::from(DisplayLayer::GROUND.0) {
-            if crate::sim::anim_class::is_local_anim_id(id) {
-                let Some(index) = self.local_ground.iter().position(|&member| member == id) else {
-                    return false;
-                };
-                self.local_ground.remove(index);
-                return true;
-            }
-            let Some(index) = self.ground_index.remove(&id) else {
-                return false;
-            };
-            let members = &mut self.layers[layer];
-            members.swap_remove(index as usize);
-            if let Some(&moved) = members.get(index as usize) {
-                self.ground_index.insert(moved, index);
-            }
-            return true;
+    /// Erase `id` from `layer`'s vector at its cached `index`; returns false
+    /// if the cached slot does not hold `id`.
+    fn erase_at(&mut self, layer: usize, local: bool, id: u64, index: u32) -> bool {
+        let members = if local {
+            &mut self.local_layers[layer]
+        } else {
+            &mut self.layers[layer]
+        };
+        if members.get(index as usize).copied() != Some(id) {
+            return false;
         }
-        let members = &mut self.layers[layer];
-        let Some(index) = position_of(members, id) else {
+        members.swap_remove(index as usize);
+        if let Some(&moved) = members.get(index as usize)
+            && let Some(registration) = self.registered.get_mut(&moved)
+        {
+            registration.index = index;
+        }
+        true
+    }
+
+    /// Fallback scan for a stale cached layer/index: locate `id` in `layer`
+    /// and swap-remove it.
+    fn erase_scan(&mut self, layer: usize, local: bool, id: u64) -> bool {
+        let members = if local {
+            &mut self.local_layers[layer]
+        } else {
+            &mut self.layers[layer]
+        };
+        let Some(index) = members.iter().position(|&member| member == id) else {
             return false;
         };
-        members.remove(index);
-        true
-    }
-
-    /// The layers as the hash and saves see them: without the local anims
-    /// (`crate::sim::anim_class::is_local_anim_id`), which only this game
-    /// draws. Borrowed as they are when none is a member.
-    fn shared_layers(&self) -> std::borrow::Cow<'_, [Vec<u64>; 5]> {
-        use crate::sim::anim_class::is_local_anim_id;
-        if !self.layers.iter().flatten().any(|&id| is_local_anim_id(id)) {
-            return std::borrow::Cow::Borrowed(&self.layers);
+        members.swap_remove(index);
+        if let Some(&moved) = members.get(index)
+            && let Some(registration) = self.registered.get_mut(&moved)
+        {
+            registration.index = index as u32;
         }
-        std::borrow::Cow::Owned(self.layers.clone().map(|mut members| {
-            members.retain(|&id| !is_local_anim_id(id));
-            members
-        }))
+        true
     }
 
     pub(crate) fn fold_hash(&self, hasher: &mut impl Hasher) {
-        self.shared_layers().hash(hasher);
+        self.layers.hash(hasher);
     }
-}
-
-/// The index of `id` in `members`, the first match `iter().position` finds:
-/// blocks of 32 are compared at once, then the matching block member by
-/// member.
-fn position_of(members: &[u64], id: u64) -> Option<usize> {
-    let (blocks, tail) = members.as_chunks::<32>();
-    for (block_index, block) in blocks.iter().enumerate() {
-        if block
-            .iter()
-            .fold(false, |found, &member| found | (member == id))
-        {
-            let index = block.iter().position(|&member| member == id)?;
-            return Some(block_index * 32 + index);
-        }
-    }
-    let index = tail.iter().position(|&member| member == id)?;
-    Some(blocks.len() * 32 + index)
 }
 
 impl Serialize for DisplayLayers {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        self.shared_layers().serialize(serializer)
+        self.layers.serialize(serializer)
     }
 }
 
@@ -304,12 +276,18 @@ impl<'de> Deserialize<'de> for DisplayLayers {
         let mut registered = LookupMap::default();
         let mut submissions = 0u64;
         for (layer, members) in layers.iter().enumerate() {
-            for &id in members {
+            for (index, &id) in members.iter().enumerate() {
                 let registration = Registration {
                     layer: DisplayLayer(layer as u8),
+                    index: index as u32,
                     order: submissions * 2 + 1,
                 };
                 submissions += 1;
+                if crate::sim::anim_class::is_local_anim_id(id) {
+                    return Err(serde::de::Error::custom(
+                        "local display identity in saved layers",
+                    ));
+                }
                 if id == 0 || registered.insert(id, registration).is_some() {
                     return Err(serde::de::Error::custom(
                         "null or duplicate display identity",
@@ -317,17 +295,11 @@ impl<'de> Deserialize<'de> for DisplayLayers {
                 }
             }
         }
-        let ground_index = layers[usize::from(DisplayLayer::GROUND.0)]
-            .iter()
-            .enumerate()
-            .map(|(index, &id)| (id, index as u32))
-            .collect();
         Ok(Self {
             layers,
             registered,
             submissions,
-            ground_index,
-            local_ground: Vec::new(),
+            local_layers: Default::default(),
         })
     }
 }
@@ -336,7 +308,7 @@ impl<'de> Deserialize<'de> for DisplayLayers {
 mod tests {
     use super::*;
 
-    /// The native sequences' memberships: Ground is a set here
+    /// The native sequences' memberships: every layer is a set here
     /// ([`DisplayLayers::submit`]), so each layer is compared as one and the
     /// native sort pass changes nothing.
     #[test]
@@ -383,9 +355,14 @@ mod tests {
                     "cached_layer" => {
                         let layer = DisplayLayer::from_index(step["layer"].as_u64().unwrap() as u8)
                             .unwrap();
-                        display
-                            .registered
-                            .insert(id, Registration { layer, order: 0 });
+                        display.registered.insert(
+                            id,
+                            Registration {
+                                layer,
+                                index: 0,
+                                order: 0,
+                            },
+                        );
                     }
                     op => panic!("unexpected {op}"),
                 }
@@ -427,47 +404,58 @@ mod tests {
         }
     }
 
-    /// Air removal compares 32 members at a time: members at the blocks'
-    /// edges and in the tail leave, and the rest keep their order.
+    /// Air swap-removal removes the requested members in O(1) while keeping
+    /// the remaining members' submission order intact for presentation.
     #[test]
-    fn remove_finds_members_at_block_edges() {
+    fn remove_air_members_preserves_remaining_set_and_submission_order() {
         let mut display = DisplayLayers::default();
         for id in 1..=70 {
             assert!(display.submit(id, Some(DisplayLayer::AIR)));
         }
-        // From the back, so each still sits at index id - 1: the tail's last
-        // and first members, then the last and first of each block.
         let leaving = [70, 65, 64, 33, 32, 1];
         for id in leaving {
             assert!(display.remove(id));
         }
         let staying: Vec<u64> = (1..=70).filter(|id| !leaving.contains(id)).collect();
-        assert_eq!(display.members(DisplayLayer::AIR), staying);
+        let mut by_submission: Vec<(u64, u64)> = display
+            .members(DisplayLayer::AIR)
+            .iter()
+            .map(|&id| (display.submission_order(id).unwrap(), id))
+            .collect();
+        by_submission.sort_unstable();
+        let ordered: Vec<u64> = by_submission.into_iter().map(|(_, id)| id).collect();
+        assert_eq!(ordered, staying);
     }
 
-    /// Ground removals swap, so the shared members' order depends on every
-    /// removal before it: a local anim (one only this game draws) must not
-    /// be among them, or two games would hold, hash and checksum their
-    /// shared members in different orders.
+    /// Every layer swaps on removal, so the shared members' order depends on
+    /// every removal before it: a local anim (one only this game draws) must
+    /// never enter a shared vector, or two games would hold, hash and checksum
+    /// their shared members in different orders.
     #[test]
-    fn local_ground_anims_never_move_shared_members() {
+    fn local_anims_never_move_shared_members_on_any_layer() {
         let local = 1 << 56;
         assert!(crate::sim::anim_class::is_local_anim_id(local));
-        let mut here = DisplayLayers::default();
-        let mut there = DisplayLayers::default();
-        for id in [1, local, 2, 3] {
-            here.submit(id, Some(DisplayLayer::GROUND));
+        for layer in [
+            DisplayLayer::UNDERGROUND,
+            DisplayLayer::SURFACE,
+            DisplayLayer::GROUND,
+            DisplayLayer::AIR,
+            DisplayLayer::TOP,
+        ] {
+            let mut here = DisplayLayers::default();
+            let mut there = DisplayLayers::default();
+            for id in [1, local, 2, 3] {
+                here.submit(id, Some(layer));
+            }
+            for id in [1, 2, 3] {
+                there.submit(id, Some(layer));
+            }
+            assert_eq!(here.local_members(layer), [local]);
+            here.remove(local);
+            assert!(here.local_members(layer).is_empty());
+            assert_eq!(here.members(layer), [1, 2, 3]);
+            assert_eq!(here.members(layer), there.members(layer));
         }
-        for id in [1, 2, 3] {
-            there.submit(id, Some(DisplayLayer::GROUND));
-        }
-        assert_eq!(here.local_ground(), [local]);
-        here.remove(local);
-        assert_eq!(here.members(DisplayLayer::GROUND), [1, 2, 3]);
-        assert_eq!(
-            here.members(DisplayLayer::GROUND),
-            there.members(DisplayLayer::GROUND)
-        );
     }
 
     #[test]
@@ -497,8 +485,103 @@ mod tests {
             "[[],[],[1,1],[],[]]",
             "[[],[],[1],[],[1]]",
             "[[],[],[0],[],[]]",
+            "[[],[],[72057594037927936],[],[]]",
         ] {
             assert!(serde_json::from_str::<DisplayLayers>(malformed).is_err());
+        }
+    }
+
+    /// Over random submits and removals of shared members and local anims, a
+    /// save and load among them, every layer holds the exact same member set
+    /// as a linear model, every cached slot index stays aligned, and sorting
+    /// each layer by `submission_order` matches the model's submission order
+    /// (until save/load resets submission order to the saved swap order).
+    #[test]
+    fn swap_remove_keeps_membership_indices_and_submission_order_across_all_layers() {
+        use crate::sim::anim_class::is_local_anim_id;
+        let local = 1_u64 << 56;
+        assert!(is_local_anim_id(local));
+        let mut display = DisplayLayers::default();
+        let mut model: [Vec<u64>; 5] = Default::default();
+        let mut seed = 0x9e37_79b9_7f4a_7c15_u64;
+        let mut next = |bound: u64| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed % bound
+        };
+        for step in 0..4000 {
+            let id = if next(4) == 0 {
+                local + next(40)
+            } else {
+                1 + next(120)
+            };
+            let submit = next(3) != 0;
+            let layer = DisplayLayer::from_index(next(6) as u8);
+            if submit {
+                display.submit(id, layer);
+            } else {
+                display.remove(id);
+            }
+            for members in &mut model {
+                if let Some(index) = members.iter().position(|&member| member == id) {
+                    members.remove(index);
+                }
+            }
+            if submit && let Some(layer) = layer {
+                model[usize::from(layer.0)].push(id);
+            }
+            if step == 2000 {
+                // Only the shared members are saved; after a load, saved swap
+                // order becomes the new baseline submission order.
+                let bytes = crate::util::save_codec::serialize(&display).unwrap();
+                display = crate::util::save_codec::deserialize(&bytes).unwrap();
+                for (layer, members) in model.iter_mut().enumerate() {
+                    *members = display.layers[layer].clone();
+                }
+            }
+            for (layer, members) in model.iter().enumerate() {
+                let mut held: Vec<u64> = display.layers[layer]
+                    .iter()
+                    .chain(&display.local_layers[layer])
+                    .copied()
+                    .collect();
+                let mut expected_set = members.clone();
+                held.sort_unstable();
+                expected_set.sort_unstable();
+                assert_eq!(held, expected_set, "step {step}: layer {layer} set");
+
+                // Every cached slot index points directly at its id.
+                for (index, &member) in display.layers[layer].iter().enumerate() {
+                    let reg = display.registered[&member];
+                    assert_eq!(usize::from(reg.layer.0), layer);
+                    assert_eq!(reg.index as usize, index);
+                }
+                for (index, &member) in display.local_layers[layer].iter().enumerate() {
+                    let reg = display.registered[&member];
+                    assert_eq!(usize::from(reg.layer.0), layer);
+                    assert_eq!(reg.index as usize, index);
+                }
+
+                // Shared members ordered by submission_order match the model's
+                // submission order.
+                let expected_shared: Vec<u64> = members
+                    .iter()
+                    .copied()
+                    .filter(|&id| !is_local_anim_id(id))
+                    .collect();
+                let mut actual_shared: Vec<(u64, u64)> = display.layers[layer]
+                    .iter()
+                    .map(|&id| (display.submission_order(id).unwrap(), id))
+                    .collect();
+                actual_shared.sort_unstable();
+                let actual_shared: Vec<u64> =
+                    actual_shared.into_iter().map(|(_, id)| id).collect();
+                assert_eq!(
+                    actual_shared, expected_shared,
+                    "step {step}: layer {layer} shared submission order"
+                );
+            }
         }
     }
 }

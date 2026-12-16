@@ -23,7 +23,6 @@ use crate::sim::world::ObjectSubstrate;
 use crate::sim::world::WorldMap;
 use crate::sim::world::entity_object_type;
 use crate::sim::world::foot_can_enter;
-use crate::sim::world::owner_is_human;
 use crate::sim::world::techno_select;
 use crate::sim::world::{FrameEffects, RevealOutcome, SimSoundEvent, UninitContext};
 use crate::util::fixed_math::SimFixed;
@@ -104,10 +103,10 @@ impl Simulation {
         } else {
             (ground as i32, ground_level)
         };
-        let Some(entity) = self.substrate.entities.get_mut(id) else {
+        let Some((entity, status)) = self.substrate.entities.get_mut_with_status(id) else {
             return false;
         };
-        entity.on_bridge.store(on_bridge);
+        status.on_bridge_mut().store(on_bridge);
         let prior_carrier = entity.passenger_role().carrier_link();
         let infantry = entity.category() == EntityCategory::Infantry;
         let airborne = point.z.wrapping_sub(floor) > 0xd0;
@@ -225,7 +224,12 @@ impl Simulation {
                 effects,
             );
             if let Some(entity) = self.substrate.entities.get(id) {
-                let mission = if owner_is_human(&self.session, &self.houses, entity.owner()) {
+                let mission = if super::crew_takes_human_mission(
+                    &self.session,
+                    &self.houses,
+                    &self.ext_modules,
+                    entity.owner(),
+                ) {
                     super::MissionType::Guard
                 } else {
                     super::MissionType::Hunt
@@ -346,8 +350,8 @@ impl Simulation {
                             effects,
                         )
                     {
-                        if let Some(pilot) = self.substrate.entities.get_mut(id) {
-                            pilot.health.set(saved.health().max(10) / 2);
+                        if let Some((pilot, health)) = self.substrate.entities.get_mut_with_health(id) {
+                            health.set(saved.health().max(10) / 2);
                             pilot.veterancy.inherit_raw(saved.experience());
                         }
                         let (point, spot) = ares_survivor_spot(
@@ -455,8 +459,8 @@ impl Simulation {
                             .entities
                             .get(unit_id)
                             .map(|unit| unit.veterancy.raw());
-                        if let Some(pilot) = self.substrate.entities.get_mut(id) {
-                            pilot.health.set(pilot.health.current() / 2);
+                        if let Some((pilot, health)) = self.substrate.entities.get_mut_with_health(id) {
+                            health.set(health.current() / 2);
                             if let Some(raw) = experience {
                                 pilot.veterancy.inherit_raw(raw);
                             }
@@ -518,7 +522,7 @@ impl Simulation {
                             sim.scenario_rng.next_range_u32_inclusive(1, 100) as i32 <= chance
                         } else if chance < 0 && unit_fallback {
                             cell.is_some_and(|cell| {
-                                matches!(foot_can_enter(sim.playfield_bounds(), sim.object_placement_scope_depth(), &sim.substrate.occupancy, &sim.substrate.raw_cell_occupation, &sim.substrate.entities, &sim.interner, &sim.terrain_objects, &sim.session, &sim.debug_tools, &sim.fog, &sim.house_alliances, &sim.team_script_vm, &sim.houses, sim.map.resolved_terrain.as_ref(), sim.map.overlay_grid.as_ref(), &sim.ares_firestorm,
+                                matches!(foot_can_enter(sim.playfield_bounds(), sim.object_placement_scope_depth(), &sim.substrate.occupancy, &sim.substrate.raw_cell_occupation, &sim.substrate.entities, &sim.substrate.slave_managers, &sim.interner, &sim.terrain_objects, &sim.session, &sim.debug_tools, &sim.fog, &sim.house_alliances, &*sim.team_script_vm, &sim.houses, sim.map.resolved_terrain.as_ref(), sim.map.overlay_grid.as_ref(), &sim.ares_firestorm,
                             id,
                             cell,
                             crate::sim::movement::infantry_entry::InfantryEntryArgs::REPAIR,

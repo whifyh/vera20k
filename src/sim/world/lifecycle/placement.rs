@@ -31,6 +31,7 @@ use crate::sim::movement::foot_mark::foot_mark_put;
 use crate::sim::movement::foot_mark::foot_mark_remove;
 use crate::sim::movement::locomotor_owner::locomotor_mark_all_occupation_bits;
 use crate::sim::occupancy::HiddenOccupationGrid;
+use crate::sim::occupancy::OccupancyGrid;
 use crate::sim::occupancy::RawCellOccupationGrid;
 use crate::sim::overlay_grid::OverlayGrid;
 use crate::sim::pathfinding::PathGrid;
@@ -40,8 +41,11 @@ use crate::sim::scenario_session::ScenarioSession;
 use crate::sim::smudge_grid::SmudgeGrid;
 use crate::sim::trigger_runtime::TriggerRuntime;
 use crate::sim::vision::FogState;
+use crate::sim::world::CallFollowUps;
 use crate::sim::world::StructureNavigationCells;
+use crate::sim::world::WorldMap;
 use crate::sim::world::gated::LifecycleTestEvents;
+use crate::sim::world::lifecycle::ObjectPlacementScope;
 use crate::sim::world::lifecycle::discovery::discover_by_player;
 #[cfg(any(test, feature = "test-support"))]
 use crate::sim::world::lifecycle::reveal::trace_lifecycle_for_test;
@@ -108,20 +112,23 @@ impl Simulation {
         stable_id: u64,
     ) {
         let Some((owner, type_index, packed_cell, is_base_defense, in_limbo)) =
-            substrate.entities.get(stable_id).and_then(|entity| {
-                (entity.category() == EntityCategory::Structure
-                    && entity.seldom.type_facts.base_plan_type_index() >= 0)
-                    .then_some((
-                        entity.owner(),
-                        entity.seldom.type_facts.base_plan_type_index(),
-                        crate::sim::base_plan::pack_base_plan_cell(
-                            i32::from(entity.position.rx()),
-                            i32::from(entity.position.ry()),
-                        ),
-                        entity.seldom.type_facts.base_plan_is_defense(),
-                        entity.lifecycle.in_limbo,
-                    ))
-            })
+            substrate
+                .entities
+                .get_with_status(stable_id)
+                .and_then(|(entity, status)| {
+                    (entity.category() == EntityCategory::Structure
+                        && entity.seldom.type_facts.base_plan_type_index() >= 0)
+                        .then_some((
+                            entity.owner(),
+                            entity.seldom.type_facts.base_plan_type_index(),
+                            crate::sim::base_plan::pack_base_plan_cell(
+                                i32::from(entity.position.rx()),
+                                i32::from(entity.position.ry()),
+                            ),
+                            entity.seldom.type_facts.base_plan_is_defense(),
+                            status.in_limbo(),
+                        ))
+                })
         else {
             return;
         };
@@ -138,77 +145,162 @@ impl Simulation {
         }
     }
 
-    /// Mark(PUT) through the object's vt+0x124: `FootClass::Mark`
-    /// ([`crate::sim::movement::foot_mark::foot_mark_put`]) for Infantry, Unit and Aircraft, the
-    /// building transaction below for a Structure, whose CellPUT discovers it
-    /// for the player at once ([`super::discovery::discover_by_player`]).
+    /// Test composite for [`begin_mark_entity_put`] +
+    /// [`mark_building_cell_put`] + [`Self::finish_building_put`]
+    /// (production DRAINs: `exit_land`, `try_reveal_entity_with_context`,
+    /// `change_owner_inherited`).
+    #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn mark_entity_put(
         &mut self,
         stable_id: u64,
         mut context: UninitContext<'_>,
     ) -> bool {
-        let Some(entity) = self.substrate.entities.get(stable_id) else {
-            return false;
-        };
-        if entity.category() != EntityCategory::Structure {
-            return foot_mark_put(
-                self.playfield_bounds(),
-                self.object_placement_scope_depth(),
-                &mut self.substrate,
-                &self.interner,
-                &self.session,
-                &self.fog,
-                &mut self.lifecycle_test_events,
-                &mut self.houses,
-                &mut self.map.zone_grid,
-                &mut self.map.path_grid,
-                &self.map.structure_navigation_cells,
-                &mut self.map.resolved_terrain,
-                &mut self.map.overlay_grid,
-                &mut self.power_states,
-                &self.trigger_runtime,
-                stable_id,
-                context.rules,
-                context.registry(),
-            );
-        }
-        let Some(put) = begin_building_put(
-            &mut self.substrate.entities,
-            context.terrain().or(self.map.resolved_terrain.as_ref()),
+        match begin_mark_entity_put(
+            self.playfield_bounds(),
+            &mut self.substrate,
+            &self.interner,
+            &self.session,
+            &self.object_placement_scope,
+            &self.fog,
+            &mut self.lifecycle_test_events,
+            &mut self.houses,
+            &mut self.map,
+            &mut self.power_states,
+            &self.trigger_runtime,
             stable_id,
-        ) else {
-            return false;
-        };
-        if let Some(layer) = put.layer {
-            for &(rx, ry) in &put.cells {
-                self.substrate
-                    .occupancy
-                    .add(rx, ry, stable_id, layer, None, put.insertion);
-                discover_by_player(
-                    &mut self.substrate.entities,
-                    &mut self.substrate.call_follow_ups,
-                    &self.interner,
-                    &self.session,
-                    &self.object_placement_scope,
-                    &self.fog,
-                    &mut self.houses,
-                    &self.map,
-                    &mut self.power_states,
-                    &self.trigger_runtime,
-                    stable_id,
-                    Some((rx, ry)),
-                    context.reborrow(),
-                );
-                // CellPUT's discovery, before the next cell's link.
-                self.apply_call_follow_ups(context.rules(), context.effects());
+            context.reborrow(),
+        ) {
+            MarkPut::Done(ok) => ok,
+            MarkPut::Building(put) => {
+                for index in 0..put.linked_cell_count() {
+                    mark_building_cell_put(
+                        &mut self.substrate.occupancy,
+                        &mut self.substrate.entities,
+                        &mut self.substrate.call_follow_ups,
+                        &self.interner,
+                        &self.session,
+                        &self.object_placement_scope,
+                        &self.fog,
+                        &mut self.houses,
+                        &self.map,
+                        &mut self.power_states,
+                        &self.trigger_runtime,
+                        stable_id,
+                        &put,
+                        index,
+                        context.reborrow(),
+                    );
+                    self.apply_call_follow_ups(context.rules(), context.effects());
+                }
+                self.finish_building_put(stable_id, put, context)
             }
         }
-        self.finish_building_put(stable_id, put, context)
     }
+}
 
+/// Mark(PUT) through the object's vt+0x124: `FootClass::Mark`
+/// ([`crate::sim::movement::foot_mark::foot_mark_put`]) for Infantry, Unit
+/// and Aircraft (`MarkPut::Done`), or the building transaction start for a
+/// Structure (`MarkPut::Building`), whose CellPUTs then run via
+/// [`mark_building_cell_put`] before [`Simulation::finish_building_put`].
+#[must_use = "for MarkPut::Building, run mark_building_cell_put + drain then finish_building_put"]
+pub(crate) fn begin_mark_entity_put(
+    playfield_bounds: Option<PlayfieldBounds>,
+    substrate: &mut ObjectSubstrate,
+    interner: &StringInterner,
+    session: &ScenarioSession,
+    object_placement_scope: &ObjectPlacementScope,
+    fog: &FogState,
+    lifecycle_test_events: &mut LifecycleTestEvents,
+    houses: &mut Houses,
+    map: &mut WorldMap,
+    power_states: &mut PowerStates,
+    triggers: &TriggerRuntime,
+    stable_id: u64,
+    context: UninitContext<'_>,
+) -> MarkPut {
+    let Some(entity) = substrate.entities.get(stable_id) else {
+        return MarkPut::Done(false);
+    };
+    if entity.category() != EntityCategory::Structure {
+        return MarkPut::Done(foot_mark_put(
+            playfield_bounds,
+            object_placement_scope.depth(),
+            substrate,
+            interner,
+            session,
+            fog,
+            lifecycle_test_events,
+            houses,
+            &mut map.zone_grid,
+            &mut map.path_grid,
+            &map.structure_navigation_cells,
+            &mut map.resolved_terrain,
+            &mut map.overlay_grid,
+            power_states,
+            triggers,
+            stable_id,
+            context.rules,
+            context.registry(),
+        ));
+    }
+    match begin_building_put(
+        &mut substrate.entities,
+        context.terrain().or(map.resolved_terrain.as_ref()),
+        stable_id,
+    ) {
+        Some(put) => MarkPut::Building(put),
+        None => MarkPut::Done(false),
+    }
+}
+
+/// Link one footprint cell (`index`) of a Structure's `Mark(PUT)` and run
+/// its CellPUT `discover_by_player`, leaving its discovery follow-ups for
+/// the caller to drain before the next cell's link.
+pub(crate) fn mark_building_cell_put(
+    occupancy: &mut OccupancyGrid,
+    entities: &mut EntityStore,
+    call_follow_ups: &mut CallFollowUps,
+    interner: &StringInterner,
+    session: &ScenarioSession,
+    object_placement_scope: &ObjectPlacementScope,
+    fog: &FogState,
+    houses: &mut Houses,
+    map: &WorldMap,
+    power_states: &mut PowerStates,
+    triggers: &TriggerRuntime,
+    stable_id: u64,
+    put: &BuildingPut,
+    index: usize,
+    context: UninitContext<'_>,
+) {
+    let Some(layer) = put.layer else {
+        return;
+    };
+    let (rx, ry) = put.cells[index];
+    let slot = entities.slot_of(stable_id);
+    occupancy.add_with_slot(rx, ry, stable_id, slot, layer, None, put.insertion);
+    discover_by_player(
+        entities,
+        call_follow_ups,
+        interner,
+        session,
+        object_placement_scope,
+        fog,
+        houses,
+        map,
+        power_states,
+        triggers,
+        stable_id,
+        Some((rx, ry)),
+        context,
+    );
+}
+
+impl Simulation {
     /// [`finish_building_put`] with the world's owners: the tail both puts
     /// share.
-    fn finish_building_put(
+    pub(crate) fn finish_building_put(
         &mut self,
         stable_id: u64,
         put: BuildingPut,
@@ -393,7 +485,7 @@ fn finish_building_put(
             LifecycleTestEvent::RawOccupationListLinked,
         );
         if layer == crate::sim::movement::locomotor::MovementLayer::Ground
-            && hidden_profile.is_some_and(|profile| {
+            && let Some(affected) = hidden_profile.and_then(|profile| {
                 hidden_occupation.enter_building(
                     current_cell,
                     &foundation,
@@ -403,9 +495,7 @@ fn finish_building_put(
                 )
             })
         {
-            // A sleeping object reads its cell's hidden state only in a
-            // turn (`world::idle_sleep`).
-            entities.wake_all();
+            entities.wake_hidden_cells(&affected);
             #[cfg(any(test, feature = "test-support"))]
             trace_lifecycle_for_test(
                 &mut *lifecycle_test_events,
@@ -488,13 +578,20 @@ fn finish_building_put(
         }
     }
     entities
-        .get(stable_id)
-        .is_some_and(|entity| entity.lifecycle.cell_marked)
+        .status(stable_id)
+        .is_some_and(|status| status.cell_marked())
+}
+
+/// Outcome of [`begin_mark_entity_put`].
+#[must_use = "for MarkPut::Building, run mark_building_cell_put + drain then finish_building_put"]
+pub(crate) enum MarkPut {
+    Done(bool),
+    Building(BuildingPut),
 }
 
 /// A Structure's Mark(PUT) as its cells are about to link
 /// ([`begin_building_put`]).
-struct BuildingPut {
+pub(crate) struct BuildingPut {
     cells: Vec<(u16, u16)>,
     layer: Option<crate::sim::movement::locomotor::MovementLayer>,
     insertion: CellListInsertion,
@@ -505,6 +602,17 @@ struct BuildingPut {
     height: u16,
 }
 
+impl BuildingPut {
+    /// Number of footprint cells that need CellPUT occupancy + discovery.
+    pub(crate) fn linked_cell_count(&self) -> usize {
+        if self.layer.is_some() {
+            self.cells.len()
+        } else {
+            0
+        }
+    }
+}
+
 /// The building transaction's start (Building Mark `0x0043F180`): an
 /// unmarked Structure is marked, with the cells it links and their layer.
 /// `None` for a marked one, which Mark(PUT) leaves alone.
@@ -513,16 +621,16 @@ fn begin_building_put(
     terrain: Option<&ResolvedTerrainGrid>,
     stable_id: u64,
 ) -> Option<BuildingPut> {
-    let entity = entities.get_mut(stable_id)?;
-    if entity.lifecycle.cell_marked {
+    let (entity, status) = entities.get_mut_with_status(stable_id)?;
+    if status.cell_marked() {
         return None;
     }
-    entity.lifecycle.cell_marked = true;
+    status.lifecycle_mut().cell_marked = true;
     let foundation = entity.seldom.type_facts.foundation().to_owned();
     let (width, height) = foundation.dimensions();
     Some(BuildingPut {
         cells: entity_occupancy_cells(entity),
-        layer: cell_list_layer_for_entity(entity, terrain),
+        layer: cell_list_layer_for_entity(entity, *status, terrain),
         insertion: CellListInsertion::from_category(entity.category()),
         hidden_profile: entity.seldom.type_facts.building_hidden_occupancy(),
         current_cell: (entity.position.rx(), entity.position.ry()),
@@ -707,17 +815,17 @@ fn base_reservation_writer(
     terrain: Option<&ResolvedTerrainGrid>,
     stable_id: u64,
 ) -> Option<(InternedId, CellRect)> {
-    let entity = entities.get(stable_id)?;
+    let (entity, status) = entities.get_with_status(stable_id)?;
     let spacing = entity.seldom.type_facts.base_reservation_spacing()?;
     // Ares IsBaseNormal (10011810, hooks 0x00440C08 Unlimbo and
     // 0x00456370 the neighbour repair): a delivered building marked
     // NoBaseNormal reserves no base space.
     (entity.category() == EntityCategory::Structure
         && entity.unit_delivery_provides_base_space()
-        && entity.lifecycle.object_alive
-        && !entity.lifecycle.in_limbo
-        && entity.lifecycle.cell_marked
-        && cell_list_layer_for_entity(entity, terrain)
+        && status.is_object_alive()
+        && !status.in_limbo()
+        && status.cell_marked()
+        && cell_list_layer_for_entity(entity, status, terrain)
             == Some(crate::sim::movement::locomotor::MovementLayer::Ground))
     .then(|| {
         (
@@ -742,7 +850,7 @@ pub(super) fn clear_building_base_reservation_and_repair(
     stable_id: u64,
     mut context: UninitContext<'_>,
 ) -> bool {
-    let Some(entity) = substrate.entities.get(stable_id) else {
+    let Some((entity, status)) = substrate.entities.get_with_status(stable_id) else {
         return false;
     };
     let Some(spacing) = entity.seldom.type_facts.base_reservation_spacing() else {
@@ -752,9 +860,12 @@ pub(super) fn clear_building_base_reservation_and_repair(
     // skips the clear.
     if entity.category() != EntityCategory::Structure
         || !entity.unit_delivery_provides_base_space()
-        || !entity.lifecycle.cell_marked
-        || cell_list_layer_for_entity(entity, context.terrain().or(resolved_terrain.as_ref()))
-            != Some(crate::sim::movement::locomotor::MovementLayer::Ground)
+        || !status.cell_marked()
+        || cell_list_layer_for_entity(
+            entity,
+            status,
+            context.terrain().or(resolved_terrain.as_ref()),
+        ) != Some(crate::sim::movement::locomotor::MovementLayer::Ground)
     {
         return false;
     }
@@ -874,7 +985,7 @@ pub(crate) fn unmark_entity_remove(
     stable_id: u64,
     context: UninitContext<'_>,
 ) -> bool {
-    let Some(entity) = substrate.entities.get_mut(stable_id) else {
+    let Some((entity, status)) = substrate.entities.get_mut_with_status(stable_id) else {
         return false;
     };
     if entity.category() != EntityCategory::Structure {
@@ -893,12 +1004,16 @@ pub(crate) fn unmark_entity_remove(
             context.registry(),
         );
     }
-    if !entity.lifecycle.cell_marked {
+    if !status.cell_marked() {
         return false;
     }
-    entity.lifecycle.cell_marked = false;
+    status.lifecycle_mut().cell_marked = false;
     let cells = entity_occupancy_cells(entity);
-    let layer = cell_list_layer_for_entity(entity, context.terrain().or(resolved_terrain.as_ref()));
+    let layer = cell_list_layer_for_entity(
+        entity,
+        *status,
+        context.terrain().or(resolved_terrain.as_ref()),
+    );
     let foundation = entity.seldom.type_facts.foundation().to_owned();
     let hidden_profile = entity.seldom.type_facts.building_hidden_occupancy();
     let current_cell = (entity.position.rx(), entity.position.ry());
@@ -914,7 +1029,7 @@ pub(crate) fn unmark_entity_remove(
             LifecycleTestEvent::RawOccupationListUnlinked,
         );
         if layer == crate::sim::movement::locomotor::MovementLayer::Ground
-            && hidden_profile.is_some_and(|profile| {
+            && let Some(affected) = hidden_profile.and_then(|profile| {
                 substrate.hidden_occupation.exit_building(
                     current_cell,
                     &foundation,
@@ -924,7 +1039,7 @@ pub(crate) fn unmark_entity_remove(
                 )
             })
         {
-            substrate.entities.wake_all();
+            substrate.entities.wake_hidden_cells(&affected);
             #[cfg(any(test, feature = "test-support"))]
             trace_lifecycle_for_test(
                 &mut *lifecycle_test_events,
@@ -1026,15 +1141,16 @@ pub(crate) fn drop_as_bomb(
 ) {
     let rules = context.rules;
     use crate::sim::movement::locomotor::MovementLayer;
-    let Some(entity) = substrate.entities.get(stable_id) else {
+    let Some((entity, status)) = substrate.entities.get_with_status(stable_id) else {
         return;
     };
     let cells = entity_occupancy_cells(entity);
     let sub_cell = entity.sub_cell();
     let insertion = CellListInsertion::from_category(entity.category());
-    let old_layer = cell_list_layer_for_entity(entity, resolved_terrain.as_ref());
+    let old_layer = cell_list_layer_for_entity(entity, status, resolved_terrain.as_ref());
     let world_z = crate::sim::movement::ground_pose::object_world_z_leptons(
         entity,
+        status.on_bridge(),
         resolved_terrain.as_ref(),
     );
     substrate
@@ -1074,11 +1190,11 @@ pub(crate) fn drop_as_bomb(
         }
     }
     substrate.display.remove(stable_id);
-    let entity = substrate
+    let (entity, status) = substrate
         .entities
-        .get_mut(stable_id)
+        .get_mut_with_status(stable_id)
         .expect("member remains represented");
-    entity.on_bridge.store(false);
+    status.on_bridge_mut().store(false);
     entity.position.put_z(world_z);
     Simulation::submit_entity_display(
         interner,
@@ -1110,11 +1226,13 @@ pub(crate) fn drop_as_bomb(
             context.registry(),
         );
     } else {
+        let slot = substrate.entities.slot_of(stable_id);
         for &(rx, ry) in &cells {
-            substrate.occupancy.add(
+            substrate.occupancy.add_with_slot(
                 rx,
                 ry,
                 stable_id,
+                slot,
                 MovementLayer::Ground,
                 sub_cell,
                 insertion,
@@ -1162,8 +1280,8 @@ impl Simulation {
     /// (`0x005F5854`), so this clears InLimbo first.
     #[cfg(any(test, feature = "test-support"))]
     pub fn add_entity_occupancy(&mut self, stable_id: u64) {
-        if let Some(entity) = self.substrate.entities.get_mut(stable_id) {
-            entity.lifecycle.in_limbo = false;
+        if let Some(status) = self.substrate.entities.status_mut(stable_id) {
+            status.lifecycle_mut().in_limbo = false;
         }
         let _ = self.mark_entity_put(stable_id, UninitContext::default());
     }
@@ -1173,7 +1291,7 @@ impl Simulation {
 impl Simulation {
     /// Fixture boundary; common lifecycle code calls the private unmark
     /// transaction instead.
-    pub(crate) fn remove_entity_occupancy(&mut self, stable_id: u64) {
+    pub fn remove_entity_occupancy(&mut self, stable_id: u64) {
         unmark_entity_remove(
             self.playfield_bounds(),
             &mut self.substrate,

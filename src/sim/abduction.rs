@@ -41,7 +41,6 @@ use crate::sim::mission::authority::LiveReadyInputProvider;
 use crate::sim::mission::authority::mission_queue_exact;
 use crate::sim::mission::{MissionId, MissionType};
 use crate::sim::movement::assign_null_destination;
-use crate::sim::team_script_vm::team_remove_member;
 use crate::sim::temporal::temporal_clear_linked_list;
 use crate::sim::world::{FrameEffects, Simulation, UninitContext};
 
@@ -100,7 +99,7 @@ impl Simulation {
             &self.house_alliances,
             &mut self.lifecycle_test_events,
             &mut self.sound_events,
-            &self.team_script_vm,
+            &*self.team_script_vm,
             &self.houses,
             self.map.zone_grid.as_ref(),
             &self.map.path_grid,
@@ -121,6 +120,7 @@ impl Simulation {
         let _ = mission_queue_exact(
             &self.substrate.occupancy,
             &mut self.substrate.entities,
+            &mut self.substrate.miners,
             &self.interner,
             &self.houses,
             self.map.resolved_terrain.as_ref(),
@@ -131,18 +131,21 @@ impl Simulation {
             now,
             &LiveReadyInputProvider { rules },
         );
-        if let Some(entity) = self.substrate.entities.get_mut(target) {
-            entity.mission.clear_ai_counter();
-            entity.gattling.set_stage(0);
+        if let Some((entity, mission)) = self.substrate.entities.get_mut_with_mission(target) {
+            mission.clear_ai_counter();
+            if let Some(gattling) = entity.gattling_if_stored_mut() {
+                gattling.set_stage(0);
+            }
         }
         // TeamClass::LiberateMember (0x006EA870).
         if let Some(team) = self.team_script_vm.team_of(target) {
-            team_remove_member(
-                self.object_placement_scope_depth(),
+            let placement_scope_depth = self.object_placement_scope_depth();
+            crate::sim::teams::team_remove_member(
+                placement_scope_depth,
                 &mut self.substrate.entities,
                 &mut self.substrate.call_follow_ups,
                 &self.session,
-                &mut self.team_script_vm,
+                &mut *self.team_script_vm,
                 &self.houses,
                 &mut self.trigger_runtime,
                 team,
@@ -166,7 +169,7 @@ impl Simulation {
             .substrate
             .entities
             .get(target)
-            .and_then(|entity| entity.temporal.chain_head())
+            .and_then(|entity| entity.temporal().chain_head())
         {
             temporal_clear_linked_list(&mut self.substrate, head, rules, context.effects());
             self.apply_call_follow_ups(rules, context.effects());
@@ -258,8 +261,8 @@ impl Simulation {
         {
             log::warn!("Abduction: Target unit {target} could not be removed.");
         }
-        if let Some(entity) = self.substrate.entities.get_mut(target) {
-            entity.on_bridge.store(false);
+        if let Some(status) = self.substrate.entities.status_mut(target) {
+            status.on_bridge_mut().store(false);
         }
         let rider = self.substrate.entities.get(owner).is_some_and(|carrier| {
             self.interner
@@ -289,12 +292,7 @@ impl Simulation {
         // (abducts something of House, source its previous owner House) and
         // 73 on the abductor; 71 and 73 only while their object is alive.
         self.dispatch_object_tag_event(target, 72, Some(target), Some(owner), context.reborrow());
-        let alive = |sim: &Self, id| {
-            sim.substrate
-                .entities
-                .get(id)
-                .is_some_and(|entity| entity.lifecycle.object_alive())
-        };
+        let alive = |sim: &Self, id| sim.substrate.entities.is_object_alive(id);
         if alive(self, target) {
             self.dispatch_object_tag_event(target, 71, Some(target), None, context.reborrow());
         }
@@ -322,7 +320,9 @@ fn ares_abduction_admits(
     weapon: &WeaponType,
     rules: &RuleSet,
 ) -> bool {
-    let (Some(carrier), Some(victim)) = (entities.get(owner), entities.get(target)) else {
+    let (Some(carrier), Some((victim, victim_core))) =
+        (entities.get(owner), entities.get_with_core(target))
+    else {
         return false;
     };
     if !victim.category().is_foot() {
@@ -359,18 +359,18 @@ fn ares_abduction_admits(
     }
     // IsIronCurtained (vt+0x160).
     if crate::sim::superweapon::invulnerability::is_invulnerable(
-        victim.invulnerability.as_ref(),
+        victim.invulnerability(),
         binary_frame,
     ) {
         return false;
     }
     // GetHealthPercentage: Health / Strength in doubles.
-    let ratio = f64::from(victim.health.current()) / f64::from(victim_type.strength);
+    let ratio = f64::from(victim_core.health().current()) / f64::from(victim_type.strength);
     if f64::from_bits(weapon.ares_abductor.abduct_below_percent.bits()) < ratio {
         return false;
     }
     let max_health = weapon.ares_abductor.max_health;
-    if max_health > 0 && max_health < victim.health.current() {
+    if max_health > 0 && max_health < victim_core.health().current() {
         return false;
     }
     // CanHoldPassenger (100448E0).

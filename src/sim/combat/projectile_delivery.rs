@@ -157,11 +157,10 @@ pub(super) fn classify_projectile_type(
             flak_scatter: projectile.flak_scatter,
             anti_air: projectile.aa,
             airburst: projectile.airburst,
-            explodes_airburst: Some(projectile.airburst_arm()),
+            explodes_airburst: Some(projectile.airburst_arm(rules.phobos())),
             inaccurate: projectile.inaccurate,
             floater: projectile.floater,
-            #[cfg(feature = "phobos")]
-            gravity: projectile.gravity(),
+            gravity: projectile.gravity(rules.phobos()),
             elasticity_bits: projectile.elasticity.to_bits(),
             arcing: projectile.arcing,
             subject_to_solid: rules.ares() && projectile.bullet_type_ext.subject_to_solid,
@@ -236,7 +235,7 @@ pub(super) fn target_on_bridge(
     target: ProjectileTarget,
 ) -> bool {
     match target {
-        ProjectileTarget::Entity(id) => entities.get(id).is_some_and(|target| target.on_bridge()),
+        ProjectileTarget::Entity(id) => entities.on_bridge(id),
         _ => false,
     }
 }
@@ -276,8 +275,10 @@ impl FiredBullet {
                 &effective_shared_cell_dummy(resolved_terrain, shared_cell_dummy),
             ),
             ProjectileTarget::Entity(id) => {
+                let (entity, status) = entities.get_with_status(id)?;
                 let coords = crate::sim::movement::ground_pose::object_get_coords(
-                    entities.get(id)?,
+                    entity,
+                    status.on_bridge(),
                     terrain,
                 );
                 ProjectileCoord::new(coords.x, coords.y, coords.z)
@@ -451,7 +452,7 @@ fn admit_bullet(
         bullet_id,
         rules,
     );
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     if let Some(fixture) = world.receiver_fixture.as_mut() {
         fixture
             .admitted_spawns
@@ -503,6 +504,7 @@ fn admit_bullet(
             rules,
             delivery.collision.flak_scatter,
             weapon,
+            projectile_type.unwrap_or_else(|| missing_projectile_fallback()),
             bullet.origin,
             bullet.target_position,
         );
@@ -559,7 +561,7 @@ fn admit_bullet(
 /// SpawnShrapnel's Fire of an Ares child, which holds its shrapnel
 /// weapon (`1001ABF0`, hooks `0x46A5B2`/`0x46AA27`): a `FlakScatter=`
 /// Inviso child takes Fire's flak placement with that weapon's `Range=`
-/// ([`inviso_fire_placement`]), two Scenario draws.
+/// ([`inviso_fire_placement`]): stock two Scenario draws, Phobos three.
 pub(crate) fn ares_shrapnel_flak_placement(
     interner: &StringInterner,
     rng: &mut crate::sim::rng::SimRng,
@@ -573,17 +575,25 @@ pub(crate) fn ares_shrapnel_flak_placement(
     };
     let origin = bullet.position();
     let payload = bullet.payload();
-    let flak_scatter = payload
+    let projectile_type = payload
         .projectile_type()
-        .and_then(|id| interner.projectile_type(id, rules))
-        .is_some_and(|kind| kind.flak_scatter);
+        .and_then(|id| interner.projectile_type(id, rules));
+    let flak_scatter = projectile_type.is_some_and(|kind| kind.flak_scatter);
     let Some(weapon) = payload
         .installed_weapon()
         .and_then(|id| interner.weapon_type(id, rules))
     else {
         return placement;
     };
-    inviso_fire_placement(&mut *rng, rules, flak_scatter, weapon, origin, placement)
+    inviso_fire_placement(
+        &mut *rng,
+        rules,
+        flak_scatter,
+        weapon,
+        projectile_type.unwrap_or_else(|| missing_projectile_fallback()),
+        origin,
+        placement,
+    )
 }
 
 /// Ares `BulletClass_SetMovement_Obstacle @ 1001A940` (hook `0x4688BD`),
@@ -657,31 +667,48 @@ pub(crate) fn ares_inviso_obstacle(
 /// `BulletClass::Fire`'s placement for its Inviso arm: the target coordinate
 /// it kept (`+0x140`), which a `FlakScatter=` bullet first moves
 /// (`0x00468734..0x004688A5`,
-/// [`crate::sim::projectile::launch::bullet_fire_flak_placement`]: two
-/// Scenario draws). `weapon` is the bullet's WeaponType (`+0x130`, which
-/// FireAt sets to its fired weapon at `0x006FE573`) and `origin` the
+/// [`crate::sim::projectile::launch::bullet_fire_flak_placement`]: stock two
+/// Scenario draws; Phobos `0x4687F8` adds the hook's float magnitude draw,
+/// for three draws total). `weapon` is the bullet's WeaponType (`+0x130`,
+/// which FireAt sets to its fired weapon at `0x006FE573`) and `origin` the
 /// coordinate Fire was given.
 /// SpawnShrapnel's Fire leaves its children on their target
 /// (`Simulation::admit_projectile_spawns`), unless Ares gave them their
 /// weapon (`Simulation::ares_shrapnel_flak_placement`).
 /// The Scenario stream is the world's field (`util::forked`), written only
 /// by a flak scatter's draws.
-fn inviso_fire_placement(
+pub(super) fn inviso_fire_placement(
     scenario_rng: &mut crate::sim::rng::SimRng,
     rules: &RuleSet,
     flak_scatter: bool,
     weapon: &WeaponType,
+    projectile_type: &crate::rules::projectile_type::ProjectileType,
     origin: ProjectileCoord,
     target: ProjectileCoord,
 ) -> ProjectileCoord {
     if !flak_scatter {
         return target;
     }
-    crate::sim::projectile::launch::bullet_fire_flak_placement(
-        origin,
-        target,
-        rules.combat_damage.ballistic_scatter,
-        weapon.range_leptons,
-        &mut *scenario_rng,
-    )
+    let default_max = rules.combat_damage.ballistic_scatter;
+    if rules.phobos() {
+        let (min, max) = projectile_type.phobos_flak_scatter_bounds(default_max);
+        crate::sim::projectile::launch::bullet_fire_flak_placement_phobos(
+            origin,
+            target,
+            min,
+            max,
+            default_max,
+            weapon.range_leptons,
+            &mut *scenario_rng,
+        )
+    } else {
+        crate::sim::projectile::launch::bullet_fire_flak_placement(
+            origin,
+            target,
+            0,
+            default_max,
+            weapon.range_leptons,
+            &mut *scenario_rng,
+        )
+    }
 }

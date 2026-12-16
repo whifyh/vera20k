@@ -57,8 +57,30 @@ impl std::hash::Hash for SinkingState {
 }
 
 impl SinkingState {
+    /// Not sinking, and no edge seen. Equal to the `Default` value.
+    pub const AFLOAT: Self = Self {
+        active: false,
+        sound_edge_seen: false,
+        ice: false,
+    };
+
     pub fn is_active(self) -> bool {
         self.active
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) fn active_for_test() -> Self {
+        Self {
+            active: true,
+            sound_edge_seen: true,
+            ice: false,
+        }
+    }
+
+    /// Whether [`Simulation::sinking_edge_sounds`] has an unobserved transition
+    /// to emit or latch this frame.
+    pub(crate) const fn sound_edge_pending(self) -> bool {
+        self.active != self.sound_edge_seen
     }
 
     pub(crate) fn is_default(self) -> bool {
@@ -70,8 +92,8 @@ impl SinkingState {
         self.sound_edge_seen
     }
 
-    #[cfg(test)]
-    pub(crate) fn is_ice(self) -> bool {
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn is_ice(self) -> bool {
         self.ice
     }
 }
@@ -102,12 +124,13 @@ pub fn begin_ship_sinking(
     call_follow_ups: &mut CallFollowUps,
     id: u64,
 ) {
-    let Some(entity) = entities.get_mut(id) else {
+    let Some((entity, mut hot)) = entities.hot_slot_mut(id) else {
         return;
     };
-    entity.health.set(1);
-    entity.lifecycle.restore_alive();
-    entity.sinking.active = true;
+    let (status, health) = hot.status_and_health_mut();
+    health.set(1);
+    status.lifecycle_mut().restore_alive();
+    entity.sinking_mut().active = true;
     // The Stun is this start's last act: left for the world caller
     // ([`CallFollowUp::Stun`]), which makes it when its call returns.
     call_follow_ups.push(CallFollowUp::Stun { id });
@@ -131,7 +154,7 @@ pub(crate) fn begin_living_ship_sinking(
     let Some(entity) = entities.get_mut(id) else {
         return;
     };
-    entity.sinking.active = true;
+    entity.sinking_mut().active = true;
     // Squid629C69..629C80 announces after +3CD and before Stun.
     // Warp718968/718ABF has no announcement. Neither rewrites health,
     // Alive, marking or loss accounting as the fatal receiver does.
@@ -165,8 +188,9 @@ pub(crate) fn begin_ice_sinking(
     let Some(entity) = entities.get_mut(id) else {
         return;
     };
-    entity.sinking.active = true;
-    entity.sinking.ice = true;
+    let sinking = entity.sinking_mut();
+    sinking.active = true;
+    sinking.ice = true;
     call_follow_ups.push(CallFollowUp::Stun { id });
 }
 
@@ -185,7 +209,7 @@ impl Simulation {
         let Some(entity) = substrate.entities.get(id) else {
             return;
         };
-        let state = entity.sinking;
+        let state = entity.sinking();
         if state.active == state.sound_edge_seen {
             return;
         }
@@ -220,48 +244,68 @@ impl Simulation {
                     },
                 });
             }
-        } else if !entity.move_sound.is_active() {
+        } else if !substrate
+            .entities
+            .move_sound(id)
+            .is_some_and(super::MoveSoundState::is_active)
+        {
             sound_events.emit(SimSoundEvent::ObjectSoundReleased { owner: id });
         }
         if let Some(entity) = substrate.entities.get_mut(id) {
-            entity.sinking.sound_edge_seen = state.active;
+            entity.sinking_mut().sound_edge_seen = state.active;
         }
     }
 
     /// Unit7364A1..7365BB and Aircraft414DB6..414ED0, after Foot AI and before the class
     /// suffix. Returns true only when the terminal arm UnInit'd the hull.
-    /// Every reached visit lowers raw Z by five; GetHeight subtracts the live
-    /// floor (and OnBridge height). Strictly below -400 records another kill
-    /// with no attacker, then UnInit, before the frame-mod-four wake gate.
-    pub(crate) fn tick_ship_sinking(
+    /// Every reached visit lowers raw Z by the type's `SinkSpeed=` (default 5;
+    /// Phobos `0x7364DC` replaces the native five-lepton step, and Aircraft
+    /// keeps five); GetHeight subtracts the live floor (and OnBridge height).
+    /// Strictly below -400 records another kill with no attacker, then UnInit,
+    /// before the frame-mod-four wake gate.
+    pub fn tick_ship_sinking(
         &mut self,
         id: u64,
         rules: &RuleSet,
         registry: Option<&crate::rules::overlay_types::OverlayTypeRegistry>,
         frame_effects: &mut FrameEffects<'_>,
     ) -> bool {
-        let Some(entity) = self.substrate.entities.get(id) else {
+        let Some((entity, status)) = self.substrate.entities.get_with_status(id) else {
             return false;
         };
         if !matches!(
             entity.category(),
             EntityCategory::Unit | EntityCategory::Aircraft
-        ) || !entity.sinking.active
+        ) || !entity.sinking().active
         {
             return false;
         }
-        if entity.sinking.ice {
+        if entity.sinking().ice {
             return self.tick_ice_sinking(id, rules, registry, frame_effects);
         }
         let mut coord = position_world_coord(&entity.position);
         let floor = ground_surface_z_at(
             [coord.x, coord.y],
-            entity.on_bridge(),
+            status.on_bridge(),
             self.map.resolved_terrain.as_ref(),
             None,
         )
         .unwrap_or(0);
-        coord.z = coord.z.wrapping_sub(5);
+        // Phobos `0x7365AD` (Unit AI) and `0x737F05` (ReceiveDamage) read the
+        // sinking hull's `Wake_Sinking`, else `[General] Wake.Sinking`, else
+        // its `Wake`, else `[General] Wake`. The Aircraft sink suffix at
+        // `0x414DB6` is outside those UnitClass hooks and keeps the general
+        // animation.
+        let wake_type = entity.type_ref();
+        let wake_is_unit = entity.category() == EntityCategory::Unit;
+        let sink_speed = if entity.category() == EntityCategory::Unit && rules.phobos() {
+            self.object_type(entity.type_ref(), rules)
+                .and_then(|object| object.sink_speed())
+                .unwrap_or(rules.general.sink_speed)
+        } else {
+            5
+        };
+        coord.z = coord.z.wrapping_sub(sink_speed);
         // Unit7364E3/Aircraft414DF8 call vt+1B4, Foot SetLocation4DB810. The fatal
         // receiver's Mark(UP) makes its unmarked arm4DB868 applicable; a
         // Chrono Warp's sink leaves the hull marked, so it takes the marked
@@ -313,7 +357,15 @@ impl Simulation {
                 y: coord.y.wrapping_add(y),
                 z: floor,
             };
-            let type_id = self.interner.intern(&rules.general.wake.name);
+            let wake_name = if wake_is_unit {
+                self.interner
+                    .object_type(wake_type, rules)
+                    .map(|object| object.sinking_wake_name(rules).to_owned())
+                    .unwrap_or_else(|| rules.general.wake.name.clone())
+            } else {
+                rules.general.wake.name.clone()
+            };
+            let type_id = self.interner.intern(&wake_name);
             let (rx, ry, sub_x, sub_y, z) = wake.to_cell_sub_z();
             let descriptor = AnimClassSpawnDescriptor {
                 draw_flags: 0x600,
@@ -343,10 +395,7 @@ impl Simulation {
                 descriptor,
                 wake,
             ) {
-                log::debug!(
-                    "sinking wake [{}] did not construct: {error}",
-                    rules.general.wake.name
-                );
+                log::debug!("sinking wake [{wake_name}] did not construct: {error}");
             }
         }
         false
@@ -375,12 +424,16 @@ impl Simulation {
             (-1, 0),
             (0, 0),
         ];
-        let Some(entity) = self.substrate.entities.get(id) else {
+        let Some((entity, status)) = self.substrate.entities.get_with_status(id) else {
             return false;
         };
-        let facing = entity.body_facing_current(self.session.binary_frame());
+        let facing = self
+            .substrate
+            .entities
+            .body_facing_current(id, self.session.binary_frame())
+            .unwrap_or(0);
         let (dx, dy) = DRIFT[super::ice::facing_eighth(facing)];
-        let on_bridge = entity.on_bridge();
+        let on_bridge = status.on_bridge();
         let mut coord = position_world_coord(&entity.position);
         coord.x = coord.x.wrapping_add(3 * dx);
         coord.y = coord.y.wrapping_add(3 * dy);

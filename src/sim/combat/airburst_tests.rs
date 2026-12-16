@@ -98,7 +98,7 @@ fn stock_airburst_tail_matches_native_children_rng_and_cleanup() {
     .unwrap();
     let native = &rows[0];
     let (mut world, rules, source, request) = scene(600);
-    *world.scenario_rng =
+    world.scenario_rng =
         SimRng::from_native_state_hex_for_test(native["rng_before"]["scenario"].as_str().unwrap());
     let main = world.main_rng.native_state_hex();
     let mapgen = world.mapgen_rng.native_state_hex();
@@ -174,13 +174,7 @@ fn stock_airburst_children_reach_shared_damage_and_expire() {
     let victim = world
         .spawn_object("VICTIM", "Russians", 10, 20, 0, &rules)
         .unwrap();
-    let before = world
-        .substrate
-        .entities
-        .get(victim)
-        .unwrap()
-        .health
-        .current();
+    let before = world.substrate.entities.health(victim).unwrap().current();
     detonate(&mut world, &rules, request);
     let first = world
         .projectiles
@@ -213,16 +207,7 @@ fn stock_airburst_children_reach_shared_damage_and_expire() {
             .collect::<Vec<_>>(),
         world.projectiles.iter().count(),
     );
-    assert!(
-        world
-            .substrate
-            .entities
-            .get(victim)
-            .unwrap()
-            .health
-            .current()
-            < before
-    );
+    assert!(world.substrate.entities.health(victim).unwrap().current() < before);
     assert!(world.projectiles.is_empty());
 }
 
@@ -248,13 +233,22 @@ fn stock_airburst_reads_live_source_and_requires_a_represented_parent() {
     let before = world.projectiles.iter().count();
     let rng = world.scenario_rng.native_state_hex();
     emit(
-        &mut world,
+        &mut world.substrate,
+        &mut world.interner,
+        &world.terrain_objects,
+        &mut world.scenario_rng,
+        &mut world.native_unique_ids,
+        &world.house_alliances,
+        &world.projectiles,
+        &world.map,
         &rules,
         &ProjectileDetonation {
             projectile_id: u64::MAX,
             ..request
         },
     );
+    assert!(world.substrate.call_follow_ups.is_empty());
+    world.apply_call_follow_ups_for_test(&rules);
     assert_eq!(world.projectiles.iter().count(), before);
     assert_eq!(world.scenario_rng.native_state_hex(), rng);
 }

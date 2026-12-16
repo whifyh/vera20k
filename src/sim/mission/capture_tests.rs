@@ -13,6 +13,7 @@ const RULES: &str = "\
 0=ENGINEER
 1=E1
 2=E3
+3=TANY
 [VehicleTypes]
 0=LTNK
 [BuildingTypes]
@@ -34,6 +35,11 @@ Locomotor={4A582744-9839-11D1-B709-00A024DDAFD1}
 [E3]
 Strength=100
 Speed=4
+Locomotor={4A582744-9839-11D1-B709-00A024DDAFD1}
+[TANY]
+Strength=200
+Speed=5
+C4=yes
 Locomotor={4A582744-9839-11D1-B709-00A024DDAFD1}
 [LTNK]
 Strength=300
@@ -98,7 +104,7 @@ fn heading(sim: &Simulation, id: u64) -> Option<u64> {
 }
 
 fn mission(sim: &Simulation, id: u64) -> (MissionId, MissionId) {
-    let mission = &sim.substrate.entities.get(id).unwrap().mission;
+    let mission = sim.substrate.entities.mission(id).unwrap();
     (mission.current(), mission.queued())
 }
 
@@ -138,9 +144,8 @@ fn retail_occupier_capture_dispatch_matches_native_rng_and_timer() {
         let timer_before = control["timer_before"].as_array().unwrap();
         sim.substrate
             .entities
-            .get_mut(gi)
+            .mission_mut_for_test(gi)
             .unwrap()
-            .mission
             .apply_test_fixture(crate::sim::mission::state::MissionTestFixture {
                 current: MissionId::from_raw(control["mission"].as_i64().unwrap() as i32),
                 suspended: MissionId::NONE,
@@ -154,7 +159,7 @@ fn retail_occupier_capture_dispatch_matches_native_rng_and_timer() {
                     timer_before[1].as_i64().unwrap() as i32,
                 ),
             });
-        *sim.scenario_rng = crate::sim::rng::SimRng::from_native_state_hex_for_test(
+        sim.scenario_rng = crate::sim::rng::SimRng::from_native_state_hex_for_test(
             control["rng_before"]["native_state_hex"].as_str().unwrap(),
         );
         let main_before = sim.main_rng.logical_state();
@@ -172,22 +177,15 @@ fn retail_occupier_capture_dispatch_matches_native_rng_and_timer() {
         assert_eq!(heading(&sim, gi), Some(building), "{name}");
         assert_eq!(mission(&sim, gi), (CAPTURE, MissionId::NONE), "{name}");
         assert!(
-            sim.substrate
-                .entities
-                .get(gi)
-                .unwrap()
-                .attack_target
-                .target()
-                .is_none(),
+            sim.substrate.entities.attack_target_of(gi).is_none(),
             "{name}"
         );
         let timer_after = control["timer_after"].as_array().unwrap();
         assert_eq!(
             sim.substrate
                 .entities
-                .get(gi)
+                .mission(gi)
                 .unwrap()
-                .mission
                 .dispatch_timer(),
             MissionDispatchTimer::from_raw(
                 timer_after[0].as_i64().unwrap() as i32,
@@ -307,4 +305,99 @@ fn a_computer_capturer_without_a_target_hunts_unless_an_occupier() {
     );
     assert_eq!(heading(&sim, occupier), Some(plant));
     assert_eq!(mission(&sim, occupier), (CAPTURE, MissionId::NONE));
+}
+
+/// A computer house whose `Forces` a Wasm module claims (RFC 0001 6i), as a
+/// bot seat's are, places its units by order: an ordered capture heads for
+/// its building with no target (`Command::CaptureBuilding`), and the
+/// computer arm (`0x004D4C14..0x004D4C6B`) leaves it walking, as it does a
+/// player's. The native AI's house, and one whose module claims only the
+/// other domains, still send the capturer hunting.
+#[test]
+fn a_module_driven_capturer_heading_for_a_building_does_not_hunt() {
+    use vera20k_wasm_ext_abi::{DOMAIN_ALL, DOMAIN_FORCES, Status};
+
+    const HUNT: MissionId = MissionId::from_known(MissionType::Hunt);
+    const SABOTAGE: MissionId = MissionId::from_known(MissionType::Sabotage);
+    let rules = rules();
+    for (claim, hunts) in [
+        (0, true),
+        (DOMAIN_ALL & !DOMAIN_FORCES, true),
+        (DOMAIN_FORCES, false),
+        (DOMAIN_ALL, false),
+    ] {
+        let (mut sim, _) = arena(&rules);
+        let plant = spawn(&mut sim, &rules, "GAPOWR", "Americans", 16, 20);
+        if claim != 0 {
+            assert_eq!(
+                sim.claim_for_test("Russians", claim as u8, &rules),
+                Status::Ok
+            );
+        }
+        let engineer = capturer(&mut sim, &rules, "ENGINEER", "Russians", 10);
+        // `Command::PlantC4` gives Sabotage, which dispatches here too.
+        let tanya = spawn(&mut sim, &rules, "TANY", "Russians", 10, 12);
+        let now = sim.session.binary_frame();
+        sim.substrate
+            .mission_assign_exact(tanya, MissionId::from_known(MissionType::Sabotage), now)
+            .unwrap();
+        for id in [engineer, tanya] {
+            head_for(&mut sim, &rules, id, plant);
+        }
+
+        for id in [engineer, tanya] {
+            let _ = capture(&mut sim, &rules, id);
+        }
+
+        for (id, current) in [(engineer, CAPTURE), (tanya, SABOTAGE)] {
+            if hunts {
+                assert_eq!(heading(&sim, id), None, "claim {claim:#b}");
+                assert_eq!(mission(&sim, id), (current, HUNT), "claim {claim:#b}");
+            } else {
+                assert_eq!(heading(&sim, id), Some(plant), "claim {claim:#b}");
+                assert_eq!(
+                    mission(&sim, id),
+                    (current, MissionId::NONE),
+                    "claim {claim:#b}"
+                );
+            }
+        }
+    }
+}
+
+/// A VERA AI commander-controlled engineer whose capture target disappears
+/// idles instead of falling into native `Mission_Hunt` (which ignores shroud
+/// and hijacks the engineer onto unrelated buildings across the map).
+#[test]
+fn a_vera_commander_capturer_without_a_target_does_not_auto_hunt() {
+    use crate::rules::vera_ai::AiProfile;
+    use crate::sim::house_state::HouseDifficulty;
+
+    let rules = RuleSet::from_ini_with_fixed_art_for_test(
+        &crate::sim::arena_fixture::clear_ground_ini(&format!(
+            "{RULES}\n\
+             [AI]\nBrutal=VeraAIBrain\n\
+             [VeraAIBrain]\nThinkFrames=30\nCommanderControl=yes\n"
+        )),
+        &IniFile::from_str("[GAPOWR]\nFoundation=2x2\n"),
+    )
+    .expect("capture rules with vera ai");
+    let (mut sim, plant) = arena(&rules);
+    let russians = sim.interner.get("Russians").unwrap();
+    {
+        let house = sim.houses.get_mut(&russians).unwrap();
+        house.set_difficulty_for_test(HouseDifficulty::Hard);
+        house.play_ai_profile(AiProfile::Vera, &rules, 0, 0);
+        assert!(house.commander_controls_units(&rules));
+    }
+    let engineer = capturer(&mut sim, &rules, "ENGINEER", "Russians", 10);
+    head_for(&mut sim, &rules, engineer, plant);
+
+    let _ = capture(&mut sim, &rules, engineer);
+
+    assert_ne!(
+        mission(&sim, engineer).1,
+        MissionId::from_known(MissionType::Hunt),
+        "VERA commander engineer must not be hijacked into native Hunt"
+    );
 }

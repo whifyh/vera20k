@@ -64,11 +64,7 @@ pub fn compute_movie_list_layout(screen_w: u32, screen_h: u32) -> MovieListLayou
     compute_list_layout(&MOVIE_LIST_PAGE, screen_w, screen_h)
 }
 
-pub(crate) fn compute_list_layout(
-    page: &MenuPageSpec,
-    screen_w: u32,
-    screen_h: u32,
-) -> MovieListLayout {
+pub fn compute_list_layout(page: &MenuPageSpec, screen_w: u32, screen_h: u32) -> MovieListLayout {
     MovieListLayout {
         page: menu_page::compute_layout(page, screen_w, screen_h),
         list: dlu_rect(80, 79, 266, 187),
@@ -84,7 +80,7 @@ pub fn compute_wide_movie_list_layout(screen_w: u32, screen_h: u32) -> Option<Mo
     compute_wide_list_layout(&MOVIE_LIST_PAGE, screen_w, screen_h)
 }
 
-pub(crate) fn compute_wide_list_layout(
+pub fn compute_wide_list_layout(
     spec: &MenuPageSpec,
     screen_w: u32,
     screen_h: u32,
@@ -116,7 +112,7 @@ pub fn movie_list_nodes() -> NodeSpec {
     list_nodes(&MOVIE_LIST_PAGE, MOVIE_LIST_PROMPT_KEY)
 }
 
-pub(crate) fn list_nodes(page: &MenuPageSpec, prompt: &str) -> NodeSpec {
+pub fn list_nodes(page: &MenuPageSpec, prompt: &str) -> NodeSpec {
     let centred = Value::Int(ShellAlign::H_CENTER.0.into());
     page.nodes().child(
         NodeSpec::new(NodeKind::Text)
@@ -131,7 +127,8 @@ pub(crate) fn list_nodes(page: &MenuPageSpec, prompt: &str) -> NodeSpec {
 /// the page paints itself, `selected` and `top`. The node holds the selection from then
 /// on: the subclass's LB_SETCURSEL handler (`0x0061A534..0x0061A5F5`) always
 /// returns 0, so the proc's fallback `LB_SETCURSEL(0)` never runs and a
-/// fresh process opens with nothing selected.
+/// fresh process opens with nothing selected. The wheel moves it the rows
+/// the host asks ([`wheel_family_list`]).
 pub fn build_family_list(
     gui: &mut Gui,
     parent: NodeId,
@@ -143,8 +140,20 @@ pub fn build_family_list(
     let node = gui.create(NodeKind::List, Some(parent)).ok()?;
     gui.set(node, Prop::Rect, Value::Rect(list_box_rect(rect)))
         .ok()?;
+    gui.set(node, Prop::WheelStep, Value::Int(1)).ok()?;
     set_family_list(gui, node, rows, selected, top);
     Some(node)
+}
+
+/// The wheel on a family page's list `node` wherever the pointer is:
+/// [`crate::ui::shell::page::wheel_rows`] rows, never a pick (gamemd's list
+/// has no wheel case, `0x00618D40`; VERA's shell lists take it). Whether it
+/// scrolled.
+pub fn wheel_family_list(gui: &mut Gui, node: NodeId, lines: f32, now: u64) -> bool {
+    let rows = crate::ui::shell::page::wheel_rows(lines);
+    let scrolled = gui.wheel_list(node, rows, now);
+    gui.drain_events();
+    scrolled
 }
 
 /// The host's own change of the list's rows, selection and top.
@@ -398,6 +407,33 @@ mod tests {
                 UiEvent::ListSelected { row, .. } => Some(row),
                 _ => None,
             })
+    }
+
+    /// The movie and Replays lists: the wheel moves three rows a notch (not
+    /// three of the list's default step of three), any movement at least
+    /// one, within the rows, and never picks one.
+    #[test]
+    fn the_wheel_moves_a_family_list_three_rows_a_notch_within_its_rows() {
+        let mut gui = Gui::new(8);
+        let root = gui.create(NodeKind::Dialog, None).unwrap();
+        let rect = compute_movie_list_layout(800, 600).list;
+        let node = build_family_list(&mut gui, root, rect, 40, None, 0).unwrap();
+        gui.push_dialog(root, DialogKind::Page).unwrap();
+        let top = |gui: &Gui| gui.list_view(node).unwrap().top;
+        assert!(wheel_family_list(&mut gui, node, -1.0, 0));
+        assert_eq!(top(&gui), 3);
+        assert!(
+            wheel_family_list(&mut gui, node, -0.1, 0),
+            "a trackpad fraction moves a row"
+        );
+        assert_eq!(top(&gui), 4);
+        assert!(wheel_family_list(&mut gui, node, 1.0, 0));
+        assert_eq!(top(&gui), 1);
+        assert!(wheel_family_list(&mut gui, node, -100.0, 0));
+        let end = top(&gui);
+        assert!(end > 4 && end < 40, "kept to the rows");
+        assert!(!wheel_family_list(&mut gui, node, -1.0, 0), "at the end");
+        assert_eq!(gui.list_view(node).unwrap().selected, None);
     }
 
     #[test]

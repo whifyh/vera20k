@@ -79,7 +79,7 @@ pub(crate) fn piggyback_end_admitted(entity: &GameEntity) -> bool {
     drive_end_admitted(entity)
         || teleport_end_admitted(entity)
         || jumpjet_end_admitted(entity)
-        || (!entity.lift.swap_active()
+        || (!entity.lift().swap_active()
             && entity
                 .locomotor
                 .as_ref()
@@ -96,7 +96,7 @@ fn jumpjet_end_admitted(entity: &GameEntity) -> bool {
             && locomotor
                 .jumpjet_runtime()
                 .is_some_and(|runtime| !runtime.moving())
-    }) && (!entity.lift.swap_active() || entity.lift.may_end())
+    }) && (!entity.lift().swap_active() || entity.lift().may_end())
 }
 
 /// `TeleportLocomotionClass::Is_Ok_To_End @ 0x00719F30`: not moving (its
@@ -110,7 +110,7 @@ fn teleport_end_admitted(entity: &GameEntity) -> bool {
             && locomotor
                 .teleport_runtime()
                 .is_some_and(|runtime| !runtime.is_moving() && runtime.chrono().is_none())
-    }) && !entity.lift.swap_active()
+    }) && !entity.lift().swap_active()
 }
 
 /// `DriveLocomotionClass::Is_Ok_To_End @ 0x004AF970` tests IsMoving, the
@@ -128,7 +128,7 @@ fn drive_end_admitted(entity: &GameEntity) -> bool {
             && locomotor.piggyback().is_some()
             && locomotor.drive_end_permitted()
     }) && super::motion_query::is_moving(entity) != Some(true)
-        && !entity.lift.swap_active()
+        && !entity.lift().swap_active()
 }
 
 /// What one END did.
@@ -159,7 +159,10 @@ fn end_piggyback(entity: &mut GameEntity) -> PiggybackEnd {
             lift_ended: false,
         };
     };
-    let lift_ended = kind == LocomotorKind::Jumpjet && entity.lift.end();
+    // An object whose lift has no storage of its own holds neither latch, so
+    // there is nothing to end and the answer is false.
+    let lift_ended = kind == LocomotorKind::Jumpjet
+        && entity.lift_if_stored_mut().is_some_and(|lift| lift.end());
     if matches!(kind, LocomotorKind::Jumpjet | LocomotorKind::Teleport) {
         entity.seldom.drop_credit.forget();
     }
@@ -187,6 +190,7 @@ fn end_piggyback(entity: &mut GameEntity) -> PiggybackEnd {
 pub(crate) fn try_end_piggyback(
     occupancy: &OccupancyGrid,
     entities: &mut EntityStore,
+    miners: &crate::sim::miner::MinerStore,
     interner: &StringInterner,
     houses: &Houses,
     terrain: Option<&ResolvedTerrainGrid>,
@@ -198,6 +202,7 @@ pub(crate) fn try_end_piggyback(
         && end_admitted_piggyback(
             occupancy,
             entities,
+            miners,
             interner,
             houses,
             terrain,
@@ -216,6 +221,7 @@ pub(crate) fn try_end_piggyback(
 pub(crate) fn end_admitted_piggyback(
     occupancy: &OccupancyGrid,
     entities: &mut EntityStore,
+    miners: &crate::sim::miner::MinerStore,
     interner: &StringInterner,
     houses: &Houses,
     terrain: Option<&ResolvedTerrainGrid>,
@@ -241,6 +247,7 @@ pub(crate) fn end_admitted_piggyback(
             let _ = mission_queue_exact(
                 occupancy,
                 entities,
+                miners,
                 interner,
                 houses,
                 terrain,
@@ -407,8 +414,11 @@ pub(crate) fn locomotor_occupation_cleared(
 
 /// Techno70C5B0/70C5C0 expose the represented warp bytes to Walk/Fly: the
 /// teleport's warp-out and warp-in and a Temporal warp.
-pub(crate) fn owner_is_warping(entity: &GameEntity) -> bool {
-    entity.is_warping_in() || entity.is_warped_out()
+pub(crate) fn owner_is_warping(
+    entity: &GameEntity,
+    status: crate::sim::entity_store::HotStatus,
+) -> bool {
+    entity.is_warping_in() || status.is_warped_out()
 }
 
 #[cfg(all(test, tests_sim_movement))]

@@ -3,44 +3,6 @@
 
 use super::*;
 
-impl Simulation {
-    /// `Assign_Mission_Target @ 0x006E9050`: a changed mission target
-    /// releases the members that aimed or moved at the old one (Guard, then
-    /// their destination and target cleared); the move target follows the
-    /// mission target unless it had moved off it; a cell target off the
-    /// playfield (`0x00578540`) sets leaving-map and clears every member's
-    /// destination, one on it clears leaving-map.
-    /// Sim-scale deviation (notes wait for the world caller): the members'
-    /// setters apply in member order when the world caller's call returns,
-    /// after the team's own writes; each later member's preflight answers
-    /// before the earlier members' setters ran.
-    pub(crate) fn team_assign_mission_target(
-        &mut self,
-        team_id: u64,
-        target: Option<TeamTarget>,
-        rules: &RuleSet,
-    ) {
-        team_assign_mission_target(
-            self.playfield_bounds(),
-            &self.substrate.occupancy,
-            &mut self.substrate.entities,
-            &mut self.substrate.call_follow_ups,
-            &self.substrate.voxel_anims,
-            &self.interner,
-            &self.terrain_objects,
-            &self.session,
-            &self.house_alliances,
-            &mut self.team_script_vm,
-            &self.houses,
-            self.map.resolved_terrain.as_ref(),
-            self.map.overlay_grid.as_ref(),
-            team_id,
-            target,
-            rules,
-        )
-    }
-}
-
 /// `Assign_Mission_Target @ 0x006E9050`: a changed mission target
 /// releases the members that aimed or moved at the old one (Guard, then
 /// their destination and target cleared); the move target follows the
@@ -51,10 +13,11 @@ impl Simulation {
 /// setters apply in member order when the world caller's call returns,
 /// after the team's own writes; each later member's preflight answers
 /// before the earlier members' setters ran.
-pub(crate) fn team_assign_mission_target(
+pub fn team_assign_mission_target(
     playfield_bounds_owner: Option<PlayfieldBounds>,
     occupancy: &OccupancyGrid,
     entities: &mut EntityStore,
+    miners: &crate::sim::miner::MinerStore,
     call_follow_ups: &mut CallFollowUps,
     voxel_anims: &VoxelAnimStore,
     interner: &StringInterner,
@@ -73,21 +36,29 @@ pub(crate) fn team_assign_mission_target(
         return;
     };
     let old = team.mission_target;
-    // The walk reads a copy: a member's join or move can change the list.
-    let members = teams.copy_members(team_id);
+    // A non-cell reassignment to the exact target already held as both mission
+    // target and focus changes neither member orders nor team state.
+    if !matches!(target, Some(TeamTarget::Cell { .. })) && old == target && team.focus == target {
+        return;
+    }
+    let release_old = old.filter(|old| {
+        !target.is_some_and(|new| {
+            NavTargetRef::from(old.target_kind())
+                .same_pointer(new.target_kind().into(), resolved_terrain)
+        })
+    });
+    let mut members = if release_old.is_some() {
+        Some(teams.copy_members(team_id))
+    } else {
+        None
+    };
     'walk: {
-        if let Some(old) = old
-            && !target.is_some_and(|new| {
-                NavTargetRef::from(old.target_kind())
-                    .same_pointer(new.target_kind().into(), resolved_terrain)
-            })
-        {
-            for &member in &members {
+        if let (Some(old), Some(members_slice)) = (release_old, members.as_deref()) {
+            for &member in members_slice {
                 let Some(entity) = entities.get(member) else {
                     continue;
                 };
-                //6E907B/6E9080 compare the retained allocation, not XYZ.
-                let aimed = entity.attack_target.target().is_some_and(|attack| {
+                let aimed = entities.attack_target_of(member).is_some_and(|attack| {
                     NavTargetRef::from(attack)
                         .same_pointer(old.target_kind().into(), resolved_terrain)
                 });
@@ -98,6 +69,7 @@ pub(crate) fn team_assign_mission_target(
                     team_member_queue_mission(
                         occupancy,
                         &mut *entities,
+                        miners,
                         interner,
                         houses,
                         resolved_terrain,
@@ -146,7 +118,6 @@ pub(crate) fn team_assign_mission_target(
         let Some(team) = teams.teams.get_mut(&team_id) else {
             break 'walk;
         };
-        //6E90D3 reloads the old pointer after the member setters return.
         if team.focus.is_none()
             || team
                 .focus
@@ -160,8 +131,6 @@ pub(crate) fn team_assign_mission_target(
         }
         team.mission_target = target;
         if let Some(cell @ TeamTarget::Cell { x, y }) = target {
-            //6E90FD -> Map578540 reads the retained Cell, even when the
-            //new/old pointers matched. It does not restamp Map's Dummy.
             let in_playfield = resolved_terrain.map_or_else(
                 || {
                     crate::sim::cell_rect::cell_is_in_playfield_height_aware(
@@ -182,8 +151,14 @@ pub(crate) fn team_assign_mission_target(
                 },
             );
             team.leaving_map = !in_playfield;
+            // On the playfield the byte stays clear until an infantry
+            // member's next turn there sets it again. No member is woken for
+            // that: a pure post-movement plan carries the write
+            // (`parallel_fire::PostTurnPlan::PureInfantry`), and a sleeping
+            // infantryman's counted visit makes it (`world::idle_sleep`).
             if !in_playfield {
-                for &member in &members {
+                let members_slice = members.get_or_insert_with(|| teams.copy_members(team_id));
+                for &member in members_slice.iter() {
                     team_member_set_destination(
                         &*entities,
                         &mut *call_follow_ups,
@@ -200,17 +175,12 @@ pub(crate) fn team_assign_mission_target(
                         rules,
                     );
                 }
-            } else {
-                // Every visit of an infantry member in the playfield sets the
-                // byte again (`InfantryClass::AI @ 0x0051BE3E`); a sleeping
-                // one must take that visit (`world::idle_sleep`).
-                for &member in &members {
-                    entities.wake(member);
-                }
             }
         }
     }
-    teams.restore_member_ids(members);
+    if let Some(members) = members {
+        teams.restore_member_ids(members);
+    }
 }
 
 /// FireAt's FireOnce team branch (`0x006FF905..0x006FF91C`): release
@@ -223,6 +193,7 @@ pub(crate) fn team_fire_once_complete(
     playfield_bounds: Option<PlayfieldBounds>,
     occupancy: &OccupancyGrid,
     entities: &mut EntityStore,
+    miners: &crate::sim::miner::MinerStore,
     call_follow_ups: &mut CallFollowUps,
     voxel_anims: &VoxelAnimStore,
     interner: &StringInterner,
@@ -243,6 +214,7 @@ pub(crate) fn team_fire_once_complete(
         playfield_bounds,
         occupancy,
         entities,
+        miners,
         call_follow_ups,
         voxel_anims,
         interner,
@@ -280,6 +252,7 @@ pub(crate) fn team_scan_limit(
     playfield_bounds: Option<PlayfieldBounds>,
     occupancy: &OccupancyGrid,
     entities: &mut EntityStore,
+    miners: &crate::sim::miner::MinerStore,
     call_follow_ups: &mut CallFollowUps,
     voxel_anims: &VoxelAnimStore,
     interner: &StringInterner,
@@ -297,6 +270,7 @@ pub(crate) fn team_scan_limit(
         playfield_bounds,
         occupancy,
         entities,
+        miners,
         call_follow_ups,
         voxel_anims,
         interner,
@@ -311,12 +285,8 @@ pub(crate) fn team_scan_limit(
         None,
         rules,
     );
-    let members: Vec<u64> = teams
-        .teams
-        .get(&team_id)
-        .map(|team| team.members().collect())
-        .unwrap_or_default();
-    for member in members {
+    let members = teams.copy_members(team_id);
+    for &member in &members {
         team_member_clear_target(
             &*entities,
             &mut *call_follow_ups,
@@ -331,11 +301,7 @@ pub(crate) fn team_scan_limit(
             member,
             rules,
         );
-        if let Some(entity) = entities.get_mut(member) {
-            entity
-                .seldom
-                .foot_retarget_after_stop
-                .mark_stopped_cannot_fire();
-        }
+        crate::sim::teams::team_member_stopped_cannot_fire(entities, member);
     }
+    teams.restore_member_ids(members);
 }

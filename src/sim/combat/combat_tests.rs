@@ -56,8 +56,8 @@ mod voice_feedback_tests;
 /// ascending fixture ID order. Acquisition no longer synthesizes these lists.
 fn mark_fixture_entities(store: &mut EntityStore) -> OccupancyGrid {
     let mut sim = crate::sim::world::Simulation::new();
-    *sim.interner = test_interner();
-    *sim.substrate.entities = std::mem::take(store);
+    sim.interner = test_interner();
+    sim.substrate.entities = std::mem::take(store);
     let ids: Vec<_> = sim
         .substrate
         .entities
@@ -67,8 +67,8 @@ fn mark_fixture_entities(store: &mut EntityStore) -> OccupancyGrid {
     for id in ids {
         sim.add_entity_occupancy(id);
     }
-    *store = sim.substrate.entities.into_inner();
-    sim.substrate.occupancy.into_inner()
+    *store = sim.substrate.entities;
+    sim.substrate.occupancy
 }
 
 /// Build a minimal RuleSet for combat testing.
@@ -152,10 +152,10 @@ fn infantry_fire_frame_rules_with(patch: &str) -> RuleSet {
 fn align_attackers_to_targets(store: &mut EntityStore) {
     for id in store.keys_sorted() {
         let desired = {
-            let Some(entity) = store.get(id) else {
+            let Some((slot, entity)) = store.get_in_hot_slot(id) else {
                 continue;
             };
-            let Some(attack) = entity.attack_target.target() else {
+            let Some(attack) = store.attack_target_at(slot).target() else {
                 continue;
             };
             // Author this phase fixture's guaranteed Techno/Cell aim through
@@ -181,8 +181,8 @@ fn align_attackers_to_targets(store: &mut EntityStore) {
                 sub_y,
             )
         };
-        if let Some(entity) = store.get_mut(id) {
-            entity.body_facing.snap(desired & 0xFF00, 0);
+        if let Some((entity, body_facing)) = store.get_mut_with_body_facing(id) {
+            body_facing.snap(desired & 0xFF00, 0);
             if let Some(ref mut barrel) = entity.barrel_facing {
                 barrel.snap(desired, 0);
             }
@@ -190,11 +190,69 @@ fn align_attackers_to_targets(store: &mut EntityStore) {
     }
 }
 
-fn make_entity(id: u64, type_ref: &str, rx: u16, ry: u16, hp: i32) -> GameEntity {
-    let mut e = GameEntity::test_default(id, type_ref, "Test", rx, ry);
-    e.health = Health::new(hp);
-    e.lifecycle.set_in_limbo_for_test(false);
-    e
+/// Test-only pair of a [`GameEntity`] and its [`HotRow`] so fixtures can
+/// configure both cold entity fields (via [`std::ops::DerefMut`]) and hot SoA
+/// columns (`health`, `mission`) before calling [`insert_live`] or [`insert_marked`].
+pub(super) struct TestEntity {
+    pub(super) entity: GameEntity,
+    pub(super) hot: crate::sim::entity_store::HotRow,
+}
+
+impl TestEntity {
+    pub(super) fn into_pair(self) -> (GameEntity, crate::sim::entity_store::HotRow) {
+        (self.entity, self.hot)
+    }
+}
+
+impl std::ops::Deref for TestEntity {
+    type Target = GameEntity;
+
+    fn deref(&self) -> &GameEntity {
+        &self.entity
+    }
+}
+
+impl std::ops::DerefMut for TestEntity {
+    fn deref_mut(&mut self) -> &mut GameEntity {
+        &mut self.entity
+    }
+}
+
+impl From<GameEntity> for TestEntity {
+    fn from(entity: GameEntity) -> Self {
+        Self {
+            entity,
+            hot: crate::sim::entity_store::HotRow::constructed(0, 100),
+        }
+    }
+}
+
+fn insert_live(store: &mut EntityStore, entity: impl Into<TestEntity>) -> u64 {
+    let pair = entity.into();
+    let id = store.insert_pair((pair.entity, pair.hot));
+    store
+        .status_mut_for_test(id)
+        .unwrap()
+        .lifecycle_mut_for_test()
+        .set_in_limbo_for_test(false);
+    id
+}
+
+fn insert_marked(store: &mut EntityStore, entity: impl Into<TestEntity>) -> u64 {
+    let id = insert_live(store, entity);
+    store
+        .status_mut_for_test(id)
+        .unwrap()
+        .lifecycle_mut_for_test()
+        .set_cell_marked_for_test(true);
+    id
+}
+
+fn make_entity(id: u64, type_ref: &str, rx: u16, ry: u16, hp: i32) -> TestEntity {
+    TestEntity {
+        entity: GameEntity::test_default(id, type_ref, "Test", rx, ry),
+        hot: crate::sim::entity_store::HotRow::constructed(0, hp),
+    }
 }
 
 fn make_entity_owned(
@@ -204,15 +262,15 @@ fn make_entity_owned(
     ry: u16,
     hp: i32,
     owner: &str,
-) -> GameEntity {
-    let mut e = GameEntity::test_default(id, type_ref, owner, rx, ry);
-    e.health = Health::new(hp);
-    e.lifecycle.set_in_limbo_for_test(false);
-    e
+) -> TestEntity {
+    TestEntity {
+        entity: GameEntity::test_default(id, type_ref, owner, rx, ry),
+        hot: crate::sim::entity_store::HotRow::constructed(0, hp),
+    }
 }
 
 /// [`make_entity`] carrying `owner` and `type_ref` from the test's own
-/// interner, marked into the cell lists.
+/// interner, to be inserted via [`insert_marked`].
 fn marked_entity(
     id: u64,
     type_name: &str,
@@ -221,11 +279,10 @@ fn marked_entity(
     hp: i32,
     owner: InternedId,
     type_ref: InternedId,
-) -> GameEntity {
+) -> TestEntity {
     let mut entity = make_entity(id, type_name, rx, ry, hp);
     entity.set_owner_for_test(owner);
     entity.set_type_ref_for_test(type_ref);
-    entity.lifecycle.set_cell_marked_for_test(true);
     entity
 }
 
@@ -392,10 +449,14 @@ fn commit_hits(
     );
 }
 
-/// Put `entity` on `current` with `suspended` behind it; its queue, handler
+/// Put `mission` on `current` with `suspended` behind it; its queue, handler
 /// state and dispatch timer at rest.
-fn set_mission(entity: &mut GameEntity, current: MissionType, suspended: MissionId) {
-    entity.mission.apply_test_fixture(MissionTestFixture {
+fn set_mission(
+    mission: &mut crate::sim::mission::MissionCom,
+    current: MissionType,
+    suspended: MissionId,
+) {
+    mission.apply_test_fixture(MissionTestFixture {
         current: MissionId::from_known(current),
         suspended,
         queued: MissionId::NONE,
@@ -422,7 +483,7 @@ fn register_computer_houses(houses: &mut crate::sim::houses::Houses, owners: &[I
     }
 }
 
-fn make_infantry_entity(id: u64, type_ref: &str, rx: u16, ry: u16, hp: i32) -> GameEntity {
+fn make_infantry_entity(id: u64, type_ref: &str, rx: u16, ry: u16, hp: i32) -> TestEntity {
     let mut e = make_entity(id, type_ref, rx, ry, hp);
     e.set_category_for_test(EntityCategory::Infantry);
     e.mission_leaf =
@@ -439,12 +500,11 @@ fn make_structure_entity(
     rx: u16,
     ry: u16,
     current: i32,
-    max: i32,
-) -> GameEntity {
-    let mut entity = make_entity(id, type_ref, rx, ry, max);
+    _max: i32,
+) -> TestEntity {
+    let mut entity = make_entity(id, type_ref, rx, ry, current);
     entity.set_category_for_test(EntityCategory::Structure);
     entity.set_is_voxel_for_test(false);
-    entity.health = Health::new(current);
     entity
 }
 
@@ -489,7 +549,7 @@ fn run_combat_death_handoff(
 
 /// A receiver-only visit does not advance the AI's absolute Stage clock.
 fn set_infantry_stage(store: &mut EntityStore, id: u64, stage: i32) {
-    store.get_mut(id).unwrap().set_native_stage_value(stage);
+    store.set_native_stage_value(id, stage);
 }
 
 use crate::rules::overlay_types::OverlayTypeRegistry;
@@ -530,7 +590,6 @@ fn flat_level_zero_terrain(
         }
     })
 }
-
 
 /// NPatch #2968 (NPExt bug-fix changelog item 65): damage landing exactly on
 /// `strength >> 1` classifies as the yellow crossing, so the global
@@ -583,17 +642,20 @@ fn npatch_building_hit_landing_exactly_on_yellow_plays_the_damage_cue() {
     };
     let hit = |damage: i32| -> (Vec<SimSoundEvent>, i32) {
         let mut entities = EntityStore::new();
-        let mut attacker = GameEntity::test_default(1, "MTNK", "Americans", 10, 10);
-        attacker.lifecycle.set_in_limbo_for_test(false);
-        attacker.set_in_playfield(true);
-        entities.insert(attacker);
+        let attacker = GameEntity::test_default(1, "MTNK", "Americans", 10, 10);
+        insert_live(&mut entities, attacker);
+        entities
+            .status_mut_for_test(1)
+            .unwrap()
+            .set_in_playfield_for_test(true);
         let mut victim = GameEntity::test_default(2, "GAPOWR", "Soviet", 4, 7);
         victim.set_category_for_test(EntityCategory::Structure);
-        victim.health = Health::new(100);
         victim.position.put_location(coordinate);
-        victim.lifecycle.set_in_limbo_for_test(false);
-        victim.set_in_playfield(true);
-        entities.insert(victim);
+        insert_live(&mut entities, victim);
+        entities
+            .status_mut_for_test(2)
+            .unwrap()
+            .set_in_playfield_for_test(true);
 
         let mut interner = test_interner();
         let allies = interner.intern("Americans");
@@ -639,7 +701,7 @@ fn npatch_building_hit_landing_exactly_on_yellow_plays_the_damage_cue() {
             &mut hooks,
             &mut sound_sink,
         );
-        let hp = entities.get(2).map_or(0, |victim| victim.health.current());
+        let hp = entities.health(2).map_or(0, Health::current);
         (collected, hp)
     };
 
@@ -652,4 +714,146 @@ fn npatch_building_hit_landing_exactly_on_yellow_plays_the_damage_cue() {
     let (sounds, hp) = hit(49);
     assert_eq!(hp, 51);
     assert!(cues(&sounds).is_empty());
+}
+
+#[test]
+fn phobos_combat_light_chance_draws_one_main_random_double_per_warhead_flash() {
+    let rules = RuleSet::from_ini(&IniFile::from_str(
+        "[General]\nPhobos=yes\n[Warheads]\n0=ALWAYS\n1=NEVER\n2=HALF\n\
+         [ALWAYS]\nVerses=100%,100%,100%,100%,100%,100%,100%,100%,100%,100%,100%\n\
+         [NEVER]\nCombatLightChance=0\n\
+         Verses=100%,100%,100%,100%,100%,100%,100%,100%,100%,100%,100%\n\
+         [HALF]\nCombatLightChance=0.5\n\
+         Verses=100%,100%,100%,100%,100%,100%,100%,100%,100%,100%,100%\n",
+    ))
+    .unwrap();
+    assert!(rules.phobos());
+    let always = rules.warhead("ALWAYS").unwrap();
+    let never = rules.warhead("NEVER").unwrap();
+    let half = rules.warhead("HALF").unwrap();
+    let mut rng = SimRng::new(0);
+
+    // A null warhead does not draw; a warhead draws even at the default 1.0.
+    let before = rng.native_state_hex();
+    assert!(CombatLightRequest::phobos_flash_chance_passes(
+        true, None, &mut rng
+    ));
+    assert_eq!(rng.native_state_hex(), before, "null warhead draw");
+    assert!(CombatLightRequest::phobos_flash_chance_passes(
+        false,
+        Some(always),
+        &mut rng,
+    ));
+    assert_eq!(rng.native_state_hex(), before, "Phobos off draw");
+    assert!(CombatLightRequest::phobos_flash_chance_passes(
+        true,
+        Some(always),
+        &mut rng,
+    ));
+    assert_ne!(rng.native_state_hex(), before, "default chance 1.0 draws");
+
+    let after_always = rng.native_state_hex();
+    assert!(!CombatLightRequest::phobos_flash_chance_passes(
+        true,
+        Some(never),
+        &mut rng,
+    ));
+    assert_ne!(rng.native_state_hex(), after_always, "chance 0 still draws");
+
+    let mut expected = SimRng::new(0);
+    let mut rng = SimRng::new(0);
+    let mut seen = [false; 2];
+    for _ in 0..32 {
+        let roll = expected.random_double();
+        let should_pass = !(0.5_f64 < roll);
+        assert_eq!(
+            CombatLightRequest::phobos_flash_chance_passes(true, Some(half), &mut rng),
+            should_pass
+        );
+        seen[usize::from(should_pass)] = true;
+    }
+    assert_eq!(seen, [true, true], "chance 0.5 yields both outcomes");
+    assert_eq!(rng.native_state_hex(), expected.native_state_hex());
+}
+
+#[test]
+fn hunter_seeker_light_chance_draws_after_damage_follow_ups() {
+    use crate::sim::combat::TargetKind;
+    use crate::sim::world::{DamageNote, Simulation};
+
+    let rules_for = |chance: &str| {
+        RuleSet::from_ini(&IniFile::from_str(&format!(
+            "[General]\nPhobos=yes\n\
+             [CombatDamage]\nC4Warhead=HSWH\n\
+             [AircraftTypes]\n0=TEST\n[VehicleTypes]\n0=PREY\n\
+             [TEST]\nHunterSeeker=yes\nStrength=100\nSpeed=10\nPrimary=HSW\n\
+             DieSound=TESTDIE\n\
+             Locomotor={{4A582746-9839-11D1-B709-00A024DDAFD1}}\n\
+             [PREY]\nStrength=100\nSpeed=4\nDieSound=TESTDIE\n\
+             [HSW]\nDamage=200\nROF=20\nRange=5\nWarhead=HSWH\n\
+             [HSWH]\nCombatLightChance={chance}\n\
+             Verses=100%,100%,100%,100%,100%,100%,100%,100%,100%,100%,100%\n"
+        )))
+        .unwrap()
+    };
+    let seed = 0x1234_5678;
+    let fixture = |rules: &RuleSet| {
+        let mut sim = Simulation::new();
+        let hunter = sim.spawn_object("TEST", "A", 10, 10, 0, rules).unwrap();
+        let prey = sim.spawn_object("PREY", "B", 20, 10, 0, rules).unwrap();
+        let (_, target) = sim
+            .substrate
+            .entities
+            .get_mut_with_attack_target(hunter)
+            .unwrap();
+        target.set_for_test(Some(TargetKind::Entity(prey)));
+        sim.main_rng = SimRng::new(seed);
+        sim.interner.intern("HSWH");
+        (sim, hunter, prey)
+    };
+
+    for (chance, emits) in [("1.0", true), ("0", false)] {
+        let rules = rules_for(chance);
+        assert!(rules.phobos(), "Phobos=yes opens the switch");
+        let (mut sim, hunter, _) = fixture(&rules);
+        crate::sim::hunter_seeker::ares_hunter_seeker_detonate(
+            &sim.substrate.entities,
+            &mut sim.substrate.call_follow_ups,
+            &mut sim.interner,
+            sim.map.resolved_terrain.as_ref(),
+            hunter,
+            &rules,
+        );
+        sim.apply_call_follow_ups_for_test(&rules);
+        assert_eq!(
+            sim.combat_light_requests.len(),
+            usize::from(emits),
+            "chance {chance} emit result after the damage notes"
+        );
+        let combined = sim.main_rng.native_state_hex();
+
+        let (mut control, hunter, prey) = fixture(&rules);
+        let warhead = control.interner.intern("HSWH");
+        let flags = ReceiverCallFlags {
+            ignore_defenses: true,
+            arg6: true,
+        };
+        for (victim, attacker) in [(prey, hunter), (hunter, RAD_NO_ATTACKER)] {
+            control
+                .substrate
+                .call_follow_ups
+                .damage(DamageNote::Object(EntityDamageEvent::direct_receiver(
+                    victim, 200, 0, attacker, None, warhead, flags,
+                )));
+        }
+        control.apply_call_follow_ups_for_test(&rules);
+        assert!(control.combat_light_requests.is_empty());
+        let mut expected = control.main_rng.clone();
+        expected.random_double();
+        assert_eq!(
+            combined,
+            expected.native_state_hex(),
+            "the chance {chance} flash draw follows the queued damage commits"
+        );
+    }
 }

@@ -24,7 +24,7 @@ REPOSITORY = "YuriPlanet/vera20k"
 WORKFLOW = ".github/workflows/windows-signing-check.yml"
 PAYLOAD_ARTIFACT = "windows-signing-payload-unsigned"
 PACKAGE_FILES = {
-    "vera20k.exe", "config.toml.example", "README.txt", "LICENSE-GPL",
+    "vera20k.exe", "VERA.INI.example", "README.txt", "LICENSE-GPL",
     "THIRD_PARTY_LICENSES.html", "dxcompiler.dll", "LICENSE-DXC.txt",
 }
 SIGNED_FILES = {"vera20k.exe", "uninstaller.exe"}
@@ -32,6 +32,7 @@ LANGUAGES = "languages"
 PACKAGE_RESOURCES = {
     "Maps": {"Arctic_Circle_16_Ice_Passages.map"},
     "Terrain": {"vera_ice.mix", "vera_ice_tiles.ini"},
+    "Copilots": {"autoplay_copilot.wasm"},
 }
 PACKAGE_FOLDERS = {LANGUAGES, *PACKAGE_RESOURCES}
 LANGUAGE_FILE = re.compile(

@@ -3,7 +3,7 @@
 //! Per-object retained animation state for terrain objects with `IsAnimated=yes`.
 //! Idle animations roll `AnimationProbability`; a hit starts the native timer.
 //! `SpawnsTiberium=yes` resets the animation and emits ore at its midpoint.
-//! Under the Phobos capability, `SpawnsTiberium.CellsPerAnim/Type/Range/
+//! With the per-game Phobos switch on, `SpawnsTiberium.CellsPerAnim/Type/Range/
 //! GrowthStage/Particle` replace that single emission; see
 //! [docs/en/phobos-ore-spawners.md](../../docs/en/phobos-ore-spawners.md).
 //!
@@ -38,7 +38,6 @@ use crate::sim::scenario_session::ScenarioSession;
 use crate::sim::terrain_fire::ares_spread_forest_fire;
 use crate::sim::terrain_object::TerrainObjectState;
 use crate::sim::terrain_object::TerrainObjectStore;
-#[cfg(feature = "phobos")]
 use crate::sim::tiberium::SpawnerSpread;
 use crate::sim::tiberium::spread_tiberium;
 use crate::sim::timer::CdTimer;
@@ -75,6 +74,14 @@ pub struct TerrainAnimationState {
     animation_probability: NativeF32Bits,
     animation_rate_ticks: i32,
     frame_count: i16,
+    /// Phobos `AnimationLength=`. `None` keeps the image-derived default:
+    /// `frame_count / (2 * (HasDamagedFrames + 1))`.
+    #[serde(default)]
+    animation_length: Option<i32>,
+    /// Phobos `HasDamagedFrames=`. It halves the default animation budget once
+    /// more; damaged-frame drawing remains a separate mechanism.
+    #[serde(default)]
+    has_damaged_frames: bool,
     current_frame: i32,
     rate: i32,
     timer: CdTimer,
@@ -93,11 +100,23 @@ impl TerrainAnimationState {
             animation_probability,
             animation_rate_ticks,
             frame_count: frame_count as i16,
+            animation_length: None,
+            has_damaged_frames: false,
             current_frame: 0,
             rate: 0,
             // Terrain constructor/reset71BB9E..71BBD1,71BC86..71BCA5.
             timer: CdTimer::started(binary_frame as i32, 0),
         }
+    }
+
+    pub(crate) fn with_phobos_fields(
+        mut self,
+        animation_length: Option<i32>,
+        has_damaged_frames: bool,
+    ) -> Self {
+        self.animation_length = animation_length;
+        self.has_damaged_frames = has_damaged_frames;
+        self
     }
 
     pub(crate) fn type_ref(&self) -> InternedId {
@@ -115,11 +134,15 @@ impl TerrainAnimationState {
 
     /// Terrain AI71C730, including the same-visit timer test after a hit.
     /// Stock resets Stage/rate/timer before its forced spread at midpoint11.
+    /// With Phobos on, `TerrainClass_AI_Animated @ 0x0071C84D` resets every
+    /// `IsAnimated` type at its `AnimationLength` (or the image-derived half /
+    /// quarter) and only a `SpawnsTiberium` type then spreads ore.
     fn tick(
         &mut self,
         binary_frame: u32,
         is_animated: bool,
         spawns_tiberium: bool,
+        phobos: bool,
         rng: &mut SimRng,
     ) -> bool {
         let now = binary_frame as i32;
@@ -136,18 +159,26 @@ impl TerrainAnimationState {
         }
         self.current_frame = self.current_frame.wrapping_add(1);
         self.timer.start(now, self.rate);
-        if is_animated && spawns_tiberium && self.current_frame == i32::from(self.frame_count) / 2 {
+        let animation_length = self.animation_length.unwrap_or_else(|| {
+            i32::from(self.frame_count) / (2 * (1 + i32::from(self.has_damaged_frames)))
+        });
+        let reset_at = if phobos {
+            animation_length
+        } else {
+            i32::from(self.frame_count) / 2
+        };
+        if is_animated && self.current_frame == reset_at && (phobos || spawns_tiberium) {
             self.current_frame = 0;
             self.rate = 0;
             self.timer.start(now, 0);
-            return true;
+            return spawns_tiberium;
         }
         false
     }
 
     #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn advance_for_test(&mut self, binary_frame: u32, rng: &mut SimRng) {
-        self.tick(binary_frame, true, true, rng);
+        self.tick(binary_frame, true, true, false, rng);
     }
 }
 
@@ -179,12 +210,91 @@ pub(crate) fn tick_terrain_object_ai(
     stable_id: u64,
     rules: &RuleSet,
     overlay_registry: Option<&OverlayTypeRegistry>,
-) -> Result<(), RuntimeOverlayError> {
+) -> Result<bool, RuntimeOverlayError> {
     let live = rules.ares_form()
         && terrain_objects
             .objects()
             .get(&stable_id)
             .is_some_and(|terrain| terrain.is_live());
+    // Ares 3.0 `TerrainClass_Update_ForestFire` (1004F530, hook 0x71C7C2)
+    // runs before Phobos's `0x71C812` and stock's `0x71C84D`: a burning tree
+    // keeps lighting its neighbours on every Logic frame, collapse included.
+    if live {
+        ares_spread_forest_fire(
+            object_placement_scope_depth,
+            &mut *substrate,
+            &mut *interner,
+            &mut *terrain_objects,
+            ore_growth_config,
+            &mut *ore_growth_state,
+            session,
+            &mut *rng,
+            &mut *native_unique_ids_slot,
+            &mut *lifecycle_test_events,
+            &mut *sounds,
+            &mut *projectiles,
+            &mut *waves,
+            &mut map.resolved_terrain,
+            &map.shared_cell_dummy,
+            &mut map.overlay_grid,
+            &mut map.smudge_grid,
+            &mut *dirty_cells,
+            &mut *alpha_shapes,
+            stable_id,
+            rules,
+        );
+    }
+    // Phobos `TerrainClass_AI_Crumbling` (0x71C812) replaces the animated
+    // branch entirely while IsCrumbling is set. Stage advances on native
+    // Start_To_Crumble's two-frame timer; the collapse ends at `Frames / 2`.
+    if terrain_objects
+        .objects()
+        .get(&stable_id)
+        .is_some_and(|terrain| terrain.is_crumbling())
+    {
+        let Some(type_ref) = terrain_objects
+            .objects()
+            .get(&stable_id)
+            .map(TerrainObjectState::type_ref)
+        else {
+            return Ok(false);
+        };
+        let now = session.binary_frame() as i32;
+        let advanced = terrain_objects.tick_crumbling(stable_id, now);
+        if !advanced {
+            return Ok(false);
+        }
+        let Some(ty) = rules.terrain_object_type_case_insensitive(interner.resolve(type_ref))
+        else {
+            return Ok(true);
+        };
+        let frames = i32::from(
+            rules
+                .terrain_spawner_frame_count(interner.resolve(type_ref))
+                .unwrap_or(0),
+        );
+        if frames <= 0 {
+            return Ok(true);
+        }
+        let damaged = i32::from(rules.phobos() && ty.has_damaged_frames());
+        let anim_length = ty
+            .animation_length()
+            .unwrap_or(frames / (2 * (damaged + 1)));
+        let value = terrain_objects
+            .objects()
+            .get(&stable_id)
+            .and_then(TerrainObjectState::crumbling_frame)
+            .unwrap_or(0);
+        let current_stage = if ty.is_animated {
+            value.wrapping_add(anim_length.wrapping_mul(damaged + 1))
+        } else {
+            value.wrapping_add(damaged)
+        };
+        // Phobos compares equality with `Frames / 2`; a stage that already
+        // passed it (explicit AnimationLength) must still finish rather than
+        // strand a zero-health object in Logic forever.
+        return Ok(current_stage.wrapping_add(1) >= frames / 2);
+    }
     tick_terrain_animation(
         playfield_bounds,
         playfield_size_height,
@@ -212,36 +322,7 @@ pub(crate) fn tick_terrain_object_ai(
         rules,
         overlay_registry,
     )?;
-    // Ares 3.0 TerrainClass_Update_ForestFire (1004F530, hook 0x71C7C2)
-    // follows the IsAnimated draw. VERA runs it after the whole stage step:
-    // the order differs only for an animated flammable non-spawner tree
-    // whose stage reaches its midpoint the same frame (none in retail).
-    if live {
-        ares_spread_forest_fire(
-            object_placement_scope_depth,
-            &mut *substrate,
-            &mut *interner,
-            &mut *terrain_objects,
-            ore_growth_config,
-            &mut *ore_growth_state,
-            session,
-            &mut *rng,
-            &mut *native_unique_ids_slot,
-            &mut *lifecycle_test_events,
-            &mut *sounds,
-            &mut *projectiles,
-            &mut *waves,
-            &mut map.resolved_terrain,
-            &map.shared_cell_dummy,
-            &mut map.overlay_grid,
-            &mut map.smudge_grid,
-            &mut *dirty_cells,
-            &mut *alpha_shapes,
-            stable_id,
-            rules,
-        );
-    }
-    Ok(())
+    Ok(false)
 }
 
 /// TerrainClass::AI71C730's IsAnimated draw, stage step and ore emission.
@@ -297,6 +378,10 @@ fn tick_terrain_animation(
         || terrain_objects.spawning_cells().contains(&cell),
         |ty| ty.spawns_tiberium,
     );
+    // Phobos `AnimationLength` and the damaged-frame quarter are per type and
+    // seeded into the retained animation state by
+    // [`seed_terrain_spawner_animation`]; the per-game switch picks the stock
+    // `Frames / 2` reset or the Phobos cycle.
     let fired = {
         let Some((spawner, _, _)) = terrain_objects.animation_with_indexes_mut(stable_id) else {
             return Ok(());
@@ -305,6 +390,7 @@ fn tick_terrain_animation(
             session.binary_frame(),
             is_animated,
             spawns_tiberium,
+            rules.phobos(),
             &mut *rng,
         )
     };
@@ -317,11 +403,13 @@ fn tick_terrain_animation(
     if map.overlay_grid.is_none() || map.resolved_terrain.is_none() {
         return Ok(());
     }
-    #[cfg(feature = "phobos")]
-    let ext = terrain_type.map(|ty| &ty.spawns_tiberium_ext);
+    let ext = if rules.phobos() {
+        terrain_type.map(|ty| &ty.spawns_tiberium_ext)
+    } else {
+        None
+    };
     // TerrainTypeExt::GetCellsPerAnim draws once after the native midpoint
     // reset. Single-valued/reversed ranges draw nothing, including zero attempts.
-    #[cfg(feature = "phobos")]
     let cells = ext.map_or(1, |ext| {
         let range = ext.cells_per_anim;
         if range.is_single() {
@@ -330,16 +418,11 @@ fn tick_terrain_animation(
             rng.next_range_i32_inclusive(range.low, range.high)
         }
     });
-    #[cfg(not(feature = "phobos"))]
-    let cells = 1;
-    #[cfg(feature = "phobos")]
     let spread_context = ext.map(|ext| SpawnerSpread {
         tiberium_type: ext.tiberium_type,
         range: ext.range,
         growth_stage: ext.growth_stage,
     });
-    #[cfg(not(feature = "phobos"))]
-    let spread_context = None;
     let mut placed_cells = Vec::new();
     let mut result = Ok(());
     for _ in 0..cells.max(0) {
@@ -402,7 +485,6 @@ fn tick_terrain_animation(
         );
     }
     result?;
-    #[cfg(feature = "phobos")]
     spawn_spawner_particle(
         &mut *substrate,
         &*interner,
@@ -426,8 +508,8 @@ fn tick_terrain_animation(
 /// for the named `ParticleTypeClass` on the Scenario's shared system. That
 /// system is the global at `0xA8ED78`, which `ScenarioSetup @ 0x00685040` fills
 /// with the literal GasCloudSys instance, so the ore spawner shares
-/// [`Simulation::spawn_gas_particle`]'s owner rather than a second one.
-#[cfg(feature = "phobos")]
+/// [`Simulation::spawn_gas_particle`]'s owner rather than a second one. The
+/// call is a no-op unless the per-game Phobos switch is on.
 fn spawn_spawner_particle(
     substrate: &mut crate::sim::world::ObjectSubstrate,
     interner: &StringInterner,
@@ -443,6 +525,9 @@ fn spawn_spawner_particle(
     rules: &crate::rules::ruleset::RuleSet,
     stable_id: u64,
 ) {
+    if !rules.phobos() {
+        return;
+    }
     let Some((type_ref, location)) = terrain_objects
         .objects()
         .get(&stable_id)
@@ -599,6 +684,14 @@ pub fn construct_terrain_objects_with_rules(
     sim.terrain_objects.configure_cell_grid(cell_grid);
     sim.terrain_objects.clear();
 
+    let (rules_phobos, tibtree_passable, terrain_passable) = {
+        let rules = rules.rules();
+        (
+            rules.phobos(),
+            rules.general.tibtree_is_passable,
+            rules.general.terrain_is_passable,
+        )
+    };
     let mut constructed = 0usize;
     for obj in terrain_objects {
         let Some((t, constructor)) = rules.find_or_allocate(&obj.name)? else {
@@ -628,6 +721,13 @@ pub fn construct_terrain_objects_with_rules(
             sim.map.resolved_terrain.as_ref(),
         )
         .with_native_unique_id(native_unique_id);
+        // Phobos `TerrainClass_SetOccupyBit_PassableTerrain` (0x71C110)
+        // skips the whole occupy-bit body, so neither the raw plane nor the
+        // projected cell value receives the type's terrain bits.
+        let mut terrain_state = terrain_state;
+        if rules_phobos && t.is_passable(tibtree_passable, terrain_passable) {
+            terrain_state.set_passable();
+        }
         // Query only a reached PlaceDown: the zero sentinel skips Unlimbo
         // entirely, even when its retained type has an unsupported list.
         let cells = if terrain_state.is_live() {
@@ -690,8 +790,11 @@ pub fn construct_terrain_objects_with_rules(
                     before.0,
                     before.1,
                     |id| {
+                        let Ok(id) = crate::rules::overlay_types::OverlayId::try_from(id) else {
+                            return false;
+                        };
                         overlay_registry
-                            .flags(id as u8)
+                            .flags(id)
                             .is_some_and(|flags| flags.tiberium)
                     },
                 );
@@ -720,6 +823,13 @@ pub fn construct_terrain_objects_with_rules(
                 .adjust_dummy_neighbors(sim.map.resolved_terrain.as_ref(), true);
         }
     }
+    let overlay_registry = match mode {
+        TerrainConstructionMode::Authored(registry) => registry,
+        TerrainConstructionMode::Compatibility | TerrainConstructionMode::Generated => {
+            rules.rules().overlay_registry()
+        }
+    };
+    crate::sim::veinhole::construct_monsters(sim, rules.rules(), overlay_registry, snow_theater);
     Ok(constructed)
 }
 
@@ -752,9 +862,10 @@ pub fn seed_terrain_spawner_animation(
         let Some(t) = rules.terrain_object_type_case_insensitive(name) else {
             continue;
         };
-        if !t.is_animated {
+        if !t.is_animated || (!t.spawns_tiberium && !rules.phobos()) {
             continue;
         }
+        let phobos = rules.phobos();
         let frame_count = rules.terrain_spawner_frame_count(name).unwrap_or(0);
         terrain_objects.seed_animation(
             stable_id,
@@ -764,6 +875,12 @@ pub fn seed_terrain_spawner_animation(
                 t.animation_rate,
                 frame_count,
                 session.binary_frame(),
+            )
+            .with_phobos_fields(
+                phobos
+                    .then_some(t.phobos_terrain_ext.animation_length)
+                    .flatten(),
+                phobos && t.phobos_terrain_ext.has_damaged_frames,
             ),
         );
         seeded += 1;
@@ -817,6 +934,39 @@ mod tests {
                 "{input}"
             );
         }
+    }
+
+    #[test]
+    fn phobos_resets_animated_non_spawner_at_animation_length_without_spreading() {
+        let mut interner = StringInterner::default();
+        let mut animation = TerrainAnimationState::new(
+            interner.intern("TREE01"),
+            NativeF32Bits::POSITIVE_ZERO,
+            2,
+            4,
+            100,
+        );
+        animation.current_frame = 1;
+        animation.rate = 2;
+        animation.timer.start(100, 2);
+        let mut rng = SimRng::new(42);
+        assert!(!animation.tick(102, true, false, true, &mut rng));
+        assert_eq!(animation.current_frame, 0);
+        assert_eq!(animation.rate, 0);
+
+        let mut stock = TerrainAnimationState::new(
+            interner.intern("TREE01"),
+            NativeF32Bits::POSITIVE_ZERO,
+            2,
+            4,
+            100,
+        );
+        stock.current_frame = 1;
+        stock.rate = 2;
+        stock.timer.start(100, 2);
+        assert!(!stock.tick(102, true, false, false, &mut rng));
+        assert_eq!(stock.current_frame, 2);
+        assert_eq!(stock.rate, 2);
     }
 
     #[test]
@@ -900,22 +1050,41 @@ mod tests {
 
     impl SpawnWorld {
         fn new() -> Self {
-            let text = format!(
+            Self::new_with_terrain_extra("")
+        }
+
+        fn new_with_terrain_extra(extra: &str) -> Self {
+            Self::from_text(&format!(
                 "[InfantryTypes]\n[VehicleTypes]\n[AircraftTypes]\n[BuildingTypes]\n\
                  [TerrainTypes]\n0=TIBTRE_HALF\n\
                  [TIBTRE_HALF]\nIsAnimated=yes\nSpawnsTiberium=yes\n\
-                 {}",
+                 {extra}{}",
                 crate::sim::tiberium::test_support::tiberium_rules_text(),
-            );
-            let ini = IniFile::from_str(&text);
-            let rules = RuleSet::from_ini(&ini).expect("spawn world rules");
+            ))
+        }
+
+        /// A terrain type that is animated but does not spawn Tiberium.
+        fn new_with_animated_only(extra: &str) -> Self {
+            Self::from_text(&format!(
+                "[InfantryTypes]\n[VehicleTypes]\n[AircraftTypes]\n[BuildingTypes]\n\
+                 [TerrainTypes]\n0=TREE_ANIM\n\
+                 [TREE_ANIM]\nIsAnimated=yes\n\
+                 {extra}{}",
+                crate::sim::tiberium::test_support::tiberium_rules_text(),
+            ))
+        }
+
+        fn from_text(text: &str) -> Self {
+            let ini = IniFile::from_str(text);
+            let layers = crate::rules::native_processing::RulesLayerStack::new(ini.clone());
+            let rules = RuleSet::from_rules_layers(&layers).expect("spawn world rules");
             let registry = OverlayTypeRegistry::from_ini(&ini, None);
             let mut sim = crate::sim::world::Simulation::new();
-            *sim.map.overlay_grid = Some(OverlayGrid::new(32, 32));
+            sim.map.overlay_grid = Some(OverlayGrid::new(32, 32));
             sim.install_resolved_terrain_for_new_map(resolved_grid(32, 32));
-            *sim.ore_growth_config =
+            sim.ore_growth_config =
                 crate::sim::ore_growth::OreGrowthConfig::for_test(true, true, false);
-            *sim.ore_growth_state = crate::sim::ore_growth::OreGrowthState::new(32, 32);
+            sim.ore_growth_state = crate::sim::ore_growth::OreGrowthState::new(32, 32);
             sim.ore_growth_state
                 .reset_native_tiberium_classes(rules.tiberium_types.len(), 0);
             Self {
@@ -948,7 +1117,7 @@ mod tests {
             self.sim
                 .session
                 .set_binary_frame_for_test(self.binary_frame);
-            std::mem::swap(&mut *self.sim.scenario_rng, rng);
+            std::mem::swap(&mut self.sim.scenario_rng, rng);
             for (&cell, state) in spawners {
                 let id = self
                     .sim
@@ -986,7 +1155,7 @@ mod tests {
                 .unwrap();
                 *state = self.sim.terrain_objects.animations()[&id].clone();
             }
-            std::mem::swap(&mut *self.sim.scenario_rng, rng);
+            std::mem::swap(&mut self.sim.scenario_rng, rng);
             self.binary_frame += 1;
         }
 
@@ -998,6 +1167,23 @@ mod tests {
                 .unwrap()
                 .iter_occupied()
                 .map(|(rx, ry, cell)| ((rx, ry), cell.overlay_data))
+                .collect()
+        }
+
+        fn placed_with_overlay(
+            &self,
+        ) -> Vec<(
+            (u16, u16),
+            Option<crate::rules::overlay_types::OverlayId>,
+            u8,
+        )> {
+            self.sim
+                .map
+                .overlay_grid
+                .as_ref()
+                .unwrap()
+                .iter_occupied()
+                .map(|(rx, ry, cell)| ((rx, ry), cell.overlay_id, cell.overlay_data))
                 .collect()
         }
     }
@@ -1062,6 +1248,214 @@ mod tests {
         assert_eq!(a, b, "same seed must produce identical state");
     }
 
+    #[test]
+    fn phobos_seeds_animation_for_a_non_spawning_animated_terrain() {
+        let run = |extra: &str| {
+            let mut world = SpawnWorld::new_with_animated_only(extra);
+            let mut spawners = BTreeMap::new();
+            spawners.insert(
+                (10, 10),
+                spawner(&mut world.sim.interner, "TREE_ANIM", 500_000),
+            );
+            let mut rng = SimRng::new(42);
+            world.tick(&mut spawners, &mut rng);
+            let seeded = seed_terrain_spawner_animation(
+                &world.sim.interner,
+                &mut world.sim.terrain_objects,
+                &world.sim.session,
+                &world.rules,
+            );
+            let id = world.sim.terrain_objects.id_at((10, 10));
+            let state = id.and_then(|id| world.sim.terrain_objects.animations().get(&id).cloned());
+            (world.rules.phobos(), seeded, state)
+        };
+
+        let (stock_switch, stock_seeded, stock_state) = run("");
+        assert!(!stock_switch, "no Phobos key is present");
+        assert_eq!(
+            stock_seeded, 0,
+            "stock only seeds spawners, so this tree stays static"
+        );
+        assert!(stock_state.is_none());
+
+        let (phobos_switch, phobos_seeded, phobos_state) =
+            run("AnimationLength=5\nHasDamagedFrames=no\n");
+        assert!(phobos_switch, "AnimationLength opens the per-game switch");
+        assert_eq!(
+            phobos_seeded, 1,
+            "Phobos seeds every animated terrain, spawner or not"
+        );
+        let state = phobos_state.expect("seeded terrain animation");
+        assert_eq!(state.animation_length, Some(5));
+        assert!(!state.has_damaged_frames);
+    }
+
+    #[test]
+    fn phobos_animation_length_resets_non_spawners_without_growing_ore() {
+        let mut state = TerrainAnimationState::new(
+            StringInterner::default().intern("TREE_ANIM"),
+            NativeF32Bits::from_bits(1.0f32.to_bits()),
+            1,
+            10,
+            0,
+        )
+        .with_phobos_fields(Some(5), false);
+        let mut rng = SimRng::new(42);
+        let mut spread = false;
+        for frame in 0..=5 {
+            spread |= state.tick(frame, true, false, true, &mut rng);
+            assert!(state.current_frame <= 5, "AnimationLength caps the cycle");
+        }
+        assert!(
+            !spread,
+            "a non-spawning terrain never performs the ore spread"
+        );
+        assert_eq!(state.current_frame, 0, "AnimationLength=5 restarts at 0");
+        assert_eq!(state.rate, 0, "the reset restarts the animation timer");
+
+        let mut stock = TerrainAnimationState::new(
+            StringInterner::default().intern("TREE_ANIM"),
+            NativeF32Bits::from_bits(1.0f32.to_bits()),
+            1,
+            10,
+            0,
+        );
+        let mut rng = SimRng::new(42);
+        for frame in 0..=5 {
+            assert!(!stock.tick(frame, true, false, false, &mut rng));
+        }
+        assert_eq!(
+            stock.current_frame, 5,
+            "stock leaves a non-spawner's frame counter alone"
+        );
+    }
+
+    #[test]
+    fn phobos_animation_length_defaults_split_the_image_frames() {
+        let mut half = TerrainAnimationState::new(
+            StringInterner::default().intern("TREE_ANIM"),
+            NativeF32Bits::from_bits(1.0f32.to_bits()),
+            1,
+            10,
+            0,
+        )
+        .with_phobos_fields(None, false);
+        let mut rng = SimRng::new(42);
+        for frame in 0..=5 {
+            assert!(!half.tick(frame, true, false, true, &mut rng));
+        }
+        assert_eq!(
+            half.current_frame, 0,
+            "without damaged frames the cycle is half the image"
+        );
+
+        let mut quarter = TerrainAnimationState::new(
+            StringInterner::default().intern("TREE_ANIM"),
+            NativeF32Bits::from_bits(1.0f32.to_bits()),
+            1,
+            12,
+            0,
+        )
+        .with_phobos_fields(None, true);
+        let mut rng = SimRng::new(42);
+        for frame in 0..=3 {
+            assert!(!quarter.tick(frame, true, false, true, &mut rng));
+        }
+        assert_eq!(
+            quarter.current_frame, 0,
+            "damaged frames divide the cycle by four"
+        );
+    }
+
+    #[test]
+    fn absent_phobos_keys_keep_the_stock_spread() {
+        let mut world = SpawnWorld::new();
+        assert!(
+            !world.rules.phobos(),
+            "no SpawnsTiberium.* key may turn the switch on"
+        );
+        let mut spawners = BTreeMap::new();
+        spawners.insert(
+            (10, 10),
+            spawner(&mut world.sim.interner, "TIBTRE_HALF", 500_000),
+        );
+        let mut rng = SimRng::new(42);
+        for _ in 0..200 {
+            world.tick(&mut spawners, &mut rng);
+        }
+        assert!(!world.placed().is_empty(), "stock spawning still grows ore");
+    }
+
+    #[test]
+    fn phobos_cells_per_anim_zero_suppresses_the_midpoint_spread() {
+        let mut world = SpawnWorld::new_with_terrain_extra("SpawnsTiberium.CellsPerAnim=0\n");
+        assert!(
+            world.rules.phobos(),
+            "the key is a Phobos read and opens the per-game switch"
+        );
+        let mut spawners = BTreeMap::new();
+        spawners.insert(
+            (10, 10),
+            spawner(&mut world.sim.interner, "TIBTRE_HALF", 500_000),
+        );
+        let mut rng = SimRng::new(42);
+        for _ in 0..200 {
+            world.tick(&mut spawners, &mut rng);
+        }
+        assert!(
+            world.placed().is_empty(),
+            "zero cells per animation emits no ore"
+        );
+    }
+
+    #[test]
+    fn phobos_type_and_growth_stage_choose_gem_density() {
+        let mut world = SpawnWorld::new_with_terrain_extra(
+            "SpawnsTiberium.Type=1\nSpawnsTiberium.GrowthStage=5\n\
+             SpawnsTiberium.CellsPerAnim=4\n",
+        );
+        assert!(world.rules.phobos());
+        let mut spawners = BTreeMap::new();
+        spawners.insert(
+            (10, 10),
+            spawner(&mut world.sim.interner, "TIBTRE_HALF", 500_000),
+        );
+        let mut rng = SimRng::new(42);
+        for _ in 0..200 {
+            world.tick(&mut spawners, &mut rng);
+        }
+        let placed = world.placed_with_overlay();
+        assert!(!placed.is_empty(), "the custom spawner grows gems");
+        for ((rx, ry), overlay, density) in placed {
+            assert!(
+                (27..=38).contains(&overlay.expect("spawned overlay")),
+                "Type=1 selects a Cruentus gem overlay at ({rx}, {ry})"
+            );
+            assert_eq!(density, 5, "GrowthStage=5 is the written density");
+        }
+    }
+
+    #[test]
+    fn phobos_range_zero_restricts_the_candidate_to_the_source_cell() {
+        let mut world = SpawnWorld::new_with_terrain_extra(
+            "SpawnsTiberium.Range=0\nSpawnsTiberium.CellsPerAnim=4\n",
+        );
+        assert!(world.rules.phobos());
+        let mut spawners = BTreeMap::new();
+        spawners.insert(
+            (10, 10),
+            spawner(&mut world.sim.interner, "TIBTRE_HALF", 500_000),
+        );
+        let mut rng = SimRng::new(42);
+        for _ in 0..200 {
+            world.tick(&mut spawners, &mut rng);
+        }
+        assert!(
+            world.placed().is_empty(),
+            "Range=0 searches only the spawner's own cell, where the tree refuses ore"
+        );
+    }
+
     fn retail_terrain_scene(
         names: &[&str],
     ) -> Option<(
@@ -1095,7 +1489,7 @@ mod tests {
         sim.resolve_type_handles(&rules);
         let template = resolved_grid(8, 8);
         sim.install_resolved_terrain_for_new_map(template.clone());
-        *sim.map.overlay_grid = Some(OverlayGrid::new(8, 8));
+        sim.map.overlay_grid = Some(OverlayGrid::new(8, 8));
         let objects: Vec<_> = names
             .iter()
             .map(|name| TerrainObject {
@@ -1168,7 +1562,7 @@ mod tests {
             stages(&sim),
             [("TIBTRE01".into(), 2), ("TIBTRE02".into(), 1)]
         );
-        *sim.scenario_rng = SimRng::new(0);
+        sim.scenario_rng = SimRng::new(0);
         let bytes = GameSnapshot::save_validated(
             &sim,
             1,
@@ -1225,7 +1619,7 @@ mod tests {
         sim.resolve_type_handles(&rules);
         let template = resolved_grid(8, 8);
         sim.install_resolved_terrain_for_new_map(template.clone());
-        *sim.map.overlay_grid = Some(OverlayGrid::new(8, 8));
+        sim.map.overlay_grid = Some(OverlayGrid::new(8, 8));
         let objects = [
             TerrainObject {
                 rx: 2,
@@ -1290,7 +1684,7 @@ mod tests {
                 if *id == anim_id && sound_id.name_in(&rules) == "EXPLOSION12"
         )));
         assert!(!sim.terrain_objects.get(doomed).unwrap().is_live());
-        *sim.scenario_rng = SimRng::new(0); // Native load resets this stream.
+        sim.scenario_rng = SimRng::new(0); // Native load resets this stream.
         let saved = GameSnapshot::save_validated(
             &sim,
             1,
@@ -1369,11 +1763,11 @@ mod tests {
             .set_map_height_for_test(template.height());
         // This fixture starts at the real Terrain constructor phase; the
         // normal app launch captures exercise the complete Scenario prefix.
-        *sim.native_unique_ids =
+        sim.native_unique_ids =
             Some(crate::sim::native_identity::NativeUniqueIdCursor::for_synthetic_simulation());
         crate::sim::world::intern_rule_type_ids(&mut sim.interner, &rules);
         sim.resolve_type_handles(&rules);
-        *sim.map.overlay_grid = Some(OverlayGrid::new(template.width(), template.height()));
+        sim.map.overlay_grid = Some(OverlayGrid::new(template.width(), template.height()));
         sim.install_resolved_terrain_for_new_map(template.clone());
         Some((sim, rules, registry, template))
     }
@@ -1515,8 +1909,8 @@ mod tests {
             crate::sim::world::intern_rule_type_ids(&mut sim.interner, &rules);
             sim.resolve_type_handles(&rules);
             sim.install_resolved_terrain_for_new_map(template.clone());
-            *sim.map.overlay_grid = Some(crate::sim::overlay_grid::OverlayGrid::new(4, 4));
-            *sim.native_unique_ids = Some(
+            sim.map.overlay_grid = Some(crate::sim::overlay_grid::OverlayGrid::new(4, 4));
+            sim.native_unique_ids = Some(
                 crate::sim::native_identity::build_noncampaign_fresh_id_prefix(
                     0, 0, 0, 0, 0, 0, 1, 1,
                 )
@@ -1644,7 +2038,7 @@ mod tests {
         // Resize565C10 never allocates cell0 in a legal authored map.
         grid.test_set_native_allocated_cells(&[(2, 2)]);
         sim.install_resolved_terrain_for_new_map(grid.clone());
-        *sim.map.overlay_grid = Some(OverlayGrid::from_overlay_entries(
+        sim.map.overlay_grid = Some(OverlayGrid::from_overlay_entries(
             &[OverlayEntry {
                 rx: 0,
                 ry: 0,
@@ -1655,7 +2049,7 @@ mod tests {
             4,
         ));
         sim.substrate.raw_cell_occupation.mark_ground(0, 0, 0xE0);
-        *sim.native_unique_ids = Some(
+        sim.native_unique_ids = Some(
             crate::sim::native_identity::build_noncampaign_fresh_id_prefix(0, 0, 0, 0, 0, 0, 1, 1)
                 .into_cursor(),
         );
@@ -1825,10 +2219,10 @@ mod tests {
         sim.session_mut_for_test().set_map_height_for_test(4);
         // This phase fixture deliberately omits the full Scenario prefix;
         // the headless regression exercises it through actual retail loading.
-        *sim.native_unique_ids = Some(NativeUniqueIdCursor::for_synthetic_simulation());
+        sim.native_unique_ids = Some(NativeUniqueIdCursor::for_synthetic_simulation());
         let grid = resolved_grid(4, 4);
         sim.install_resolved_terrain_for_new_map(grid.clone());
-        *sim.map.overlay_grid = Some(crate::sim::overlay_grid::OverlayGrid::new(4, 4));
+        sim.map.overlay_grid = Some(crate::sim::overlay_grid::OverlayGrid::new(4, 4));
         let americans = sim.interner.intern("Americans");
         sim.houses
             .register(crate::sim::house_state::HouseState::new(

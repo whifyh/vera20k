@@ -37,7 +37,7 @@ use crate::sim::occupancy::OccupancyGrid;
 use crate::sim::occupancy::RawCellOccupationGrid;
 use crate::sim::pathfinding::zone_map::{ZoneGrid, ZoneQueryCell};
 use crate::sim::scenario_session::ScenarioSession;
-use crate::sim::team_script_vm::TeamScriptVm;
+use crate::sim::teams::TeamRoster;
 use crate::sim::terrain_object::TerrainObjectStore;
 use crate::sim::voxel_anim::VoxelAnimStore;
 use crate::sim::world::gated::DebugTools;
@@ -159,13 +159,14 @@ impl Simulation {
             &self.substrate.occupancy,
             &self.substrate.raw_cell_occupation,
             &self.substrate.entities,
+            &self.substrate.slave_managers,
             &self.interner,
             &self.terrain_objects,
             &self.session,
             &self.debug_tools,
             &self.fog,
             &self.house_alliances,
-            &self.team_script_vm,
+            &*self.team_script_vm,
             &self.houses,
             self.map.resolved_terrain.as_ref(),
             self.map.overlay_grid.as_ref(),
@@ -234,13 +235,14 @@ pub fn cell_move_action(
     occupancy: &OccupancyGrid,
     raw_occupation: &RawCellOccupationGrid,
     entities: &EntityStore,
+    slave_managers: &crate::sim::slave_manager::SlaveManagerStore,
     interner: &StringInterner,
     terrain_objects: &TerrainObjectStore,
     session: &ScenarioSession,
     debug_tools: &DebugTools,
     fog: &crate::sim::vision::FogState,
     alliances: &HouseAlliances,
-    teams: &TeamScriptVm,
+    teams: &dyn TeamRoster,
     houses: &Houses,
     terrain: Option<&ResolvedTerrainGrid>,
     overlays: Option<&crate::sim::overlay_grid::OverlayGrid>,
@@ -257,6 +259,7 @@ pub fn cell_move_action(
         occupancy,
         raw_occupation,
         entities,
+        slave_managers,
         interner,
         terrain_objects,
         session,
@@ -292,14 +295,14 @@ impl Simulation {
             self.object_placement_scope_depth(),
             &self.substrate.occupancy,
             &self.substrate.raw_cell_occupation,
-            &self.substrate.entities,
+            &self.substrate.entities, &self.substrate.slave_managers,
             &self.interner,
             &self.terrain_objects,
             &self.session,
             &self.debug_tools,
             &self.fog,
             &self.house_alliances,
-            &self.team_script_vm,
+            &*self.team_script_vm,
             &self.houses,
             self.map.resolved_terrain.as_ref(),
             self.map.overlay_grid.as_ref(),
@@ -320,13 +323,14 @@ pub fn cell_move_action_with(
     occupancy: &OccupancyGrid,
     raw_occupation: &RawCellOccupationGrid,
     entities: &EntityStore,
+    slave_managers: &crate::sim::slave_manager::SlaveManagerStore,
     interner: &StringInterner,
     terrain_objects: &TerrainObjectStore,
     session: &ScenarioSession,
     debug_tools: &DebugTools,
     fog: &crate::sim::vision::FogState,
     alliances: &HouseAlliances,
-    teams: &TeamScriptVm,
+    teams: &dyn TeamRoster,
     houses: &Houses,
     resolved_terrain: Option<&ResolvedTerrainGrid>,
     overlays: Option<&crate::sim::overlay_grid::OverlayGrid>,
@@ -338,12 +342,14 @@ pub fn cell_move_action_with(
     query: CellActionQuery,
     rules: &RuleSet,
 ) -> Result<MoveAction, String> {
-    let entity = entities.get(id).ok_or("What_Action receiver disappeared")?;
+    let (entity, status) = entities
+        .get_with_status(id)
+        .ok_or("What_Action receiver disappeared")?;
     // Ares hooks at the head of each class What_Action over a Cell (Unit
     // `0x007404B9`, Infantry `0x0051F808`, Aircraft `0x00417F83`, Building
     // `0x00447548`; Ares.dll `1004CF30`, `1004CC10`, `1004CAE0`,
     // `1004CB50`): a Deactivated (`+0x1C8`) object answers 0.
-    if rules.ares() && entity.deactivated.is_offline() {
+    if rules.ares() && status.is_offline() {
         return Ok(MoveAction::None);
     }
     if entity.category() == EntityCategory::Structure {
@@ -352,7 +358,7 @@ pub fn cell_move_action_with(
             object_placement_scope_depth,
             occupancy,
             raw_occupation,
-            entities,
+            entities, slave_managers,
             interner,
             terrain_objects,
             session,
@@ -389,8 +395,8 @@ pub fn cell_move_action_with(
     );
     let controllable =
         local_techno_controllable_with(entities, interner, session, houses, control, id, rules);
-    let mut action = if entity.berserk.is_active()
-        || entity.is_warped_out()
+    let mut action = if entity.berserk().is_active()
+        || status.is_warped_out()
         || entity.is_warping_in()
         || !controllable
     {
@@ -407,7 +413,7 @@ pub fn cell_move_action_with(
                     object_placement_scope_depth,
                     occupancy,
                     raw_occupation,
-                    entities,
+                    entities, slave_managers,
                     interner,
                     terrain_objects,
                     session,
@@ -540,13 +546,14 @@ fn building_cell_move_action(
     occupancy: &OccupancyGrid,
     raw_occupation: &RawCellOccupationGrid,
     entities: &EntityStore,
+    slave_managers: &crate::sim::slave_manager::SlaveManagerStore,
     interner: &StringInterner,
     terrain_objects: &TerrainObjectStore,
     session: &ScenarioSession,
     debug_tools: &DebugTools,
     fog: &crate::sim::vision::FogState,
     alliances: &HouseAlliances,
-    teams: &TeamScriptVm,
+    teams: &dyn TeamRoster,
     houses: &Houses,
     resolved_terrain: Option<&ResolvedTerrainGrid>,
     overlays: Option<&crate::sim::overlay_grid::OverlayGrid>,
@@ -594,7 +601,7 @@ fn building_cell_move_action(
                 object_placement_scope_depth,
                 occupancy,
                 raw_occupation,
-                entities,
+                entities, slave_managers,
                 interner,
                 terrain_objects,
                 session,
@@ -754,8 +761,8 @@ fn building_in_same_zone_as_coords(
     coord: DriveCoord,
     rules: &RuleSet,
 ) -> Result<bool, String> {
-    let entity = entities
-        .get(id)
+    let (entity, status) = entities
+        .get_with_status(id)
         .ok_or("IsInSameZoneAsCoords receiver disappeared")?;
     let object = interner
         .object_type(entity.type_ref(), rules)
@@ -779,8 +786,8 @@ fn building_in_same_zone_as_coords(
     let source_bridge = ground_pose::navigation_should_be_on_bridge(
         cells,
         navigation,
-        ground_pose::object_location(entity, terrain),
-        entity.on_bridge(),
+        ground_pose::object_location(entity, status.on_bridge(), terrain),
+        status.on_bridge(),
         false,
     )?;
     let (Some(zones), Some(bounds), Some(height)) =
@@ -986,11 +993,11 @@ pub fn cell_attack_rung_admits_with(
     rules: &RuleSet,
     registry: Option<&OverlayTypeRegistry>,
 ) -> bool {
-    let Some(entity) = entities.get(id) else {
+    let Some((entity, status)) = entities.get_with_status(id) else {
         return false;
     };
-    if entity.berserk.is_active()
-        || entity.is_warped_out()
+    if entity.berserk().is_active()
+        || status.is_warped_out()
         || entity.is_warping_in()
         || !control.can_order(entity.owner())
     {
@@ -1108,7 +1115,7 @@ pub fn fires_at_terrain(
 ) -> bool {
     use crate::sim::combat::combat_weapon;
 
-    let Some(entity) = entities.get(id) else {
+    let Some((slot, entity)) = entities.get_in_hot_slot(id) else {
         return false;
     };
     let Some(object) = interner.object_type(entity.type_ref(), rules) else {
@@ -1121,7 +1128,7 @@ pub fn fires_at_terrain(
         rules,
         entity,
         object,
-        &combat_weapon::attacker_facts(entity, object),
+        &combat_weapon::attacker_facts(entity, entities.mission_at(slot), object),
         Some(target),
         entities,
         terrain_objects,
@@ -1300,14 +1307,14 @@ impl Simulation {
             self.object_placement_scope_depth(),
             &self.substrate.occupancy,
             &self.substrate.raw_cell_occupation,
-            &self.substrate.entities,
+            &self.substrate.entities, &self.substrate.slave_managers,
             &self.interner,
             &self.terrain_objects,
             &self.session,
             &self.debug_tools,
             &self.fog,
             &self.house_alliances,
-            &self.team_script_vm,
+            &*self.team_script_vm,
             &self.houses,
             self.map.zone_grid.as_ref(),
             self.map.resolved_terrain.as_ref(),
@@ -1349,13 +1356,14 @@ pub fn cell_click_destination(
     occupancy: &OccupancyGrid,
     raw_occupation: &RawCellOccupationGrid,
     entities: &EntityStore,
+    slave_managers: &crate::sim::slave_manager::SlaveManagerStore,
     interner: &StringInterner,
     terrain_objects: &TerrainObjectStore,
     session: &ScenarioSession,
     debug_tools: &DebugTools,
     fog: &crate::sim::vision::FogState,
     alliances: &HouseAlliances,
-    teams: &TeamScriptVm,
+    teams: &dyn TeamRoster,
     houses: &Houses,
     zone_grid: Option<&ZoneGrid>,
     terrain: Option<&ResolvedTerrainGrid>,
@@ -1374,6 +1382,7 @@ pub fn cell_click_destination(
         occupancy,
         raw_occupation,
         entities,
+        slave_managers,
         interner,
         terrain_objects,
         session,
@@ -1412,13 +1421,14 @@ impl Simulation {
             &self.substrate.occupancy,
             &self.substrate.raw_cell_occupation,
             &self.substrate.entities,
+            &self.substrate.slave_managers,
             &self.interner,
             &self.terrain_objects,
             &self.session,
             &self.debug_tools,
             &self.fog,
             &self.house_alliances,
-            &self.team_script_vm,
+            &*self.team_script_vm,
             &self.houses,
             self.map.zone_grid.as_ref(),
             self.map.resolved_terrain.as_ref(),
@@ -1441,13 +1451,14 @@ pub fn cell_click_destination_with(
     occupancy: &OccupancyGrid,
     raw_occupation: &RawCellOccupationGrid,
     entities: &EntityStore,
+    slave_managers: &crate::sim::slave_manager::SlaveManagerStore,
     interner: &StringInterner,
     terrain_objects: &TerrainObjectStore,
     session: &ScenarioSession,
     debug_tools: &DebugTools,
     fog: &crate::sim::vision::FogState,
     alliances: &HouseAlliances,
-    teams: &TeamScriptVm,
+    teams: &dyn TeamRoster,
     houses: &Houses,
     zone_grid: Option<&ZoneGrid>,
     resolved_terrain: Option<&ResolvedTerrainGrid>,
@@ -1466,6 +1477,7 @@ pub fn cell_click_destination_with(
         occupancy,
         raw_occupation,
         entities,
+        slave_managers,
         interner,
         terrain_objects,
         session,
@@ -1570,13 +1582,14 @@ pub fn cell_click_flashes_move(
     occupancy: &OccupancyGrid,
     raw_occupation: &RawCellOccupationGrid,
     entities: &EntityStore,
+    slave_managers: &crate::sim::slave_manager::SlaveManagerStore,
     interner: &StringInterner,
     terrain_objects: &TerrainObjectStore,
     session: &ScenarioSession,
     debug_tools: &DebugTools,
     fog: &crate::sim::vision::FogState,
     alliances: &HouseAlliances,
-    teams: &TeamScriptVm,
+    teams: &dyn TeamRoster,
     houses: &Houses,
     terrain: Option<&ResolvedTerrainGrid>,
     overlays: Option<&crate::sim::overlay_grid::OverlayGrid>,
@@ -1593,6 +1606,7 @@ pub fn cell_click_flashes_move(
         occupancy,
         raw_occupation,
         entities,
+        slave_managers,
         interner,
         terrain_objects,
         session,
@@ -1628,14 +1642,14 @@ impl Simulation {
             self.object_placement_scope_depth(),
             &self.substrate.occupancy,
             &self.substrate.raw_cell_occupation,
-            &self.substrate.entities,
+            &self.substrate.entities, &self.substrate.slave_managers,
             &self.interner,
             &self.terrain_objects,
             &self.session,
             &self.debug_tools,
             &self.fog,
             &self.house_alliances,
-            &self.team_script_vm,
+            &*self.team_script_vm,
             &self.houses,
             self.map.resolved_terrain.as_ref(),
             self.map.overlay_grid.as_ref(),
@@ -1656,13 +1670,14 @@ pub fn cell_click_flashes_move_with(
     occupancy: &OccupancyGrid,
     raw_occupation: &RawCellOccupationGrid,
     entities: &EntityStore,
+    slave_managers: &crate::sim::slave_manager::SlaveManagerStore,
     interner: &StringInterner,
     terrain_objects: &TerrainObjectStore,
     session: &ScenarioSession,
     debug_tools: &DebugTools,
     fog: &crate::sim::vision::FogState,
     alliances: &HouseAlliances,
-    teams: &TeamScriptVm,
+    teams: &dyn TeamRoster,
     houses: &Houses,
     terrain: Option<&ResolvedTerrainGrid>,
     overlays: Option<&crate::sim::overlay_grid::OverlayGrid>,
@@ -1680,6 +1695,7 @@ pub fn cell_click_flashes_move_with(
         occupancy,
         raw_occupation,
         entities,
+        slave_managers,
         interner,
         terrain_objects,
         session,
@@ -1844,7 +1860,7 @@ impl Simulation {
             self.object_placement_scope_depth(),
             &self.substrate.occupancy,
             &self.substrate.raw_cell_occupation,
-            &self.substrate.entities,
+            &self.substrate.entities, &self.substrate.slave_managers,
             &self.substrate.voxel_anims,
             &self.interner,
             &self.terrain_objects,
@@ -1852,7 +1868,7 @@ impl Simulation {
             &self.debug_tools,
             &self.fog,
             &self.house_alliances,
-            &self.team_script_vm,
+            &*self.team_script_vm,
             &self.houses,
             self.map.resolved_terrain.as_ref(),
             self.map.overlay_grid.as_ref(),
@@ -1906,6 +1922,7 @@ pub fn foot_object_class_action(
     occupancy: &OccupancyGrid,
     raw_occupation: &RawCellOccupationGrid,
     entities: &EntityStore,
+    slave_managers: &crate::sim::slave_manager::SlaveManagerStore,
     voxel_anims: &VoxelAnimStore,
     interner: &StringInterner,
     terrain_objects: &TerrainObjectStore,
@@ -1913,7 +1930,7 @@ pub fn foot_object_class_action(
     debug_tools: &DebugTools,
     fog: &crate::sim::vision::FogState,
     alliances: &HouseAlliances,
-    teams: &TeamScriptVm,
+    teams: &dyn TeamRoster,
     houses: &Houses,
     terrain: Option<&ResolvedTerrainGrid>,
     overlays: Option<&crate::sim::overlay_grid::OverlayGrid>,
@@ -1929,7 +1946,7 @@ pub fn foot_object_class_action(
         object_placement_scope_depth,
         occupancy,
         raw_occupation,
-        entities,
+        entities, slave_managers,
         voxel_anims,
         interner,
         terrain_objects,
@@ -1966,7 +1983,7 @@ impl Simulation {
             self.object_placement_scope_depth(),
             &self.substrate.occupancy,
             &self.substrate.raw_cell_occupation,
-            &self.substrate.entities,
+            &self.substrate.entities, &self.substrate.slave_managers,
             &self.substrate.voxel_anims,
             &self.interner,
             &self.terrain_objects,
@@ -1974,7 +1991,7 @@ impl Simulation {
             &self.debug_tools,
             &self.fog,
             &self.house_alliances,
-            &self.team_script_vm,
+            &*self.team_script_vm,
             &self.houses,
             self.map.resolved_terrain.as_ref(),
             self.map.overlay_grid.as_ref(),
@@ -1995,6 +2012,7 @@ pub fn foot_object_class_action_with(
     occupancy: &OccupancyGrid,
     raw_occupation: &RawCellOccupationGrid,
     entities: &EntityStore,
+    slave_managers: &crate::sim::slave_manager::SlaveManagerStore,
     voxel_anims: &VoxelAnimStore,
     interner: &StringInterner,
     terrain_objects: &TerrainObjectStore,
@@ -2002,7 +2020,7 @@ pub fn foot_object_class_action_with(
     debug_tools: &DebugTools,
     fog: &crate::sim::vision::FogState,
     alliances: &HouseAlliances,
-    teams: &TeamScriptVm,
+    teams: &dyn TeamRoster,
     houses: &Houses,
     terrain: Option<&ResolvedTerrainGrid>,
     overlays: Option<&crate::sim::overlay_grid::OverlayGrid>,
@@ -2026,7 +2044,7 @@ pub fn foot_object_class_action_with(
             object_placement_scope_depth,
             occupancy,
             raw_occupation,
-            entities,
+            entities, slave_managers,
             voxel_anims,
             interner,
             terrain_objects,
@@ -2117,6 +2135,7 @@ fn aircraft_object_class_action(
     occupancy: &OccupancyGrid,
     raw_occupation: &RawCellOccupationGrid,
     entities: &EntityStore,
+    slave_managers: &crate::sim::slave_manager::SlaveManagerStore,
     voxel_anims: &VoxelAnimStore,
     interner: &StringInterner,
     terrain_objects: &TerrainObjectStore,
@@ -2124,7 +2143,7 @@ fn aircraft_object_class_action(
     debug_tools: &DebugTools,
     fog: &crate::sim::vision::FogState,
     alliances: &HouseAlliances,
-    teams: &TeamScriptVm,
+    teams: &dyn TeamRoster,
     houses: &Houses,
     terrain: Option<&ResolvedTerrainGrid>,
     overlays: Option<&crate::sim::overlay_grid::OverlayGrid>,
@@ -2151,7 +2170,7 @@ fn aircraft_object_class_action(
             object_placement_scope_depth,
             occupancy,
             raw_occupation,
-            entities,
+            entities, slave_managers,
             interner,
             terrain_objects,
             session,
@@ -2212,7 +2231,7 @@ pub fn object_coords_cell(
     terrain: Option<&ResolvedTerrainGrid>,
     target: u64,
 ) -> Option<(u16, u16)> {
-    let cells = terrain.map(NativeCellQuery::canonical);
+    let cells = terrain.map(NativeCellQuery::isolated);
     let coords = ground_pose::target_get_coords(
         TargetKind::Entity(target),
         entities,
@@ -2260,6 +2279,7 @@ pub fn object_move_click(
     occupancy: &OccupancyGrid,
     raw_occupation: &RawCellOccupationGrid,
     entities: &EntityStore,
+    slave_managers: &crate::sim::slave_manager::SlaveManagerStore,
     voxel_anims: &VoxelAnimStore,
     interner: &StringInterner,
     terrain_objects: &TerrainObjectStore,
@@ -2267,7 +2287,7 @@ pub fn object_move_click(
     debug_tools: &DebugTools,
     fog: &crate::sim::vision::FogState,
     alliances: &HouseAlliances,
-    teams: &TeamScriptVm,
+    teams: &dyn TeamRoster,
     houses: &Houses,
     zone_grid: Option<&ZoneGrid>,
     terrain: Option<&ResolvedTerrainGrid>,
@@ -2286,7 +2306,7 @@ pub fn object_move_click(
         object_placement_scope_depth,
         occupancy,
         raw_occupation,
-        entities,
+        entities, slave_managers,
         voxel_anims,
         interner,
         terrain_objects,
@@ -2327,7 +2347,7 @@ impl Simulation {
             self.object_placement_scope_depth(),
             &self.substrate.occupancy,
             &self.substrate.raw_cell_occupation,
-            &self.substrate.entities,
+            &self.substrate.entities, &self.substrate.slave_managers,
             &self.substrate.voxel_anims,
             &self.interner,
             &self.terrain_objects,
@@ -2335,7 +2355,7 @@ impl Simulation {
             &self.debug_tools,
             &self.fog,
             &self.house_alliances,
-            &self.team_script_vm,
+            &*self.team_script_vm,
             &self.houses,
             self.map.zone_grid.as_ref(),
             self.map.resolved_terrain.as_ref(),
@@ -2359,6 +2379,7 @@ pub fn object_move_click_with(
     occupancy: &OccupancyGrid,
     raw_occupation: &RawCellOccupationGrid,
     entities: &EntityStore,
+    slave_managers: &crate::sim::slave_manager::SlaveManagerStore,
     voxel_anims: &VoxelAnimStore,
     interner: &StringInterner,
     terrain_objects: &TerrainObjectStore,
@@ -2366,7 +2387,7 @@ pub fn object_move_click_with(
     debug_tools: &DebugTools,
     fog: &crate::sim::vision::FogState,
     alliances: &HouseAlliances,
-    teams: &TeamScriptVm,
+    teams: &dyn TeamRoster,
     houses: &Houses,
     zone_grid: Option<&ZoneGrid>,
     resolved_terrain: Option<&ResolvedTerrainGrid>,
@@ -2392,7 +2413,7 @@ pub fn object_move_click_with(
         object_placement_scope_depth,
         occupancy,
         raw_occupation,
-        entities,
+        entities, slave_managers,
         voxel_anims,
         interner,
         terrain_objects,
@@ -2422,7 +2443,7 @@ pub fn object_move_click_with(
         },
         MoveAction::Move => false,
     };
-    if refused || entity.berserk.is_active() {
+    if refused || entity.berserk().is_active() {
         return Ok(None);
     }
     let map = click_map(
@@ -2539,12 +2560,14 @@ fn click_mover(
     id: u64,
     object: &crate::rules::object_type::ObjectType,
 ) -> Result<ClickMover, String> {
-    let entity = entities.get(id).ok_or("Move click receiver disappeared")?;
+    let (entity, status) = entities
+        .get_with_status(id)
+        .ok_or("Move click receiver disappeared")?;
     Ok(ClickMover {
         current: foot_current_coordinate(entities, id)?,
         coordinate: foot_navigation_coordinate(entities, terrain, id)?,
-        marked: entity.lifecycle.cell_marked(),
-        on_bridge: entity.on_bridge(),
+        marked: status.cell_marked(),
+        on_bridge: status.on_bridge(),
         in_tube: entity.active_tube().is_some(),
         special_type: object.movement_zone == MovementZone::Subterranean
             || entity.category() == EntityCategory::Aircraft

@@ -10,9 +10,10 @@
 //! found is present in the Rules layers or map the projection reads, or in
 //! the passes: `[General] VehicleParachute=`, `DisableParallelAIQueues=` (or
 //! its ext173 name `DisableAIParallelProduction=`, or
-//! `EnableAIBuildLimitation=`), a TechnoType's `AIBuildLimit=` and a
-//! BuildingType's `AIPlanningCount=`. Retail data holds none of these keys,
-//! so a retail game plays as gamemd.
+//! `EnableAIBuildLimitation=`), a TechnoType's `AIBuildLimit=`, a
+//! BuildingType's `AIPlanningCount=`, and a SuperWeaponType's `Action=`
+//! naming `NewIronCurtain`, `NewChronoSphere` or `NewChronoWarp`. Retail data
+//! holds none of these keys, so a retail game plays as gamemd.
 //!
 //! The pass reads travel with the processed rules ([`NPatchInputs`]), so a
 //! save, a replay and every peer reach the same answer from the same files.
@@ -32,13 +33,14 @@ use std::collections::BTreeSet;
 
 use crate::rules::ares_switch::KeyReads;
 use crate::rules::ini_parser::IniFile;
+use crate::rules::ini_value::{NPATCH_ACTION_NAMES, strtrim_ascii, truncate_native_bytes};
 use crate::util::npatch_launch::NpatchSetting;
 
 /// One NPatch read written inline (a struct field or a call argument), marked
 /// as an NPatch reader's, so its key turns NPatch on (see the module notes).
 /// The scope is noted by the reader recorder the four switches share
 /// (`ares_switch::npatch_reads`).
-pub(crate) fn npatch_read<T>(read: impl FnOnce() -> T) -> T {
+pub fn npatch_read<T>(read: impl FnOnce() -> T) -> T {
     let _npatch = crate::rules::ares_switch::npatch_reads();
     read()
 }
@@ -66,8 +68,12 @@ fn decide_with_global(global: Option<bool>, inputs: &NPatchInputs, projection: &
 /// rules: saved with them, a loaded game decides the same answer from the same
 /// files.
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub(crate) struct NPatchInputs {
-    /// `(section, key)` pairs only an NPatch reader of the passes found.
+pub struct NPatchInputs {
+    /// `(section, key)` pairs only an NPatch reader of the passes found, plus
+    /// `(section, "Action")` pairs whose final `Action=` names one of
+    /// [`NPATCH_ACTION_NAMES`]. The rules projection reads those actions after
+    /// the passes, before the typed rules are built, so storing them here
+    /// keeps the saved layout unchanged while deciding the switch the same way.
     keys: BTreeSet<(String, String)>,
     /// The player's setting this game's rules were processed under
     /// (`AssetManager::npatch_setting`).
@@ -76,13 +82,41 @@ pub(crate) struct NPatchInputs {
 }
 
 impl NPatchInputs {
-    pub(crate) fn from_passes(reads: &KeyReads, setting: NpatchSetting) -> Self {
+    pub fn from_passes(reads: &KeyReads, setting: NpatchSetting) -> Self {
         Self {
             keys: reads
                 .npatch_only()
                 .map(|(section, key)| (section.to_owned(), key.to_owned()))
                 .collect(),
             setting,
+        }
+    }
+
+    /// Record the SuperWeaponType `Action=` names that only NPatch's patched
+    /// reader accepts. `ares_way` owns those reads in an Ares game, so it
+    /// leaves the switch alone there.
+    pub(crate) fn record_superweapon_actions(&mut self, ini: &IniFile, ares_way: bool) {
+        if ares_way {
+            return;
+        }
+        let Some(registry) = ini.section("SuperWeaponTypes") else {
+            return;
+        };
+        for id in registry.registry_ids() {
+            let Some(section) = ini.section(id) else {
+                continue;
+            };
+            let Some(raw) = section.peek_value("Action") else {
+                continue;
+            };
+            let name = strtrim_ascii(truncate_native_bytes(raw, 0x1f));
+            if NPATCH_ACTION_NAMES
+                .iter()
+                .any(|candidate| candidate.eq_ignore_ascii_case(name))
+            {
+                self.keys
+                    .insert((section.name.clone(), "Action".to_owned()));
+            }
         }
     }
 
@@ -109,7 +143,7 @@ impl NPatchInputs {
     /// reads: the launch's setting when it says, else `[General] NPatch=` or
     /// a key only NPatch readers found. The deciding input goes to the log,
     /// so a modder can see why.
-    pub(crate) fn decide(&self, global: Option<bool>, projection: &KeyReads) -> bool {
+    pub fn decide(&self, global: Option<bool>, projection: &KeyReads) -> bool {
         match self.setting {
             NpatchSetting::On => {
                 log::info!("NPatch plays in this game: the NPatch setting is On");
@@ -130,7 +164,7 @@ impl NPatchInputs {
 
     /// Whether the NPExt bug-fix chains play: the launch setting when it says,
     /// else only `[General] NPatch=yes`. A feature key never turns them on.
-    pub(crate) fn fixes(&self, global: Option<bool>) -> bool {
+    pub fn fixes(&self, global: Option<bool>) -> bool {
         match self.setting {
             NpatchSetting::On => true,
             NpatchSetting::Off => false,

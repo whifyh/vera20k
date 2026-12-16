@@ -45,7 +45,7 @@ fn tap(
     across_map: bool,
 ) -> TypeSelectTapResult {
     let order = map_entity_creation_order(sim.entities());
-    compute_type_select_tap_with_playfield(
+    compute_type_select_tap(
         sim,
         &order,
         &order,
@@ -54,8 +54,8 @@ fn tap(
         Some("Local"),
         Some(rules),
         Some(sim.interner()),
-        across_map,
         false,
+        across_map,
     )
 }
 
@@ -158,7 +158,7 @@ fn battlefield_assist_held_shift_t_replaces_a_foreign_selection() {
         .unwrap();
     sim.set_battlefield_assist_switches_for_test(0, false, true);
 
-    let mutation = compute_type_select_click_mutation_with_playfield(
+    let mutation = compute_type_select_click_mutation(
         &sim,
         &[own, enemy],
         &[enemy],

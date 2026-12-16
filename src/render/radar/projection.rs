@@ -16,14 +16,14 @@ use super::minimap::{MinimapCellRadarSource, MinimapOverlayDatum};
 use super::terrain::{NativeRadarCellColors, NativeRadarTerrainSurface};
 
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub(in crate::render) struct PrimaryRadarCopyFrame {
+pub struct PrimaryRadarCopyFrame {
     pub offset: [f32; 2],
     pub size: [f32; 2],
     pub uv_origin: [f32; 2],
     pub uv_size: [f32; 2],
 }
 
-pub(in crate::render) fn generated_primary_copy_frame(
+pub fn generated_primary_copy_frame(
     surface: NativeRadarSurfaceGeometry,
     aperture_width: f32,
     aperture_height: f32,
@@ -46,7 +46,7 @@ pub(in crate::render) fn generated_primary_copy_frame(
     }
 }
 
-pub(super) fn aperture_pixel(
+pub fn aperture_pixel(
     surface: Option<NativeRadarSurfaceGeometry>,
     pixel: (u32, u32),
 ) -> Option<(u32, u32)> {
@@ -90,7 +90,7 @@ impl MinimapPlayfieldProjection {
         grid: &TerrainGrid,
         resolved_terrain: Option<&crate::map::resolved_terrain::ResolvedTerrainGrid>,
         overlay_data: &[MinimapOverlayDatum],
-        overlay_radar_colors: &HashMap<(u8, u8), [u8; 3]>,
+        overlay_radar_colors: &HashMap<(crate::rules::overlay_types::OverlayId, u8), [u8; 3]>,
         theater_name: &str,
         bounds: Option<PlayfieldBounds>,
         current_cell_authority: Option<CurrentRadarCellAuthority<'_>>,
@@ -169,10 +169,14 @@ impl MinimapPlayfieldProjection {
             let resolved = resolved_terrain.and_then(|terrain| terrain.cell(cell.rx, cell.ry));
             let terrain_object = terrain_object_cells.contains(&(cell.rx, cell.ry))
                 || resolved.is_some_and(|cell| cell.terrain_object_occupation.is_some());
+            let terrain_object_color = resolved
+                .and_then(|cell| cell.terrain_object_minimap_color)
+                .unwrap_or([200, 200, 160]);
             let structural_bridge =
                 resolved.is_some_and(|cell| cell.bridge_facts.has_structural_bridge());
             super::helpers::current_cell_radar_source(
                 terrain_object,
+                terrain_object_color,
                 structural_bridge,
                 overlays_by_cell.get(&(cell.rx, cell.ry)).copied(),
                 structural_color,
@@ -328,7 +332,7 @@ impl MinimapPlayfieldProjection {
     }
 }
 
-pub(super) fn minimap_screen_point_to_camera_top_left(
+pub fn minimap_screen_point_to_camera_top_left(
     screen_x: f32,
     screen_y: f32,
     screen_w: f32,

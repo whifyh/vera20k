@@ -14,7 +14,7 @@ use crate::sim::movement::track_host::leave_crate_pickup;
 use crate::sim::overlay_grid::OverlayGrid;
 use crate::sim::pathfinding::zone_map::ZoneGrid;
 use crate::sim::scenario_session::ScenarioSession;
-use crate::sim::team_script_vm::TeamScriptVm;
+use crate::sim::teams::TeamRoster;
 use crate::sim::terrain_object::TerrainObjectStore;
 use crate::sim::trigger_runtime::TriggerRuntime;
 use crate::sim::vision::FogState;
@@ -23,7 +23,6 @@ use crate::sim::world::ObjectSubstrate;
 use crate::sim::world::SimSoundEvent;
 use crate::sim::world::gated::DebugTools;
 use crate::sim::world::gated::LifecycleTestEvents;
-use crate::sim::world::path_grid_snapshot;
 #[cfg(any(test, feature = "test-support"))]
 use crate::sim::world::trace_lifecycle_for_test;
 use crate::sim::{
@@ -47,7 +46,7 @@ pub(crate) fn selected_head(
     )
 }
 
-fn head_at_surface(input: DriveCoord, slot: u8, z: i32) -> DriveCoord {
+pub(super) fn head_at_surface(input: DriveCoord, slot: u8, z: i32) -> DriveCoord {
     let (x, y) = crate::util::lepton::subcell_offset(slot);
     DriveCoord {
         x: (input.x & !255).wrapping_add(x),
@@ -64,6 +63,18 @@ pub(crate) fn raw_at(
     terrain: Option<&ResolvedTerrainGrid>,
     fallback: Option<&PathGrid>,
 ) {
+    let (key, layer, mask) = raw_receiver(coord, put, terrain, fallback);
+    raw.write_occupant(key, layer, mask, Some(owner), put);
+}
+
+/// The Cell, plane and sub-cell bit an infantryman's Mark (`put`) or Clear
+/// at `coord` writes ([`raw_at`]).
+pub(super) fn raw_receiver(
+    coord: DriveCoord,
+    put: bool,
+    terrain: Option<&ResolvedTerrainGrid>,
+    fallback: Option<&PathGrid>,
+) -> (RawCellKey, super::locomotor::MovementLayer, u8) {
     let cell = ((coord.x / 256) as u16, (coord.y / 256) as u16);
     // The native leaves select the Cell before ground height and raw plane.
     let identity = terrain.map(|t| t.native_cell_identity((cell.0 as i16, cell.1 as i16)));
@@ -93,7 +104,70 @@ pub(crate) fn raw_at(
     } else {
         super::locomotor::MovementLayer::Ground
     };
-    raw.write_occupant(key, layer, mask, Some(owner), put);
+    (key, layer, mask)
+}
+
+/// The ground-plane Marks the infantry on the map hold, one per man, for
+/// [`RawCellOccupationGrid::rebuild_infantry_counts`] after a load: each
+/// infantryman out of Limbo (and neither falling nor in a tube) holds his
+/// Mark where his locomotor's Limbo would clear it. Fly and Rocket hold none;
+/// Jumpjet holds a mark only when grounded or landing-latched; Teleport marks
+/// its resolved destination when set.
+pub(crate) fn infantry_ground_raw_marks(
+    entities: &crate::sim::entity_store::EntityStore,
+    terrain: Option<&ResolvedTerrainGrid>,
+    fallback: Option<&PathGrid>,
+) -> Vec<RawCellKey> {
+    use crate::rules::locomotor_type::LocomotorKind;
+    entities
+        .values_of_category(crate::map::entities::EntityCategory::Infantry)
+        .filter_map(|entity| {
+            let (_, status) = entities.get_with_status(entity.stable_id())?;
+            if status.in_limbo() || entity.is_falling_down() || entity.active_tube().is_some() {
+                return None;
+            }
+            let loco = entity.locomotor.as_ref()?;
+            let current = super::foot_coordinate::current_coordinate(entity);
+            let coord = match loco.active_kind() {
+                LocomotorKind::Fly | LocomotorKind::Rocket => return None,
+                LocomotorKind::Jumpjet => {
+                    let runtime = loco.jumpjet_runtime()?;
+                    let head = runtime.coordinate(current);
+                    if head == super::foot_coordinate::NULL_COORD
+                        || (runtime.phase() != 0 && !runtime.landing_latched())
+                    {
+                        return None;
+                    }
+                    head
+                }
+                LocomotorKind::Teleport => {
+                    if crate::sim::occupancy::cell_list_layer_for_entity(entity, status, terrain)
+                        .is_none()
+                    {
+                        return None;
+                    }
+                    super::foot_coordinate::head_or_current(
+                        loco.teleport_runtime()
+                            .and_then(|runtime| runtime.resolved_destination()),
+                        current,
+                    )
+                }
+                _ => {
+                    if crate::sim::occupancy::cell_list_layer_for_entity(entity, status, terrain)
+                        .is_none()
+                    {
+                        return None;
+                    }
+                    super::foot_coordinate::head_or_current(
+                        super::foot_coordinate::stored_head(entity),
+                        current,
+                    )
+                }
+            };
+            let (key, layer, _) = raw_receiver(coord, true, terrain, fallback);
+            (layer == super::locomotor::MovementLayer::Ground).then_some(key)
+        })
+        .collect()
 }
 
 /// Successful fresh-head tail75BC2A..75BCBD. Facing+4C is75AE00 ->
@@ -101,6 +175,8 @@ pub(crate) fn raw_at(
 /// the physical movement adapter and the later Infantry Doing consumer.
 pub(super) fn finish_fresh_head(
     entity: &mut crate::sim::game_entity::GameEntity,
+    object_alive: bool,
+    body_facing: &mut super::FacingClass,
     native_frame: u32,
 ) -> bool {
     let Some(loco) = entity.locomotor.as_mut() else {
@@ -114,7 +190,7 @@ pub(super) fn finish_fresh_head(
         return false;
     };
     loco.begin_walk_motion();
-    if entity.lifecycle.object_alive() {
+    if object_alive {
         let current = super::ground_pose::position_world_coord(&entity.position);
         let facing = crate::util::direction_tables::facing16_from_delta(
             head.x.wrapping_sub(current.x),
@@ -122,12 +198,12 @@ pub(super) fn finish_fresh_head(
         );
         if mech {
             // Mech 5B10F7..5B111C sets the target and waits for its hull.
-            super::drive_do_turn(entity, facing, native_frame);
-            if entity.body_facing.is_rotating(native_frame) {
+            super::drive_do_turn(body_facing, facing, native_frame);
+            if body_facing.is_rotating(native_frame) {
                 return true;
             }
         } else {
-            super::locomotor_turn::walk_do_turn(entity, facing, native_frame);
+            super::locomotor_turn::walk_do_turn(body_facing, facing, native_frame);
         }
         entity
             .foot_speed
@@ -154,8 +230,8 @@ pub(crate) fn release_walk_occupation_before_foot_limbo(
 ) {
     #[cfg(not(any(test, feature = "test-support")))]
     let _ = lifecycle_test_events;
-    let Some((owner, coord)) = entities.get(id).and_then(|e| {
-        if e.lifecycle.in_limbo() {
+    let Some((owner, coord)) = entities.get_with_status(id).and_then(|(e, status)| {
+        if status.in_limbo() {
             return None;
         }
         let loco = e.locomotor.as_ref()?;
@@ -227,14 +303,15 @@ pub(crate) fn walk_find_sub_cell_dest(
             registry,
         );
     }
-    let grid = path_grid_snapshot(path_grid_slot);
+    let grid = path_grid_slot.as_deref();
     let selection = select_step_head_at(
         &mut substrate.entities,
+        &substrate.slave_managers,
         id,
         &substrate.occupancy,
         &mut substrate.raw_cell_occupation,
         resolved_terrain.as_ref(),
-        grid.as_deref(),
+        grid,
         rules,
         interner,
         &mut *rng,
@@ -268,7 +345,7 @@ pub(crate) fn walk_find_sub_cell_dest(
         id,
         &mut substrate.raw_cell_occupation,
         resolved_terrain.as_ref(),
-        grid.as_deref(),
+        grid,
     ))
 }
 
@@ -300,7 +377,7 @@ pub(crate) fn foot_force_immediate_destination(
     alliances: &HouseAlliances,
     lifecycle_test_events: &mut LifecycleTestEvents,
     sounds: &mut FrameChannel<SimSoundEvent>,
-    teams: &TeamScriptVm,
+    teams: &dyn TeamRoster,
     houses: &Houses,
     zone_grid: Option<&ZoneGrid>,
     path_grid_slot: &Option<std::sync::Arc<crate::sim::pathfinding::PathGrid>>,
@@ -410,7 +487,6 @@ mod tests {
         {
             let mut actor =
                 crate::sim::game_entity::GameEntity::test_default(1, "E1", "Owner", 9, 10);
-            actor.lifecycle.set_object_alive_for_test(false);
             actor.locomotor = Some(super::super::locomotor::LocomotorState::for_test_kind(
                 crate::rules::locomotor_type::LocomotorKind::Walk,
             ));
@@ -426,8 +502,9 @@ mod tests {
                 .navigation
                 .path_runtime_mut()
                 .set_scold_latch_for_test(row["supplied_byte"].as_u64().unwrap() as u8);
-            let body_before = actor.body_facing;
-            assert!(finish_fresh_head(&mut actor, 100));
+            let mut body_facing = super::super::FacingClass::default();
+            let body_before = body_facing;
+            assert!(finish_fresh_head(&mut actor, false, &mut body_facing, 100));
             assert_eq!(
                 u64::from(actor.navigation.path_runtime().scold_latch_raw()),
                 row["final_byte"].as_u64().unwrap()
@@ -440,7 +517,7 @@ mod tests {
                 actor.foot_speed.applied_fraction(),
                 SimFixed::from_num(row["speed_fraction"].as_f64().unwrap())
             );
-            assert_eq!(actor.body_facing, body_before, "a dead owner turns nothing");
+            assert_eq!(body_facing, body_before, "a dead owner turns nothing");
             checked += 1;
         }
         assert_eq!(checked, 3);
@@ -477,7 +554,8 @@ mod tests {
         master.set_type_ref_for_test(interner.intern("MASTER"));
         let slav = interner.intern("SLAV");
         // An existing manager that does not hold the slave refuses it.
-        master.install_slave_manager(Box::new(SlaveManager::new(slav, [None; 0], 0, 0, 0)));
+        let mut slave_managers = crate::sim::slave_manager::SlaveManagerStore::default();
+        slave_managers.install_record_for_test(1, SlaveManager::new(slav, [None; 0], 0, 0, 0));
         entities.insert(master);
         let mut slave = GameEntity::test_default(2, "SLAV", "Owner", 3, 4);
         slave.set_owner_for_test(owner);
@@ -493,7 +571,10 @@ mod tests {
                 0,
                 Some((3, 4)),
             ));
-        *slave.seldom.slave = crate::sim::slave_manager::SlaveLink::for_test(Some(1), Vec::new());
+        slave.set_slave_for_test(crate::sim::slave_manager::SlaveLink::for_test(
+            Some(1),
+            Vec::new(),
+        ));
         let current = super::super::ground_pose::position_world_coord(&slave.position);
         entities.insert(slave);
         let terrain = ResolvedTerrainGrid::from_cells(
@@ -523,6 +604,7 @@ mod tests {
         let rng_before = rng.logical_state();
         assert!(!prepare_step_head(
             &mut entities,
+            &slave_managers,
             2,
             &occupancy,
             &mut raw,
@@ -537,12 +619,10 @@ mod tests {
             4,
             "failed selection restores the cleared current slot"
         );
-        entities
-            .get_mut(1)
-            .unwrap()
-            .install_slave_manager(Box::new(SlaveManager::new(slav, [Some(2)], 0, 0, 0)));
+        slave_managers.install_record_for_test(1, SlaveManager::new(slav, [Some(2)], 0, 0, 0));
         assert!(prepare_step_head(
             &mut entities,
+            &slave_managers,
             2,
             &occupancy,
             &mut raw,
@@ -669,13 +749,13 @@ mod tests {
                 0
             };
             let mut raw = RawCellOccupationGrid::default();
-            raw.mark_ground_infantry(
+            raw.mark_ground_infantry_for_test(
                 10,
                 10,
                 i["ground"].as_u64().unwrap() as u8,
                 InternedId::from_index(41),
             );
-            raw.mark_deck_infantry(
+            raw.mark_deck_infantry_for_test(
                 10,
                 10,
                 i["deck"].as_u64().unwrap() as u8,
@@ -766,15 +846,16 @@ mod tests {
             let input = &row["input"];
             let mut entity = GameEntity::test_default(1, "E1", "Owner", 9, 10);
             entity.set_category_for_test(crate::map::entities::EntityCategory::Infantry);
+            let mut hot = crate::sim::entity_store::HotRow::default();
             if input["infantry_constructor_facing"]
                 .as_bool()
                 .unwrap_or(false)
             {
-                // The Infantry constructor's rate 127 (`0x00517BC5`).
-                entity.set_body_facing_rot(0);
+                // Infantry default turn rate (127).
+                hot.configure_body_facing_rot(entity.category(), 0);
             } else {
                 // Retain the older corpus's explicitly supplied rate0 owner.
-                entity.body_facing = super::super::FacingClass::new(0, 0);
+                *hot.body_facing_mut() = super::super::FacingClass::new(0, 0);
             }
             entity.set_owner_for_test(InternedId::from_index(41));
             entity
@@ -796,7 +877,7 @@ mod tests {
                     y: 2688,
                     z: 260,
                 }));
-            entity.mission.apply_test_fixture(MissionTestFixture {
+            hot.mission_mut_for_test().apply_test_fixture(MissionTestFixture {
                 current: MissionId::from_raw(input["mission"].as_i64().unwrap_or(1) as i32),
                 queued: MissionId::NONE,
                 suspended: MissionId::NONE,
@@ -833,11 +914,13 @@ mod tests {
                 row["initial_raw"].as_u64().unwrap() as u8
             );
             let mut entities = EntityStore::new();
-            entities.insert(entity);
+            entities.insert_with_hot_for_test(entity, hot);
+            let slave_managers = crate::sim::slave_manager::SlaveManagerStore::default();
             let mut rng = crate::sim::rng::SimRng::new(input["seed"].as_u64().unwrap_or(31));
             assert_native_rng(&rng, row["rng_before"].as_str().unwrap());
             assert!(prepare_step_head(
                 &mut entities,
+                &slave_managers,
                 1,
                 &OccupancyGrid::default(),
                 &mut raw,
@@ -847,8 +930,9 @@ mod tests {
                 &StringInterner::new(),
                 &mut rng
             ));
-            let entity = entities.get_mut(1).unwrap();
-            assert!(finish_fresh_head(entity, 100));
+            let alive = entities.is_object_alive(1);
+            let (entity, body_facing) = entities.get_mut_with_body_facing(1).unwrap();
+            assert!(finish_fresh_head(entity, alive, body_facing, 100));
             assert_eq!(
                 super::super::ground_pose::position_world_coord(&entity.position),
                 coord(&row["current"])
@@ -861,10 +945,7 @@ mod tests {
                 entity.locomotor.as_ref().unwrap().walk_animation_moving(),
                 Some(row["motion"] == 1)
             );
-            assert_eq!(
-                serde_json::to_value(entity.body_facing).unwrap(),
-                row["facing"]
-            );
+            assert_eq!(serde_json::to_value(*body_facing).unwrap(), row["facing"]);
             assert_eq!(
                 entity.foot_speed.applied_fraction(),
                 SimFixed::from_num(row["speed_fraction"].as_f64().unwrap())
@@ -929,8 +1010,8 @@ mod tests {
             z: 0,
         };
         raw_at(&mut raw, owner, coord, true, None, None);
-        raw.mark_ground_infantry(3, 4, 8, other);
-        raw.mark_deck_infantry(3, 4, 4, owner);
+        raw.mark_ground_infantry_for_test(3, 4, 8, other);
+        raw.mark_deck_infantry_for_test(3, 4, 4, owner);
         raw_at(&mut raw, owner, coord, false, None, None);
         assert_eq!(raw.ground_bits(3, 4), 8);
         assert_eq!(raw.ground_infantry_owner(3, 4), Some(other));
@@ -996,7 +1077,7 @@ mod tests {
             &sim.house_alliances,
             &mut sim.lifecycle_test_events,
             &mut sim.sound_events,
-            &sim.team_script_vm,
+            &*sim.team_script_vm,
             &sim.houses,
             sim.map.zone_grid.as_ref(),
             &sim.map.path_grid,
@@ -1023,6 +1104,7 @@ mod tests {
 #[cfg(any(test, feature = "test-support"))]
 pub(super) fn prepare_step_head(
     entities: &mut crate::sim::entity_store::EntityStore,
+    slave_managers: &crate::sim::slave_manager::SlaveManagerStore,
     id: u64,
     occupancy: &crate::sim::occupancy::OccupancyGrid,
     raw: &mut RawCellOccupationGrid,
@@ -1058,7 +1140,8 @@ pub(super) fn prepare_step_head(
         z: current.z,
     };
     prepare_step_head_at(
-        entities, id, occupancy, raw, terrain, grid, rules, interner, rng, input,
+        entities, slave_managers, id, occupancy, raw, terrain, grid, rules, interner, rng,
+        input,
     )
 }
 
@@ -1083,6 +1166,7 @@ pub(super) enum StepHead {
 /// [`crate::sim::world::Simulation::walk_find_sub_cell_dest`].
 pub(super) fn select_step_head_at(
     entities: &mut crate::sim::entity_store::EntityStore,
+    slave_managers: &crate::sim::slave_manager::SlaveManagerStore,
     id: u64,
     occupancy: &crate::sim::occupancy::OccupancyGrid,
     raw: &mut RawCellOccupationGrid,
@@ -1096,9 +1180,11 @@ pub(super) fn select_step_head_at(
     use super::locomotor::MovementLayer;
     use crate::map::entities::EntityCategory;
     use crate::rules::locomotor_type::LocomotorKind;
-    let Some(entity) = entities.get(id) else {
+    let Some((entity, hot)) = entities.get_with_hot(id) else {
         return StepHead::Done(false);
     };
+    let status = hot.status();
+    let entity_mission = hot.mission();
     let Some(loco) = entity.locomotor.as_ref() else {
         return StepHead::Done(true);
     };
@@ -1129,7 +1215,7 @@ pub(super) fn select_step_head_at(
     // else queued); this reads current. They differ only while current is
     // NONE with one of these missions queued, before the first Commence
     // (rare): native already grants the target cell's priority, VERA waits.
-    if [7, 8, 9, 11, 25].contains(&entity.mission.current().raw()) {
+    if [7, 8, 9, 11, 25].contains(&entity_mission.current().raw()) {
         let target = match entity.navigation.nav_com() {
             Some(crate::sim::components::NavTargetRef::Object { id }) => entities.get(id),
             _ => None,
@@ -1160,6 +1246,7 @@ pub(super) fn select_step_head_at(
     if let Some(terrain) = terrain {
         let query = crate::sim::slave_deposit::SlaveDepositQuery {
             entities,
+            slave_managers,
             occupancy,
             terrain,
             rules,
@@ -1199,7 +1286,7 @@ pub(super) fn select_step_head_at(
             // layer when the elevations are equally close.
             match current.z.abs_diff(deck).cmp(&current.z.abs_diff(ground)) {
                 std::cmp::Ordering::Less => true,
-                std::cmp::Ordering::Equal => entity.on_bridge(),
+                std::cmp::Ordering::Equal => status.on_bridge(),
                 std::cmp::Ordering::Greater => false,
             }
         } else {
@@ -1275,6 +1362,7 @@ pub(super) fn commit_walk_head(
 #[cfg(any(test, feature = "test-support"))]
 pub(super) fn prepare_step_head_at(
     entities: &mut crate::sim::entity_store::EntityStore,
+    slave_managers: &crate::sim::slave_manager::SlaveManagerStore,
     id: u64,
     occupancy: &crate::sim::occupancy::OccupancyGrid,
     raw: &mut RawCellOccupationGrid,
@@ -1287,6 +1375,7 @@ pub(super) fn prepare_step_head_at(
 ) -> bool {
     match select_step_head_at(
         entities,
+        slave_managers,
         id,
         occupancy,
         raw,

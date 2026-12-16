@@ -74,8 +74,8 @@ fn test_rules_with_spread() -> RuleSet {
 fn test_weapon_fire_destroys_ore_in_spread() {
     let rules = test_rules_with_spread();
     let mut store = EntityStore::new();
-    store.insert(make_entity(1, "MTNK", 5, 5, 300));
-    store.insert(make_entity(2, "MTNK", 8, 5, 300));
+    insert_live(&mut store, make_entity(1, "MTNK", 5, 5, 300));
+    insert_live(&mut store, make_entity(2, "MTNK", 8, 5, 300));
     let mut interner = test_interner();
     install_entity_attack_target_for_test(&mut store, 1, 2);
 
@@ -154,8 +154,8 @@ fn build_minimal_sim_with_gawall(rx: u16, ry: u16) -> (Simulation, RuleSet, Over
     let mut grid = OverlayGrid::new(10, 10);
     // Place GAWALL (overlay_id=2). Initial frame = 0 (isolated, stage 0).
     grid.place_overlay(rx, ry, 2, 0);
-    *sim.map.overlay_grid = Some(grid);
-    *sim.map.resolved_terrain = Some(crate::sim::tiberium::test_support::flat_terrain(10, 10));
+    sim.map.overlay_grid = Some(grid);
+    sim.map.resolved_terrain = Some(crate::sim::tiberium::test_support::flat_terrain(10, 10));
 
     (sim, rules, registry)
 }
@@ -163,24 +163,32 @@ fn build_minimal_sim_with_gawall(rx: u16, ry: u16) -> (Simulation, RuleSet, Over
 /// A world with overlay `overlay_id` at (5,5) on flat 10x10 terrain and a
 /// `veh_type` vehicle (id 2) standing on it, its crusher flag and locomotor
 /// taken from the type.
-fn vehicle_on_overlay(rules: &RuleSet, veh_type: &str, overlay_id: u8) -> Simulation {
+fn vehicle_on_overlay(
+    rules: &RuleSet,
+    veh_type: &str,
+    overlay_id: crate::rules::overlay_types::OverlayId,
+) -> Simulation {
     let mut sim = Simulation::new();
     let mut grid = OverlayGrid::new(10, 10);
     grid.place_overlay(5, 5, overlay_id, 0);
-    *sim.map.overlay_grid = Some(grid);
-    *sim.map.resolved_terrain = Some(crate::sim::tiberium::test_support::flat_terrain(10, 10));
+    sim.map.overlay_grid = Some(grid);
+    sim.map.resolved_terrain = Some(crate::sim::tiberium::test_support::flat_terrain(10, 10));
     let owner_id = sim.interner.intern("Test");
     let obj = rules.object(veh_type).expect("veh object");
     let veh_type_id = sim.interner.intern(veh_type);
     let mut veh = GameEntity::test_default(2, veh_type, "Test", 5, 5);
     // PerCell belongs to an on-map live owner. The old global sweep also
     // inspected ctor-limbo fixtures; the canonical callback must not do so.
-    veh.lifecycle.set_in_limbo_for_test(false);
     veh.set_owner_for_test(owner_id);
     veh.set_type_ref_for_test(veh_type_id);
-    veh.mover_facts.set_regular_crusher_for_test(obj.crusher);
     veh.locomotor = Some(crate::sim::movement::locomotor::LocomotorState::from_object_type(obj, 0));
-    sim.substrate.entities.insert(veh);
+    let veh_id = veh.stable_id();
+    insert_live(&mut sim.substrate.entities, veh);
+    sim.substrate
+        .entities
+        .mover_facts_mut_for_test(veh_id)
+        .unwrap()
+        .set_regular_crusher_for_test(obj.crusher);
     sim.substrate.entities.rebuild_class_registries();
     sim
 }
@@ -299,9 +307,12 @@ fn crusher_driveover_destroys_wall_but_noncrusher_does_not() {
     let build = |veh_type: &str| -> Simulation {
         let mut sim = vehicle_on_overlay(&rules, veh_type, 2);
         let obj = rules.object(veh_type).expect("veh object");
-        let veh = sim.substrate.entities.get_mut(2).unwrap();
-        veh.mover_facts.set_omni_crusher_for_test(obj.omni_crusher);
-        veh.health = Health::new(300);
+        *sim.substrate.entities.health_mut_for_test(2).unwrap() = Health::new(300);
+        sim.substrate
+            .entities
+            .mover_facts_mut_for_test(2)
+            .unwrap()
+            .set_omni_crusher_for_test(obj.omni_crusher);
         sim
     };
 
@@ -341,8 +352,8 @@ fn crusher_driveover_destroys_wall_but_noncrusher_does_not() {
     assert!(
         sim.substrate
             .entities
-            .get(2)
-            .is_some_and(|e| e.health.current() == 300),
+            .health(2)
+            .is_some_and(|h| h.current() == 300),
         "crusher takes no damage from crushing the wall"
     );
     let walls_left = sim
@@ -374,6 +385,79 @@ fn crusher_driveover_destroys_wall_but_noncrusher_does_not() {
     );
 }
 
+/// A crusher's wall crush (`CellClass::DestroyOverlay` at `0x0073B056`) has
+/// no cell-target detach sweep, so a tank force-firing the crushed wall keeps
+/// its Cell target; Fix Original Gameplay Bugs sweeps every wall the crush
+/// destroys (Phobos `0x480EF6`).
+#[test]
+fn crushed_wall_keeps_its_attacker_on_the_ground_natively() {
+    crushed_wall_detaches_its_attacker_with(false);
+}
+
+#[test]
+fn fix_original_bugs_detaches_the_attacker_of_a_crushed_wall() {
+    crushed_wall_detaches_its_attacker_with(true);
+}
+
+fn crushed_wall_detaches_its_attacker_with(fix: bool) {
+    let ini = IniFile::from_str(
+        "[InfantryTypes]\n\
+         [VehicleTypes]\n0=BFRT\n1=MTNK\n\
+         [AircraftTypes]\n\
+         [BuildingTypes]\n0=GAWALL\n\
+         [OverlayTypes]\n0=GASAND\n1=CYCL\n2=GAWALL\n\
+         [GAWALL]\nStrength=400\nArmor=concrete\nWall=yes\nDamageLevels=4\n\
+         [BFRT]\nCrusher=yes\nMovementZone=CrusherAll\nLocomotor={4A582741-9839-11D1-B709-00A024DDAFD1}\n\
+         [MTNK]\nLocomotor={4A582741-9839-11D1-B709-00A024DDAFD1}\n",
+    );
+    let mut rules = RuleSet::from_ini(&ini).expect("rules parse");
+    rules.general.fix_original_bugs = fix;
+    assert_eq!(rules.detaches_destroyed_wall_targets(), fix);
+    let registry = OverlayTypeRegistry::from_ini(&ini, None);
+    let mut sim = vehicle_on_overlay(&rules, "BFRT", 2);
+    sim.substrate
+        .entities
+        .mover_facts_mut_for_test(2)
+        .unwrap()
+        .set_omni_crusher_for_test(rules.object("BFRT").unwrap().omni_crusher);
+    let mut shooter = GameEntity::test_default(3, "MTNK", "Test", 1, 1);
+    shooter.set_type_ref_for_test(sim.interner.intern("MTNK"));
+    sim.substrate.entities.insert(shooter);
+    sim.substrate
+        .entities
+        .status_mut_for_test(3)
+        .unwrap()
+        .lifecycle_mut_for_test()
+        .set_in_limbo_for_test(false);
+    sim.substrate
+        .entities
+        .attack_target_mut_for_test(3)
+        .unwrap()
+        .set_for_test(Some(TargetKind::Cell(5, 5)));
+    sim.substrate.entities.rebuild_class_registries();
+
+    sim.per_cell_process(
+        2,
+        crate::sim::movement::PerCellReason::TurnComplete,
+        &rules,
+        Some(&registry),
+        &mut crate::sim::world::FrameEffects::default(),
+    )
+    .unwrap();
+
+    assert_eq!(
+        sim.map.overlay_grid.as_ref().unwrap().cell(5, 5).overlay_id,
+        None,
+        "the crusher removed the wall"
+    );
+    let target = sim.substrate.entities.attack_target(3).unwrap().target();
+    if fix {
+        assert_eq!(target, None, "the sweep drops the vanished wall");
+    } else {
+        assert_eq!(target, Some(TargetKind::Cell(5, 5)));
+    }
+}
+
 /// `UnitClass::PerCellProcess @ 0x0073B013..B034`: a `Crushable=yes` overlay
 /// (fences, sandbags) falls to any crusher whatever its locomotor, a plain
 /// `Wall=yes` overlay only to a `MovementZone=CrusherAll` one; the overlay
@@ -400,7 +484,9 @@ fn crushable_fence_falls_to_any_crusher_and_plays_its_crush_sound() {
         Some("WallCrushBlack")
     );
 
-    let build = |veh_type: &str, overlay_id: u8| vehicle_on_overlay(&rules, veh_type, overlay_id);
+    let build = |veh_type: &str, overlay_id: crate::rules::overlay_types::OverlayId| {
+        vehicle_on_overlay(&rules, veh_type, overlay_id)
+    };
     let wall_present = |sim: &Simulation| -> bool {
         sim.map
             .overlay_grid
@@ -500,7 +586,7 @@ fn crushable_fence_falls_to_any_crusher_and_plays_its_crush_sound() {
         sim.entities()
             .get(2)
             .unwrap()
-            .rocking
+            .rocking()
             .unwrap()
             .native_bits()[3],
         u32::from_str_radix(expected["output"]["velocity_bits"].as_str().unwrap(), 16).unwrap()
@@ -528,7 +614,7 @@ fn build_minimal_sim_with_gawall_seeded(
 #[test]
 fn wall_damage_deterministic_across_replays() {
     let seed: u64 = 0x1234_5678;
-    let snapshot_a: (Option<u8>, u8) = {
+    let snapshot_a: (Option<crate::rules::overlay_types::OverlayId>, u8) = {
         let (mut sim, rules, registry) = build_minimal_sim_with_gawall_seeded(5, 5, seed);
         for _ in 0..5 {
             sim.apply_wall_damage(WallPointerTarget::Real(5, 5), 100, &rules, &registry);
@@ -536,7 +622,7 @@ fn wall_damage_deterministic_across_replays() {
         let cell = sim.map.overlay_grid.as_ref().unwrap().cell(5, 5);
         (cell.overlay_id, cell.overlay_data)
     };
-    let snapshot_b: (Option<u8>, u8) = {
+    let snapshot_b: (Option<crate::rules::overlay_types::OverlayId>, u8) = {
         let (mut sim, rules, registry) = build_minimal_sim_with_gawall_seeded(5, 5, seed);
         for _ in 0..5 {
             sim.apply_wall_damage(WallPointerTarget::Real(5, 5), 100, &rules, &registry);
@@ -618,5 +704,126 @@ fn a_drive_crusher_without_crusherall_leaves_a_plain_wall_standing() {
     assert!(
         !wall_present(&fortress),
         "the Battle Fortress is CrusherAll, so the same wall falls to it"
+    );
+}
+
+#[test]
+fn collapse_isolated_fences_rule_controls_tank_crush_and_aoe_destruction() {
+    let mut config_hashes = Vec::new();
+    for (general_line, collapse) in [("", true), ("CollapseIsolatedFences=no\n", false)] {
+        let ini = IniFile::from_str(&format!(
+            "[General]\n{general_line}\
+             [InfantryTypes]\n\
+             [VehicleTypes]\n0=HTNK\n\
+             [AircraftTypes]\n\
+             [BuildingTypes]\n\
+             [Warheads]\n0=WADWH\n\
+             [WADWH]\nWallAbsoluteDestroyer=yes\nCellSpread=0\n\
+             [OverlayTypes]\n0=CAFNCP\n\
+             [CAFNCP]\nStrength=100\nWall=yes\nCrushable=yes\n\
+             [HTNK]\nCrusher=yes\nMovementZone=Destroyer\nLocomotor={{4A582741-9839-11D1-B709-00A024DDAFD1}}\n",
+        ));
+        let rules = RuleSet::from_ini(&ini).expect("fence collapse rules");
+        assert_eq!(rules.general.collapse_isolated_fences, collapse);
+        config_hashes.push(rules.simulation_config_hash());
+        let registry = OverlayTypeRegistry::from_ini(&ini, None);
+        let cafncp = registry.id_for_name("CAFNCP").unwrap();
+
+        // 1. Tank crush via per_cell_process on a 3-cell fence line (5,5)-(6,5)-(7,5).
+        let mut sim = vehicle_on_overlay(&rules, "HTNK", cafncp);
+        {
+            let grid = sim.map.overlay_grid.as_mut().unwrap();
+            grid.place_overlay(5, 5, cafncp, 0x02);
+            grid.place_overlay(6, 5, cafncp, 0x0A);
+            grid.place_overlay(7, 5, cafncp, 0x08);
+        }
+        sim.per_cell_process(
+            2,
+            crate::sim::movement::PerCellReason::TurnComplete,
+            &rules,
+            Some(&registry),
+            &mut crate::sim::world::FrameEffects::default(),
+        )
+        .unwrap();
+        assert_eq!(
+            sim.map.overlay_grid.as_ref().unwrap().cell(5, 5).overlay_id,
+            None
+        );
+        assert_eq!(
+            sim.map.overlay_grid.as_ref().unwrap().cell(6, 5).overlay_id,
+            Some(cafncp),
+            "middle post stays while still connected to (7,5)"
+        );
+        sim.substrate
+            .entities
+            .get_mut(2)
+            .unwrap()
+            .position
+            .set_rx_for_test(6);
+        sim.per_cell_process(
+            2,
+            crate::sim::movement::PerCellReason::TurnComplete,
+            &rules,
+            Some(&registry),
+            &mut crate::sim::world::FrameEffects::default(),
+        )
+        .unwrap();
+        let remaining = sim.map.overlay_grid.as_ref().unwrap().cell(7, 5);
+        if collapse {
+            assert_eq!(
+                remaining.overlay_id, None,
+                "lone fence post should collapse by default"
+            );
+            assert_eq!(remaining.overlay_data, 0);
+        } else {
+            assert_eq!(
+                remaining.overlay_id,
+                Some(cafncp),
+                "CollapseIsolatedFences=no leaves lone fence post"
+            );
+            assert_eq!(remaining.overlay_data, 0x00);
+        }
+
+        // 2. AoE / weapon destruction on a 2-cell fence line (5,5)-(6,5).
+        let mut grid = OverlayGrid::new(10, 10);
+        grid.place_overlay(5, 5, cafncp, 0x02);
+        grid.place_overlay(6, 5, cafncp, 0x08);
+        let mut terrain = crate::sim::tiberium::test_support::flat_terrain(10, 10);
+        let mut rng = SimRng::new(7);
+        let mut entities = EntityStore::new();
+        let mut interner = StringInterner::new();
+        let warhead = rules.warhead("WADWH").unwrap();
+        let _ = combat_aoe::apply_aoe_damage(
+            &mut entities,
+            5,
+            5,
+            100,
+            warhead,
+            &rules,
+            &mut interner,
+            "Test",
+            combat_aoe::AoELayerContext {
+                terrain: Some(&mut terrain),
+                overlay_grid: Some(&mut grid),
+                overlay_registry: Some(&registry),
+                scenario_rng: Some(&mut rng),
+                ..combat_aoe::AoELayerContext::default()
+            },
+        );
+        assert_eq!(grid.cell(5, 5).overlay_id, None);
+        if collapse {
+            assert_eq!(
+                grid.cell(6, 5).overlay_id,
+                None,
+                "AoE should collapse lone neighbor by default"
+            );
+        } else {
+            assert_eq!(grid.cell(6, 5).overlay_id, Some(cafncp));
+            assert_eq!(grid.cell(6, 5).overlay_data, 0x00);
+        }
+    }
+    assert_ne!(
+        config_hashes[0], config_hashes[1],
+        "explicit CollapseIsolatedFences=no must hash differently from default"
     );
 }

@@ -4,10 +4,20 @@ use crate::rules::ruleset::RuleSet;
 use crate::sim::building_art::set_building_stuff_enabled;
 use crate::sim::entity_store::EntityStore;
 use crate::sim::game_entity::GameEntity;
+use crate::sim::house_diplomacy::HouseAlliances;
+use crate::sim::houses::Houses;
 use crate::sim::intern::StringInterner;
-use crate::sim::world::CallFollowUps;
+use crate::sim::light_sources::LightingSources;
+use crate::sim::power_system::PowerStates;
+use crate::sim::scenario_session::ScenarioSession;
+use crate::sim::vision::FogState;
+use crate::sim::world::FrameChannel;
+use crate::sim::world::FrameEffects;
+use crate::sim::world::Simulation;
+use crate::sim::world::WorldMap;
 use crate::sim::world::house_is_human_player;
-use crate::sim::world::{FrameEffects, SimSoundEvent, Simulation};
+use crate::sim::world::lifecycle::LifecycleOutput;
+use crate::sim::world::{CallFollowUp, CallFollowUps};
 
 /// Saves historically stored the online latch as a one-byte bool.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -121,14 +131,17 @@ impl GameEntity {
     /// Phobos `TechnoExt::IsActive` (`src/Ext/Techno/Body.cpp`) plus the power
     /// plant enhancer loops' `HasPower` (Building+660) gate. Phobos tests
     /// TemporalTargetingMe and IsBeingWarpedOut independently.
-    #[cfg(feature = "phobos")]
-    pub fn is_power_plant_enhancer_active(&self) -> bool {
-        self.is_active()
-            && self.health.current() > 0
-            && !self.lifecycle.in_limbo()
-            && self.temporal.chain_head().is_none()
-            && !self.is_warped_out()
-            && !self.deactivated.is_offline()
+    pub fn is_power_plant_enhancer_active(
+        &self,
+        status: crate::sim::entity_store::HotStatus,
+        health: crate::sim::combat::Health,
+    ) -> bool {
+        status.is_active()
+            && health.is_alive()
+            && !status.in_limbo()
+            && self.temporal().chain_head().is_none()
+            && !status.is_warped_out()
+            && !status.is_offline()
             && self.emp_remaining() <= 0
             && self.building_online()
     }
@@ -140,38 +153,16 @@ impl GameEntity {
 }
 
 impl Simulation {
-    /// GoOffline452360: only positive native PowerDrain or Powered types
-    /// can turn off. Return the actual transition, not Execute61's receipt.
-    pub(crate) fn go_building_offline(
+    /// GoOffline452360 with its follow-ups: building `id` turns off when it
+    /// can (`set_building_offline`), then the follow-ups it leaves drain
+    /// (`apply_call_follow_ups`). Whether it turned off.
+    pub fn go_building_offline(
         &mut self,
         id: u64,
         rules: &RuleSet,
         effects: &mut FrameEffects<'_>,
     ) -> bool {
-        let Some(entity) = self.substrate.entities.get(id) else {
-            return false;
-        };
-        if entity.category() != EntityCategory::Structure || !entity.building_online() {
-            return false;
-        }
-        let Some(object) = self.object_type(entity.type_ref(), rules) else {
-            return false;
-        };
-        if object.power_drain() <= 0 && !object.powered {
-            return false;
-        }
-        let owner = entity.owner();
-        let factory = crate::sim::production::factory_category_for_building(object);
-        self.substrate
-            .entities
-            .get_mut(id)
-            .unwrap()
-            .building
-            .building_online
-            .toggle(false, rules.ares_form());
-        Self::invalidate_house_power(&self.houses, &mut self.power_states, owner, true);
-        self.houses.request_house_tech_tree_recheck(owner);
-        set_building_stuff_enabled(
+        let turned = set_building_offline(
             &mut self.substrate,
             &self.interner,
             &self.session,
@@ -179,59 +170,101 @@ impl Simulation {
             &self.house_alliances,
             &mut self.lifecycle_outputs,
             &mut self.lighting_sources,
-            &self.houses,
-            &self.map.resolved_terrain,
-            &self.power_states,
+            &mut self.houses,
+            &self.map,
+            &mut self.power_states,
             id,
-            false,
             rules,
         );
-        self.apply_call_follow_ups(rules, effects);
-        //4523DE speaks before509140; the online arm reverses that order.
-        if house_is_human_player(&self.session, &self.houses, owner) {
-            self.sound_events.emit(SimSoundEvent::HouseEva {
-                event: "EVA_BuildingOffLine",
-                owner,
-            });
+        if turned {
+            self.apply_call_follow_ups(rules, effects);
         }
-        if let Some(category) = factory {
-            crate::sim::production::update_factory_queue(self, rules, owner, category, effects);
-        }
-        true
+        turned
     }
+}
 
-    /// GoOnline452260, also inlined by ReadINI44FC27..44FD1F. A building
-    /// held by an EMP (`+0x504` nonzero, `0x00452271`) stays off; only Ares
-    /// writes that counter.
-    pub(crate) fn go_building_online(
+/// GoOffline452360: only positive native PowerDrain or Powered types
+/// can turn off. Return the actual transition, not Execute61's receipt.
+/// Leaves any Ares sensor-array follow-ups, the EVA line (`0x4523DE`) and
+/// `Update_FactoriesQueues` (`0x509140`) in order for the caller to drain.
+pub(crate) fn set_building_offline(
+    substrate: &mut crate::sim::world::ObjectSubstrate,
+    interner: &StringInterner,
+    session: &ScenarioSession,
+    fog: &mut FogState,
+    alliances: &HouseAlliances,
+    lifecycle_outputs: &mut FrameChannel<LifecycleOutput>,
+    lighting_sources: &mut LightingSources,
+    houses: &mut Houses,
+    map: &WorldMap,
+    power_states: &mut PowerStates,
+    id: u64,
+    rules: &RuleSet,
+) -> bool {
+    let Some(entity) = substrate.entities.get(id) else {
+        return false;
+    };
+    if entity.category() != EntityCategory::Structure || !entity.building_online() {
+        return false;
+    }
+    let Some(object) = interner.object_type(entity.type_ref(), rules) else {
+        return false;
+    };
+    if object.power_drain() <= 0 && !object.powered {
+        return false;
+    }
+    let owner = entity.owner();
+    let factory = crate::sim::production::factory_category_for_building(object);
+    substrate
+        .entities
+        .get_mut(id)
+        .unwrap()
+        .building
+        .building_online
+        .toggle(false, rules.ares_form());
+    Simulation::invalidate_house_power(houses, power_states, owner, true);
+    houses.request_house_tech_tree_recheck(owner);
+    set_building_stuff_enabled(
+        substrate,
+        interner,
+        session,
+        fog,
+        alliances,
+        lifecycle_outputs,
+        lighting_sources,
+        houses,
+        &map.resolved_terrain,
+        power_states,
+        id,
+        false,
+        rules,
+    );
+    //4523DE speaks before509140; the online arm reverses that order.
+    if house_is_human_player(session, houses, owner) {
+        substrate.call_follow_ups.push(CallFollowUp::HouseEva {
+            event: "EVA_BuildingOffLine",
+            owner,
+        });
+    }
+    if let Some(category) = factory {
+        substrate
+            .call_follow_ups
+            .push(CallFollowUp::FactoryQueues { owner, category });
+    }
+    true
+}
+
+impl Simulation {
+    /// GoOnline452260 with its follow-ups: building `id` turns on when it
+    /// can (`set_building_online`), then the follow-ups it leaves drain
+    /// (`apply_call_follow_ups`). Whether it turned on.
+    pub fn go_building_online(
         &mut self,
         id: u64,
         rules: &RuleSet,
         effects: &mut FrameEffects<'_>,
     ) -> bool {
-        let Some(entity) = self.substrate.entities.get(id) else {
-            return false;
-        };
-        if entity.category() != EntityCategory::Structure
-            || entity.building_online()
-            || entity.emp_remaining() != 0
-        {
-            return false;
-        }
-        let owner = entity.owner();
-        let factory = self
-            .object_type(entity.type_ref(), rules)
-            .and_then(crate::sim::production::factory_category_for_building);
-        self.substrate
-            .entities
-            .get_mut(id)
-            .unwrap()
-            .building
-            .building_online
-            .toggle(true, rules.ares_form());
-        Self::invalidate_house_power(&self.houses, &mut self.power_states, owner, true);
-        self.houses.request_house_tech_tree_recheck(owner);
-        set_building_stuff_enabled(
+        let turned = set_building_online(
             &mut self.substrate,
             &self.interner,
             &self.session,
@@ -239,25 +272,86 @@ impl Simulation {
             &self.house_alliances,
             &mut self.lifecycle_outputs,
             &mut self.lighting_sources,
-            &self.houses,
-            &self.map.resolved_terrain,
-            &self.power_states,
+            &mut self.houses,
+            &self.map,
+            &mut self.power_states,
             id,
-            true,
             rules,
         );
-        self.apply_call_follow_ups(rules, effects);
-        if let Some(category) = factory {
-            crate::sim::production::update_factory_queue(self, rules, owner, category, effects);
+        if turned {
+            self.apply_call_follow_ups(rules, effects);
         }
-        if house_is_human_player(&self.session, &self.houses, owner) {
-            self.sound_events.emit(SimSoundEvent::HouseEva {
-                event: "EVA_BuildingOnLine",
-                owner,
-            });
-        }
-        true
+        turned
     }
+}
+
+/// GoOnline452260, also inlined by ReadINI44FC27..44FD1F. A building
+/// held by an EMP (`+0x504` nonzero, `0x00452271`) stays off; only Ares
+/// writes that counter. Leaves `Update_FactoriesQueues` (`0x509140`) and
+/// the EVA line in order for the caller to drain.
+pub(crate) fn set_building_online(
+    substrate: &mut crate::sim::world::ObjectSubstrate,
+    interner: &StringInterner,
+    session: &ScenarioSession,
+    fog: &mut FogState,
+    alliances: &HouseAlliances,
+    lifecycle_outputs: &mut FrameChannel<LifecycleOutput>,
+    lighting_sources: &mut LightingSources,
+    houses: &mut Houses,
+    map: &WorldMap,
+    power_states: &mut PowerStates,
+    id: u64,
+    rules: &RuleSet,
+) -> bool {
+    let Some(entity) = substrate.entities.get(id) else {
+        return false;
+    };
+    if entity.category() != EntityCategory::Structure
+        || entity.building_online()
+        || entity.emp_remaining() != 0
+    {
+        return false;
+    }
+    let owner = entity.owner();
+    let factory = interner
+        .object_type(entity.type_ref(), rules)
+        .and_then(crate::sim::production::factory_category_for_building);
+    substrate
+        .entities
+        .get_mut(id)
+        .unwrap()
+        .building
+        .building_online
+        .toggle(true, rules.ares_form());
+    Simulation::invalidate_house_power(houses, power_states, owner, true);
+    houses.request_house_tech_tree_recheck(owner);
+    set_building_stuff_enabled(
+        substrate,
+        interner,
+        session,
+        fog,
+        alliances,
+        lifecycle_outputs,
+        lighting_sources,
+        houses,
+        &map.resolved_terrain,
+        power_states,
+        id,
+        true,
+        rules,
+    );
+    if let Some(category) = factory {
+        substrate
+            .call_follow_ups
+            .push(CallFollowUp::FactoryQueues { owner, category });
+    }
+    if house_is_human_player(session, houses, owner) {
+        substrate.call_follow_ups.push(CallFollowUp::HouseEva {
+            event: "EVA_BuildingOnLine",
+            owner,
+        });
+    }
+    true
 }
 
 /// The Ares temporal factory refreshes

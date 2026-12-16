@@ -2,7 +2,11 @@
 //! they start from and the INI readers that fill them.
 
 use crate::rules::ini_parser::{IniFile, IniSection};
+use crate::rules::jumpjet_params::{JumpjetDefaults, JumpjetParams};
+use crate::rules::object_type::AircraftEdgeMode;
+use crate::rules::phobos_shields::{AffectedHouse, read_affected_house};
 use crate::rules::phobos_switch::phobos_read;
+use crate::rules::targeting_delay::{TargetingDelayGlobals, TargetingDelayKind};
 use crate::util::fixed_math::SimFixed;
 use crate::util::native_random::unit_draw_threshold;
 use crate::util::native_x87::{NativeF32Bits, NativeF64Bits};
@@ -54,6 +58,31 @@ pub struct GeneralRules {
     /// A Weeder building's Tiberium pip maximum
     /// (`BuildingTypeClass::GetPipMax @ 0x0045ECE0`).
     pub weed_capacity: i32,
+    /// `[General] VeinholeGrowthRate=`: frames between growth steps
+    /// (`VeinholeMonsterClass::AI`). The VERA cold default is 100; retail sets
+    /// 300.
+    pub veinhole_growth_rate: i32,
+    /// `[General] VeinholeShrinkRate=`: frames between shrink steps after
+    /// the monster's health reaches zero.
+    pub veinhole_shrink_rate: i32,
+    /// `[General] MaxVeinholeGrowth=`: maximum recorded growth count and the
+    /// mature-vein cap the growth gate leaves 100 cells of headroom below.
+    pub max_veinhole_growth: i32,
+    /// `[General] VeinDamage=`: damage each eligible cell occupier takes from
+    /// an `IsVeins=` animation every even scenario frame
+    /// (`AnimExt::VeinAttackAI`). The constructor default is 2; retail
+    /// `[General]` overrides it with 0.
+    pub vein_damage: i32,
+    /// `[General] VeinholeTypeClass=`: the TerrainType backing each veinhole
+    /// monster (retail `VEINTREE`). Empty falls back to `VEINTREE`.
+    pub veinhole_type_class: String,
+    /// `[CombatDamage] VeinholeWarhead=`: warhead used by the animation
+    /// attack. `None` leaves the animation attack inert.
+    pub veinhole_warhead: Option<String>,
+    /// `[AudioVisual] VeinAttack=`: animation spawned on a fully grown weed
+    /// cell with an eligible occupier. `None` leaves cells without an attack
+    /// animation.
+    pub vein_attack: Option<String>,
     /// `[General] RadarCombatFlashTime=`, Rules `+0x8C`: the constructor's 21
     /// (`0x0066571B`), read by ReadInteger at `0x006719A1` without a clamp.
     /// ReceiveDamage starts each Techno's radar combat flash with it.
@@ -70,9 +99,41 @@ pub struct GeneralRules {
     /// `[AudioVisual] PoseDir=`, Rules `+0x44`: the constructor's 0
     /// (`0x006656B9`), then ReadInteger (`0x00669268`) stored raw, without
     /// DeployDir's shift. An aircraft with no radio contact and no passengers
-    /// lands facing it (`AircraftClass::Landing_Direction @ 0x0041B760`,
-    /// which Fly shifts left by 13).
+    /// lands facing it (`AircraftClass::Landing_Direction @ 0x0041B760`;
+    /// VERA shifts the raw value left by 13 inside `landing_direction`).
     pub pose_dir: i32,
+    /// Phobos `[AudioVisual] PoseDir.Production=`: a nullable 256ths-of-a-circle
+    /// override for the direction a produced aircraft takes. `None` follows
+    /// [`Self::pose_dir`], as Phobos' `PoseDir_Production.Get(poseDir)` does.
+    pub pose_dir_production_override: Option<i32>,
+    /// Phobos `[AudioVisual] PoseDir.Field=`: a nullable 256ths-of-a-circle
+    /// override for the default direction of a field landing. `None` follows
+    /// `PoseDir * 32`, preserving stock's eight-way `PoseDir=`.
+    pub pose_dir_field_override: Option<i32>,
+    /// Phobos `[AudioVisual] AircraftDockingDir.DefaultToPoseDir=`: whether an
+    /// aircraft docking at a building without its own `AircraftDockingDir*`
+    /// falls through to `LandingDir`/`PoseDir` instead of the building's
+    /// current facing. Default true. A BuildingType's ART key of the same name
+    /// overrides it.
+    pub aircraft_docking_dir_default_to_pose_dir: bool,
+    /// Phobos `[AudioVisual] RadialIndicatorVisibility=`: which houses see a
+    /// building's range ring besides its owner (`RulesExt` Body.h:209,
+    /// Body.cpp:173; default Allies). The building hook is
+    /// `BuildingClass_DrawRadialIndicator_Visibility @ 0x00456776`.
+    pub radial_indicator_visibility: AffectedHouse,
+    /// Phobos `[General] AllowDeployControlledMCV=`: whether a mind-controlled
+    /// MCV may deploy and a mind-controlled Construction Yard may repack
+    /// (`RulesExt` Body.h:164, Body.cpp:249; default false). The stock gates
+    /// are `UnitClass::CanDeploySlashUnload @ 0x00700ED0` and
+    /// `BuildingClass::IsControllable @ 0x0044F614`; the deploy transaction
+    /// moves the control link to the new object (`Hooks.DeploysInto.cpp:21`).
+    pub allow_deploy_controlled_mcv: bool,
+    /// Phobos `[General] AircraftWeapon.KickOutPassengers=`: default `true`.
+    /// An aircraft firing a weapon whose `KickOutPassengers=` is unset drops a
+    /// passenger first only while this holds (`Ext/Rules/Body.h:191`,
+    /// `Body.cpp:275`; the aircraft hook is
+    /// `AircraftClass_Fire_KickOutPassengers @ 0x00415EEE`).
+    pub aircraft_weapon_kick_out_passengers: bool,
     /// Rules+48, constructor6656BD zero; AudioVisual669272..66929B reads
     /// DeployDir with ReadInteger5276D0 then wrapping SHL5, after PoseDir.
     /// Jumpjet54C765 takes the low byte; retain the raw signed stored dword.
@@ -113,11 +174,9 @@ pub struct GeneralRules {
     /// Phobos `[General] ProneSpeed.Crawls=` (default 0.67): the multiplier
     /// `InfantryClass::GetMovementSpeed @ 0x00521D80` applies to a prone
     /// infantryman whose type has `Crawls=`.
-    #[cfg(feature = "phobos")]
     pub prone_speed_crawls: f64,
     /// Phobos `[General] ProneSpeed.NoCrawls=` (default 1.5): the same
     /// multiplier for a prone type with `Crawls=no`.
-    #[cfg(feature = "phobos")]
     pub prone_speed_no_crawls: f64,
     /// `[General] VeteranROF=` — `RulesClass+0x690`, read at `0x0066EF61`.
     /// `TechnoClass::GetROF @ 0x006FCFA0` multiplies the jittered reload by it
@@ -196,6 +255,96 @@ pub struct GeneralRules {
     /// house's unit count (`+0x168`). Ctor6656B0 defaults1;
     /// ReadInt66E740 retains it. Stock5.
     pub self_heal_unit_amount: i32,
+    /// Phobos `[General] InfantryGainSelfHealCap=` — `Nullable<int>`, no cap
+    /// when unset. A set value is clamped to at least 1 at use. Phobos'
+    /// `ApplyGainedSelfHeal` counts every contributing building's
+    /// `InfantryGainSelfHeal=`, not a 0/1 boolean.
+    pub infantry_gain_self_heal_cap: Option<i32>,
+    /// Phobos `[General] UnitsGainSelfHealCap=` — the vehicle counterpart of
+    /// [`Self::infantry_gain_self_heal_cap`].
+    pub units_gain_self_heal_cap: Option<i32>,
+    /// Phobos `[General] GainSelfHealAllowMultiplayPassive=` (default true):
+    /// whether a `MultiplayPassive=yes` owner receives house self-heal and
+    /// draws its pip.
+    pub gain_self_heal_allow_multiplay_passive: bool,
+    /// Phobos `[General] GainSelfHealFromPlayerControl=` (default false):
+    /// in campaign, share buildings owned by every `PlayerControl=yes` or
+    /// human house.
+    pub gain_self_heal_from_player_control: bool,
+    /// Phobos `[General] GainSelfHealFromAllies=` (default false): share
+    /// allied houses' buildings; campaign excludes player-controlled houses.
+    pub gain_self_heal_from_allies: bool,
+    /// Phobos `[General] Explodes.KillPassengers=` (default true): whether an
+    /// exploding TechnoType kills all of its passengers. A type's own
+    /// `Explodes.KillPassengers` overrides it.
+    pub explodes_kill_passengers: bool,
+    /// Phobos `[General] Explodes.DuringBuildup=` (default true): whether a
+    /// building can explode while it is being built or sold. A building type's
+    /// own `Explodes.DuringBuildup` overrides it.
+    pub explodes_during_buildup: bool,
+    /// Phobos `[General] Parasite.AllowWaterExit=` (nullable): whether a
+    /// parasite let go in water may exit. `None` keeps the original answer,
+    /// the owner type's `Naval=` byte; a type's own key overrides this value.
+    pub parasite_allow_water_exit: Option<bool>,
+    /// Phobos `[AudioVisual] Parasite.GrappleAnim=` (`NullableIdx<AnimTypeClass>`):
+    /// outer `None` falls back to the stock `SQDG`, `Some(None)` is an explicit
+    /// `none` and suppresses the grapple animation, and `Some(Some(name))`
+    /// names a registered animation. A warhead's `Parasite.GrappleAnim` wins
+    /// over this value. Retained by the ordered Process state and projected
+    /// onto the final RuleSet.
+    pub parasite_grapple_anim: Option<Option<String>>,
+    /// Phobos `[General] CrushSlowdownMultiplier=` (nullable, default 0.2):
+    /// the speed-fraction cap while a `MovementZone=CrusherAll` vehicle slows
+    /// down for a crush. A vehicle type's own key overrides it.
+    pub crush_slowdown_multiplier: Option<f64>,
+    /// Phobos `[General] SkipCrushSlowdown=` (nullable, default false):
+    /// whether a crushing vehicle skips the crush speed cap entirely. A
+    /// vehicle type's own key overrides it.
+    pub skip_crush_slowdown: Option<bool>,
+    /// Phobos `[AudioVisual] Pips.SelfHeal.Infantry=` — the PIPS.SHP frame
+    /// pair: X is the infantry self-heal arm, Y the vehicle arm.
+    pub self_heal_pips_infantry: [i32; 2],
+    /// Phobos `[AudioVisual] Pips.SelfHeal.Units=` — same pair for vehicles.
+    pub self_heal_pips_units: [i32; 2],
+    /// Phobos `[AudioVisual] Pips.SelfHeal.Buildings=` — same pair for
+    /// buildings.
+    pub self_heal_pips_buildings: [i32; 2],
+    /// Phobos `[AudioVisual] Pips.SelfHeal.Infantry.Offset=` in pixels.
+    pub self_heal_pips_infantry_offset: [i32; 2],
+    /// Phobos `[AudioVisual] Pips.SelfHeal.Units.Offset=` in pixels.
+    pub self_heal_pips_units_offset: [i32; 2],
+    /// Phobos `[AudioVisual] Pips.SelfHeal.Buildings.Offset=` in pixels,
+    /// before the foundation-height and art-`Height` terms.
+    pub self_heal_pips_buildings_offset: [i32; 2],
+    /// Phobos `[AudioVisual] Pips.Generic.Size=` — a mobile scale row's
+    /// per-slot `(X, Y)` step in pixels (default `4,0`).
+    pub pip_generic_size: [i32; 2],
+    /// Phobos `[AudioVisual] Pips.Generic.Buildings.Size=` — a building scale
+    /// row's per-slot step (default `4,2`).
+    pub pip_generic_buildings_size: [i32; 2],
+    /// Phobos `[AudioVisual] Pips.Ammo.Size=` — a mobile ammo row's step
+    /// (default `4,0`).
+    pub pip_ammo_size: [i32; 2],
+    /// Phobos `[AudioVisual] Pips.Ammo.Buildings.Size=` — a building ammo
+    /// row's step (default `4,2`).
+    pub pip_ammo_buildings_size: [i32; 2],
+    /// Phobos `[AudioVisual] Pips.Tiberiums.Frames=` — PIPS frames per
+    /// Tiberium type, in type-index order. An empty list keeps the Phobos
+    /// fallback: frame 5 for type 1, frame 2 otherwise.
+    pub pip_tiberiums_frames: Vec<i32>,
+    /// Phobos `[AudioVisual] Pips.Tiberiums.EmptyFrame=` — the empty
+    /// Tiberium slot's PIPS frame (default 0).
+    pub pip_tiberiums_empty_frame: i32,
+    /// Phobos `[AudioVisual] Pips.Tiberiums.DisplayOrder=` — Tiberium type
+    /// indices in draw order. Duplicates and out-of-range indices are
+    /// dropped; types the list omits follow in ascending order.
+    pub pip_tiberiums_display_order: Vec<i32>,
+    /// Phobos `[AudioVisual] Pips.Tiberiums.WeedFrame=` — a Weeder's filled
+    /// PIPS frame (default 1).
+    pub pip_tiberiums_weed_frame: i32,
+    /// Phobos `[AudioVisual] Pips.Tiberiums.WeedEmptyFrame=` — a Weeder's
+    /// empty PIPS frame (default 0).
+    pub pip_tiberiums_weed_empty_frame: i32,
     /// `[General] VeteranRatio=` — how many times its own cost an object must
     /// destroy to gain one rank. `RulesClass+0x668`, read at `0x0066EEB0`.
     pub veteran_ratio: f64,
@@ -338,6 +487,42 @@ pub struct GeneralRules {
     /// house at `MaxIQLevels` (`0x004FC0FF`), and a human house's MakeAlly
     /// (`0x004F9C5F`), run Computer_Paranoid. Retail yes.
     pub paranoid: bool,
+    /// Phobos `[AI] AIAutoDeployMCV=` (default true). `RulesExt::ExtData`
+    /// reads it in `LoadBeforeTypeData`; the deploy gate is
+    /// `UnitClass_Mission_Guard_AIAutoDeployMCV @ 0x740A11` (Phobos
+    /// `Hooks.Placing.cpp`): `false` skips the Guard arm's Unload request at
+    /// `0x740A50` while the owner already has a Construction Yard
+    /// (`NumConYards > 0`).
+    pub ai_auto_deploy_mcv: bool,
+    /// Phobos `[AI] AISetBaseCenter=` (default true). The gate
+    /// `UnitClass_TryToDeploy_AISetBaseCenter @ 0x739889` skips the base-center
+    /// and RefreshBuildOptionsAfterDeploy block (`0x73992B`) while the owner
+    /// already has more than one Construction Yard (`NumConYards > 1`).
+    pub ai_set_base_center: bool,
+    /// Phobos `[AI] AIBiasSpawnCell=` (default false). The hook
+    /// `HouseClass_AIHouseUpdate_CheckAIBaseCenter @ 0x4FD538` re-centres the
+    /// base on the living Construction Yard nearest the house's spawn waypoint
+    /// when the owner has more than one; single-player campaigns ignore it
+    /// (`SessionClass::IsCampaign`).
+    pub ai_bias_spawn_cell: bool,
+    /// Phobos `[AI] AIForbidConYard=` (default false). Two gates:
+    /// `BaseClass_GetBaseNodeIndex_CheckValidBaseNode @ 0x42EB8E` rejects a
+    /// placed Construction Yard node, and
+    /// `BuildingClass_KickOutUnit_CleanUpAIBuildingSpace @ 0x4451F8` marks the
+    /// node placed and fails the build without placing. A computer house
+    /// therefore stops rebuilding and repairing its yard.
+    pub ai_forbid_con_yard: bool,
+    /// Phobos `[AI] AINodeWallsOnly=` (default false). The gates
+    /// `MapClass_BuildingToFirestormWall_SkipExtraWalls @ 0x5885D1` and
+    /// `MapClass_BuildingToWall_SkipExtraWalls @ 0x5887C1` connect a wall run
+    /// only from a cell that is one of the house's base nodes (same cell and
+    /// wall type); a computer house only.
+    pub ai_node_walls_only: bool,
+    /// Phobos `[AI] AICleanWallNode=` (default false). The
+    /// `BuildingClass_KickOutUnit_CleanUpAIBuildingSpace @ 0x4451F8` gate
+    /// refuses a wall whose eight neighbours hold no `ProtectWithWall=`
+    /// building; the failure path (`0x4454E6`) removes the wall node.
+    pub ai_clean_wall_node: bool,
     /// Low byte of `CliffBackImpassability=` in `[General]`, as
     /// `read_cliff_back_impassability` reads it. Byte 0 skips the scan; only
     /// byte 2 can write Rock.
@@ -349,6 +534,15 @@ pub struct GeneralRules {
     /// whose rounding of a non-dyadic value can move a truncated product by
     /// one.
     pub tunnel_speed: SimFixed,
+    /// Phobos `[General] SubterraneanHeight=` (default -256 leptons): the Z
+    /// a Tunnel unit sinks to and travels at. Per-type
+    /// [`ObjectType::subterranean_height`](crate::rules::object_type::ObjectType)
+    /// overrides it.
+    pub subterranean_height: i32,
+    /// Phobos `[General] SubterraneanSpeed=` (default 19 whole leptons per
+    /// frame, authored as 7.5): the horizontal Tunnel speed before the owner's
+    /// GetCurrentSpeed modifiers. A per-type negative keeps this value.
+    pub subterranean_speed: i32,
     /// Rules+598: ReadDouble at 66EC37, constructor .25 at 665DBD.
     /// Bullet guidance uses sin((signed native ID + frame) % 15 * 2pi/15).
     pub missile_rot_var: f64,
@@ -369,6 +563,22 @@ pub struct GeneralRules {
     /// for a non-retail INI missing the key. A type's own `FlightLevel=`
     /// overrides it through `ObjectType::flight_level`.
     pub flight_level: i32,
+    /// Phobos `[General] ExtendedAircraftMissions=` (default false): aircraft
+    /// accept planning waypoints, attack-move, area guard and the rest of the
+    /// extended mission family.
+    pub extended_aircraft_missions: bool,
+    /// Phobos `[General] ExtendedAircraftMissions.UnlandDamage=` (default
+    /// -1): damage an airborne `AirportBound=` aircraft takes every four
+    /// frames while it has no dock. Negative values crash it immediately.
+    pub extended_aircraft_missions_unland_damage: i32,
+    /// Phobos `[General] AircraftSpawnFromEdge=` (`owner|closest|random`,
+    /// default owner): the edge reinforcement aircraft enter from when the
+    /// type authors no `SpawnFromEdge`.
+    pub aircraft_spawn_from_edge: AircraftEdgeMode,
+    /// Phobos `[General] AircraftRetreatToEdge=` (`owner|closest|random`,
+    /// default owner): the edge an aircraft heads for in Mission_Retreat when
+    /// its type authors no `RetreatToEdge`.
+    pub aircraft_retreat_to_edge: AircraftEdgeMode,
     /// `[General] AttackingAircraftSightRange=` (`Rules+0x18`, ReadInt at
     /// `0x00670F2E` over the constructor's 5, `0x00665682`): the radius
     /// `AircraftClass::Fire_At` reveals around the current player's shooting
@@ -378,6 +588,22 @@ pub struct GeneralRules {
     /// Rules+420, [JumpjetControls] CruiseHeight. Object5F4260 uses this
     /// global threshold; linked Jumpjets instead use their own +2C height.
     pub display_cruise_height: i32,
+    /// Phobos `[JumpjetControls]`: the constructor seeds a TechnoType's
+    /// `Jumpjet*` block from this section again, plus the `Crash` and
+    /// `NoWobbles` keys the original never read here.
+    pub jumpjet_defaults: JumpjetDefaults,
+    /// Phobos `[General] JumpjetClimbPredictHeight=`: raise the reference
+    /// height from the whole path ahead, not just the next cell. Default no.
+    pub jumpjet_climb_predict_height: bool,
+    /// Phobos `[General] JumpjetClimbWithoutCutOut=`: keep horizontal speed
+    /// while the unit is still climbing over an obstacle. Default no.
+    pub jumpjet_climb_without_cutout: bool,
+    /// Phobos `[General] OmniFire.TurnToTarget=`: an `OmniFire=yes` weapon
+    /// whose unit is not moving turns its hull toward the target. Default no.
+    pub omni_fire_turn_to_target: bool,
+    /// Phobos `[General] NoTurret.TrackTarget=`: allow an `OmniFire=yes`
+    /// weapon's REARM answer to turn the hull too. Default no.
+    pub no_turret_track_target: bool,
     /// VERA: `[JumpjetControls] SmoothFacing=` (default no). When set, a
     /// Jumpjet's body no longer snaps to its locomotor's stale heading on
     /// take-off and turns at its ROT for an Unload
@@ -450,6 +676,25 @@ pub struct GeneralRules {
     /// string capacity; an empty read retains the previous pointer, while
     /// `none` clears it through AnimTypeClass::FindOrAllocate @ 0x428B80.
     pub vehicle_parachute: Option<String>,
+    /// Phobos `[General] ParadropMission=`, the mission a human house's
+    /// paradropped Infantry or Unit takes after `SpawnParachuted`: Guard by
+    /// default.
+    pub paradrop_mission: crate::rules::mission_data::MissionType,
+    /// Phobos `[General] AIParadropMission=`, the mission an AI house's
+    /// paradropped Infantry or Unit takes: Hunt by default. A TechnoType's own
+    /// `AIParadropMission=` overrides it until cleared.
+    pub ai_paradrop_mission: crate::rules::mission_data::MissionType,
+    /// Phobos `[General] ParadropDelay=`: the frames a paradrop plane waits
+    /// after a drop that left passengers aboard, 5 by default (the original
+    /// Overfly visit's fixed return). An AircraftType's own
+    /// `ParadropDelay=` overrides it until cleared.
+    pub paradrop_delay: i32,
+    /// Phobos `[General] ParadropEndDelay=`: the frames it waits after the
+    /// drop that emptied its cargo, 5 by default. Negative answers
+    /// `INT32_MAX`, which keeps the plane on Overfly - the original edge code
+    /// (`FlyLocomotionClass @ 0x004CD510`) then removes it once it leaves the
+    /// playfield, so it flies straight off the map.
+    pub paradrop_end_delay: i32,
     /// `[General] AmerParaDropInf=`/`AmerParaDropNum=` (`+0xC04`/`+0xC20`):
     /// the American Paradrop's planes.
     pub amer_paradrop: ParadropList,
@@ -525,6 +770,30 @@ pub struct GeneralRules {
     pub chrono_sparkle1: AnimRef,
     /// Wake animation spawned behind ships moving on water (Wake= in [General]).
     pub wake: AnimRef,
+    /// Phobos `[General] Wake.Grapple=`: the parasite wake used when a type
+    /// sets no `Wake.Grapple`; unset means that type's `Wake`.
+    pub wake_grapple: Option<String>,
+    /// Phobos `[General] Wake.Sinking=`: the sinking wake used when a type
+    /// sets no `Wake.Sinking`; unset means that type's `Wake`.
+    pub wake_sinking: Option<String>,
+    /// Phobos `[AudioVisual] DefaultLandingAnim=`: the Fly landing animation
+    /// when neither `IsDropship` nor `Carryall` selects a specific one.
+    /// Unset means no animation.
+    pub default_landing_anim: Option<String>,
+    /// Phobos `[AudioVisual] DefaultLandingAnim.Dropship=`; unset keeps the
+    /// retail `DROPLAND` fallback.
+    pub default_landing_anim_dropship: Option<String>,
+    /// Phobos `[AudioVisual] DefaultLandingAnim.Carryall=`; unset keeps the
+    /// retail `CARYLAND` fallback.
+    pub default_landing_anim_carryall: Option<String>,
+    /// Phobos `[AudioVisual] WalkLocomotorMakesWake=`.
+    pub walk_locomotor_makes_wake: bool,
+    /// Phobos `[AudioVisual] HoverLocomotorMakesWake=`.
+    pub hover_locomotor_makes_wake: bool,
+    /// Phobos `[AudioVisual] DriveLocomotorMakesWake=`.
+    pub drive_locomotor_makes_wake: bool,
+    /// Phobos `[AudioVisual] ShipLocomotorMakesWake=`.
+    pub ship_locomotor_makes_wake: bool,
     /// Multiplayer move-command feedback animation (MoveFlash= in [General]).
     pub move_flash: AnimRef,
     /// `[General] Behind=` (`Rules+0xB8`): the indicator Anim a Techno
@@ -554,7 +823,7 @@ pub struct GeneralRules {
     /// `PermaDisguise=` object of each side starts wearing its side's entry
     /// (`TechnoClass::Init_Managers`, `0x006F423F..0x006F4271`). Stock E1,
     /// E2 and INIT.
-    pub(crate) infantry_disguises: [Option<String>; 3],
+    pub infantry_disguises: [Option<String>; 3],
     /// General SecretInfantry/SecretUnits/SecretBuildings, retained native identities.
     pub(super) secret_lab_choices: [Vec<String>; 3],
     /// `[General] InfantryBlinkDisguiseTime=` reveal duration in frames.
@@ -570,6 +839,18 @@ pub struct GeneralRules {
     /// Health ratio threshold below which the bar turns yellow (ConditionYellow= in [AudioVisual]).
     /// Default 0.5 (50%).
     pub condition_yellow: f64,
+    /// Phobos `[AudioVisual] ConditionYellow.Terrain=`. `None` falls back to
+    /// [`Self::condition_yellow`] (`RulesExt::Global()->ConditionYellow_Terrain.Get(...)`
+    /// in `0x71C1FE`/`0x71B98B`).
+    pub condition_yellow_terrain: Option<f64>,
+    /// Phobos `[General]Tibtree.IsPassable=`/`Terrain.IsPassable=`. Both
+    /// `Valueable<bool>` constructor defaults are false; a TerrainType's
+    /// `IsPassable` picks the one its `SpawnsTiberium` names.
+    pub tibtree_is_passable: bool,
+    pub terrain_is_passable: bool,
+    /// Phobos `[General]Tibtree.CanBeBuiltOn=`/`Terrain.CanBeBuiltOn=`.
+    pub tibtree_can_be_built_on: bool,
+    pub terrain_can_be_built_on: bool,
     /// Health ratio threshold below which the bar turns red (ConditionRed= in [AudioVisual]).
     /// Constructor default0.5 at667568..66756E; retail authors0.25.
     /// Native reader evidence: tools/rules_oracle/bridge_landing_inputs.
@@ -577,6 +858,10 @@ pub struct GeneralRules {
     /// `[General] CloakingStages=` — native signed progress divisor. The
     /// constructor and stock rules both use 9.
     pub cloaking_stages: i32,
+    /// Phobos `[AudioVisual] NoAlphaImageOnBuildup=` (RulesExt, default false):
+    /// suppress the AlphaImage while a building plays its construction
+    /// animation. A BuildingType key can override this global.
+    pub no_alpha_image_on_buildup: bool,
     /// `[General] CloakDelay=` converted from minutes with native truncation
     /// toward zero (`ftol(minutes * 900)`). Stock `.02` becomes 18 frames.
     /// Rules66716C..667172 seeds0; ReadGeneral670AEB..670B0C retains it.
@@ -589,7 +874,7 @@ pub struct GeneralRules {
     /// Ares RulesExt+38/+3C nullable `[AudioVisual] DecloakSound=`
     /// (NullableIdx<Voc>1000E9D0 in LoadAfterTypeData1002A800), bound by the
     /// fixed-catalog sound binder. Unset falls back to `cloak_sound`.
-    pub(crate) ares_decloak_sound: Option<Option<String>>,
+    pub ares_decloak_sound: Option<Option<String>>,
     /// `[AudioVisual] LeaveBioReactorSound=` is RulesClass+0x274, read by
     /// `RulesClass::ReadAudioVisual @ 0x006691E0` and played by the successful
     /// InfantryAbsorb arm of `BuildingClass::Mission_Unload @ 0x0044D880`.
@@ -654,11 +939,24 @@ pub struct GeneralRules {
     /// `[AudioVisual] ForceShieldColor=`, a `[ColorAdd]` index
     /// (`Rules+0x18B0`): ReadInt at `0x0066B877..0x0066B891` over its current
     /// value, constructor 0 (`0x006678C1`). A Force Shielded building's draws
-    /// OR its colour into their pixels (`app/presentation/lighting.rs`).
+    /// OR its colour into their pixels (`app/presentation/lighting.rs`); the
+    /// Phobos building hook converts it through `ColorAddTable::phobos_word`
+    /// and `ColorAddUse8BitRGB`.
     pub force_shield_color: i32,
     /// AudioVisual LaserTargetColor (Rules+18A4), constructor6678AA=0;
     /// ReadInt66B818..66B832 retains the current ColorAdd table index.
     pub laser_target_color: i32,
+    /// Phobos `[AudioVisual] ColorAddUse8BitRGB=`, `RulesExt`'s
+    /// `Valueable<bool>` (constructor `false`, `src/Ext/Rules/Body.h`): makes
+    /// `GeneralUtils::GetColorFromColorAdd` read `[ColorAdd]` channels as
+    /// 8-bit RGB instead of RGB565 magnitudes when it caches the curtain,
+    /// Force Shield and berserk words. Read by `RulesExt::LoadBeforeTypeData`
+    /// from hook `0x00679A15`, before `InitializeAfterAllLoaded` derives those
+    /// words (`src/Ext/Rules/Body.cpp`). This is a presentation-only setting
+    /// read from the `[AudioVisual]` rules INI, so the rules-file digest
+    /// already makes two players with different values disagree; it needs no
+    /// separate multiplayer rules part.
+    pub color_add_use_8bit_rgb: bool,
     /// Phobos `[AudioVisual] AirstrikeLineColor=`, `RulesExt`'s
     /// `Valueable<ColorStruct>` (constructor `255,0,0`, `src/Ext/Rules/Body.h`):
     /// the RGB an airstrike beam and its target dot draw. A TechnoType's own
@@ -669,7 +967,23 @@ pub struct GeneralRules {
     /// end depths, which `TechnoClass_DrawAirstrikeFlare_LineColor`
     /// (`0x007058F6`) then gives the whole beam.
     pub airstrike_line_z_adjust: i32,
-    /// AudioVisual66B832..66B857, Rules+18A8; constructor6678B0=0.
+    /// Phobos `[AudioVisual] LeptonMindControlOffset=`, a `RulesExt`
+    /// `Valueable<int>` (default 70, `src/Ext/Rules/Body.h:443`/`:963`): what
+    /// `TechnoTypeClass_CTOR` (`DEFINE_HOOK(0x711835, TechnoTypeClass_CTOR,
+    /// 0x5)`, `src/Ext/TechnoType/Body.cpp:1945`) seeds every new type with, so
+    /// a type that writes the key itself overrides it. The capture manager
+    /// adds it to a captured victim's Z before drawing the control line.
+    pub phobos_lepton_mind_control_offset: i32,
+    /// Phobos `[AudioVisual] MindControlRingOffset=`, the same `RulesExt`
+    /// `Valueable<int>` group (default 140, `src/Ext/Rules/Body.h:444`/`:964`)
+    /// the same constructor hook writes. The type's own
+    /// `MindControlRingOffset=` (`TechnoTypeClass+0x60C`, read `0x00714350`,
+    /// constructor default 0x8C) overrides it. The ring's height above a
+    /// captured non-building's coordinate.
+    pub phobos_mind_control_ring_offset: i32,
+    /// AudioVisual66B832..66B857, Rules+18A8; constructor6678B0=0. The
+    /// Phobos building hook gives an active Iron Curtain this entry's word when
+    /// the object is not `ForceShielded`; stock building draws do not read it.
     pub iron_curtain_color: i32,
     /// AudioVisual66B857..66B877, Rules+18AC; constructor6678B6=0.
     pub berserk_color: i32,
@@ -744,6 +1058,11 @@ pub struct GeneralRules {
     /// shot before a unit's idle turret returns (`0x00736B45`) and before a
     /// Gattling building's idle decay starts (`0x0043FEE9`), each plus 5.
     pub guard_area_targeting_delay: i32,
+    /// Phobos' per-side and per-type targeting cadence: the six
+    /// `AI*`/`Player*` delay keys and the two `DistributeTargetingFrame`
+    /// switches (`crate::rules::targeting_delay`). Unset keys keep the stock
+    /// `NormalTargetingDelay=`/`GuardAreaTargetingDelay=` values above.
+    pub targeting_delays: TargetingDelayGlobals,
     /// SFX played when the first occupant enters a CanBeOccupied building.
     /// Parsed from [AudioVisual] BuildingGarrisonedSound (typically "BuildingGarrisoned").
     /// None = no sound configured. Resolved at app layer to a sound.ini entry.
@@ -1076,7 +1395,7 @@ pub struct GeneralRules {
     /// Voc binding; constructor666009 starts at -1.
     pub building_slam: Option<String>,
     /// RA2 `[AudioVisual] BuildingDrop`, played at a locally owned deploying vehicle.
-    pub(crate) building_drop: Option<String>,
+    pub building_drop: Option<String>,
     /// Sidebar tab click sound from [AudioVisual] GUITabSound (retail
     /// `MenuTab`; `Rules+0x190`, read at `0x00669402..0x0066942C`).
     /// `SidebarClass::Action 0x006A7780` plays it (`VocClass::PlayAt
@@ -1331,11 +1650,86 @@ pub struct GeneralRules {
     /// option sets it through the scenario root (`PersonalRules`), and that
     /// must not switch the rest of Phobos on.
     pub building_production_queue: bool,
+    /// VERA: `[General] FixOriginalBugs=` (default false). The original
+    /// engine's gameplay bugs that VERA fixes play fixed: the keyless
+    /// `PrismSupportModifier=` re-read, the 32-bit distance overflow, the
+    /// free reload of a cancelled burst, the archive of a building being sold,
+    /// an aircraft's free follow-up shot, a hovercraft's slide into a wall,
+    /// and the NPatch and Ares bug fixes the RuleSet predicates name
+    /// ([docs/en/original-bug-fixes.md]).
+    /// VERA's Fix Original Gameplay Bugs option sets it through the scenario
+    /// root (`PersonalRules`), with the rules data fixes beside it.
+    pub fix_original_bugs: bool,
+    /// VERA improvement: `[General] CollapseIsolatedFences=` (default true).
+    /// Post-destruction wall cleanup auto-collapses newly isolated crushable
+    /// walls/fences (`Wall=yes, Crushable=yes`) when their last neighbor is
+    /// destroyed. Setting `CollapseIsolatedFences=no` runs gamemd's path
+    /// unchanged. Read in every build, outside `phobos_read` and `ares_way`.
+    pub collapse_isolated_fences: bool,
+    /// VERA improvement: `[General] CollapseDetachedBridges=` (default true).
+    /// Destroying an ordinary low/high bridge section also collapses any
+    /// standing same-axis body run left detached between destroyed sections
+    /// without a shore ramp or bank. Setting `CollapseDetachedBridges=no` runs
+    /// gamemd's `57BAA0`/`57CCF0` path unchanged. Read in every build, outside
+    /// `phobos_read` and `ares_way`.
+    pub collapse_detached_bridges: bool,
+    /// VERA improvement: `[General] PauseUncapturedTechAnims=` (default true).
+    /// Unengineered `NeedsEngineer=` buildings (such as neutral Oil Derricks)
+    /// pause their powered active animations (`anim_power_policy`) at opening
+    /// and on damage replacement until captured/engineered, keeping the resting
+    /// sprite visible, unpowered flags waving, and stock `native_unique_ids`
+    /// unshifted. Setting `PauseUncapturedTechAnims=no` runs gamemd's path
+    /// unchanged (unless Ares is on). Read in every build, outside
+    /// `phobos_read` and `ares_way`.
+    pub pause_uncaptured_tech_anims: bool,
+    /// VERA improvement: `[General] StopSoldGattlingSound=` (default true).
+    /// A Gatling building entering `MissionType::Selling` immediately releases
+    /// its looping `Report=` sound handle instead of waiting for stage 2 limbo.
+    /// Setting `StopSoldGattlingSound=no` runs gamemd's path unchanged (unless
+    /// `NPatch=yes`). Read in every build, outside `phobos_read` and
+    /// `ares_way`.
+    pub stop_sold_gattling_sound: bool,
+    /// VERA: `[General] AlternateSingleBurstUnitSides=`, `None` when no
+    /// layer sets it. A `Unit`'s `Burst=1` weapon with a non-zero lateral FLH
+    /// consumes two parity slots (`0/1`) so shots alternate launch sides;
+    /// single-barrel units (`lateral == 0`) keep native `index == 0`. Without
+    /// the key, Fix Original Gameplay Bugs decides
+    /// ([`super::RuleSet::alternates_single_burst_unit_sides`]); `=no` runs
+    /// gamemd's path unchanged (unless `NPatch=yes`). Read in every build,
+    /// outside `phobos_read` and `ares_way`.
+    pub alternate_single_burst_unit_sides: Option<bool>,
+    /// VERA improvement: `[General] UnselectableSpawnedAircraft=` (default
+    /// true). `Spawned=yes` aircraft (carrier drones, spawned missiles) are
+    /// excluded from selection (`object_is_selectable`). Setting
+    /// `UnselectableSpawnedAircraft=no` runs gamemd's path unchanged (unless
+    /// `NPatch=yes`). Read in every build, outside `phobos_read` and
+    /// `ares_way`.
+    pub unselectable_spawned_aircraft: bool,
+    /// VERA improvement: `[General] ResetScenarioScreenShake=` (default true).
+    /// Scenario transitions clear residual screen shake so the next match
+    /// starts steady. Setting `ResetScenarioScreenShake=no` runs gamemd's path
+    /// unchanged (unless `NPatch=yes`). Read in every build, outside
+    /// `phobos_read` and `ares_way`.
+    pub reset_scenario_screen_shake: bool,
+    /// VERA improvement: `[General] ClearHeldScrollKeysOnPause=` (default
+    /// true). Key releases clear held scroll key state even when the pause gate
+    /// refuses the edge. Setting `ClearHeldScrollKeysOnPause=no` runs gamemd's
+    /// path unchanged (unless `NPatch=yes`). Read in every build, outside
+    /// `phobos_read` and `ares_way`.
+    pub clear_held_scroll_keys_on_pause: bool,
+    /// `[General] PerFactoryQueues=` (default false), VERA experimental switch:
+    /// each player factory building (Construction Yard, Barracks, War Factory,
+    /// Airbase, Naval Yard) maintains its own independent production queue.
+    pub per_factory_queues: bool,
+    /// Corridor A* is the default. `[General] AStarCorridor=no` selects
+    /// the original routing and group movement for the whole match.
+    pub astar_corridor: bool,
     /// Phobos `[General] BuildingTypeSelectable=` (default false): type select
     /// admits every building, not only the `UndeploysInto=` ones the retail ID
-    /// match admits (`0x00732C61..0x00732C83`). Phobos disables the switch
-    /// without Ares (`BuildingClass_Is1x1AndUndeployable_BuildingMassSelectable`).
-    #[cfg(feature = "phobos")]
+    /// match admits (`0x00732C61..0x00732C83`). Read in every build as a Phobos
+    /// key; it acts only with Ares and Phobos running, because Phobos disables
+    /// the hook without Ares
+    /// (`BuildingClass_Is1x1AndUndeployable_BuildingMassSelectable`).
     pub building_type_selectable: bool,
     /// Phobos `[General] AIFireSale=` (default true): whether a computer
     /// house on its last legs (`0x004FD879..0x004FD904`, no live
@@ -1352,20 +1746,44 @@ pub struct GeneralRules {
     /// computer house's yard deploy runs
     /// `HouseClass::MoveGroundForcesToBase @ 0x0050C920` (`0x00739926`).
     pub gather_when_mcv_deploy: bool,
+    /// Phobos `[General] UnitPowerDrain=` (default false): count the
+    /// `[TechnoType] Power=` value of present infantry, vehicles and aircraft
+    /// toward their owner's power. Positive values produce, negative values
+    /// drain; buildings keep their own native `Power=` accounting.
+    pub unit_power_drain: bool,
     /// Phobos `[General] ArtImageSwap=` (default false): a TechnoType's own
     /// ART section `Image=` names its visual SHP/VXL files without changing
     /// the ART keys read from that section.
     pub art_image_swap: bool,
+    /// Phobos `[General] DamagedSpeed=` (default `0.75`): the Drive/Ship
+    /// multiplier while a mover is at or below `[AudioVisual]
+    /// ConditionYellow`. Values above 1.0 keep full speed; this setting cannot
+    /// make a damaged mover faster.
+    pub damaged_speed: NativeF64Bits,
+    /// Phobos `[General] AlternateFLH.OnTurret=` (default **yes**): the
+    /// fallback for an unset TechnoType ART `AlternateFLH.OnTurret`; `no`
+    /// keeps an alternate FLH hull-relative while a turret fires.
+    pub alternate_flh_on_turret: bool,
+    /// Phobos `[General] AlternateFLH.ApplyVehicle=` (default no): the
+    /// fallback for an unset carrier ART `AlternateFLH.ApplyVehicle`; `yes`
+    /// lets a Unit passenger fire from its open-topped carrier's
+    /// `AlternateFLH`.
+    pub alternate_flh_apply_vehicle: bool,
     /// Phobos `[AudioVisual] TimerBlinkColorScheme=`: the runtime ColorScheme
     /// a finished superweapon timer blinks in, `[Colors]` entry `R / 2`, or -1
     /// for `none`. Constructor 5, the third `[Colors]` entry the game uses.
-    #[cfg(feature = "phobos")]
     pub timer_blink_color_scheme: i32,
     /// `Rules+0xD78`, `[General] HarvesterTooFarDistance=` in cells: a
     /// refinery farther than this is approached before the dock is reserved.
     /// `RulesClass::ReadGeneral` reads it through `CCINIClass::ReadInt
     /// 0x005276D0` at `0x0066FFEB`; the constructor writes 5 (`0x00666835`).
     pub harvester_too_far_distance: i32,
+    /// Phobos `RulesExt::ApproachTarget_StopWhenInRange`:
+    /// `[General] ApproachTarget.StopWhenInRange=`, with
+    /// `AttackMove.StopWhenTargetAcquired=` read first as the legacy alias.
+    /// A mover whose Target is in range stops instead of continuing its
+    /// Approach. Constructor false.
+    pub approach_target_stop_when_in_range: bool,
     /// `Rules+0xDF8`, `[General] ApproachTargetResetMultiplier=`: read through
     /// `INIClass::ReadInt 0x005276D0` at `0x00670150` (retail `1.5` is 1);
     /// constructor 1. A returning slave re-paths when its NavCom has drifted
@@ -1397,6 +1815,29 @@ pub struct GeneralRules {
     /// (`0x006673CD..0x006673DC`) and ReadDouble at `0x00670CD4` keeps it when
     /// the key is absent, as it is in retail RULESMD.INI.
     pub harvester_dump_frames: u16,
+    /// Phobos `[General] HarvesterDumpAmount=` (`RulesExt::HarvesterDumpAmount`,
+    /// `Valueable<float>` default 0.0): the amount one unload gate may drain,
+    /// and the fallback a VehicleType's own `HarvesterDumpAmount=` inherits.
+    /// A value <= 0 drains the whole slot
+    /// (`UnitClass_Mission_Unload_DumpAmount`, `0x73E411`).
+    pub phobos_harvester_dump_amount: f32,
+    /// Phobos `[General] Storage.TiberiumIndex=` (`RulesExt::Storage_TiberiumIndex`,
+    /// `Valueable<int>` default -1): the tiberium slot a unit's raw unload is
+    /// converted into when its refinery sets `Refinery.UseStorage=`. -1 keeps
+    /// the ore's own slot. The key needs Ares (`Hook 0x0073E474`).
+    pub phobos_storage_tiberium_index: i32,
+    /// Phobos `[General] HarvesterScanAfterUnload=` (`Valueable<bool>` default
+    /// false): after unloading, a harvester rescans its long-scan range and
+    /// heads for a nearer ore cell instead of the cell it recorded when full
+    /// (`UnitClass_MissionHarvest_HarvesterScanAfterUnload`, `0x73E730`).
+    pub phobos_harvester_scan_after_unload: bool,
+    /// Phobos `[General] BuildingRadioLink.SyncOwner=` (`Valueable<bool>`
+    /// default true): whether a building changing owner takes its
+    /// radio-linked units along. The BuildingType key overrides this. With
+    /// false, the hook at `0x4485DB` returns to `0x4486C8` after a linked
+    /// unit answers NEED_TO_MOVE with ROGER, before that contact is
+    /// transferred or sent away.
+    pub phobos_building_radio_link_sync_owner: bool,
 
     // -- Chrono warp delay constants --
     /// Post-warp lock duration in game frames (ChronoDelay= in [General]).
@@ -1417,6 +1858,22 @@ pub struct GeneralRules {
     /// Distance (leptons) below which delay is forced to minimum
     /// (ChronoRangeMinimum= in [General]). Default 0.
     pub chrono_range_minimum: i32,
+
+    // -- Phobos chrono presentation and Chronosphere delays --
+    /// Phobos `[General] ChronoSparkleDisplayDelay=` (`RulesExt`, `Valueable<int>`
+    /// default 24): frames between `ChronoSparkle1` instances on a warping
+    /// object and between a warping building's slot sparkles.
+    pub phobos_chrono_sparkle_display_delay: i32,
+    /// Phobos `[General] ChronoSparkleBuildingDisplayPositions=` (`Valueable<
+    /// ChronoSparkleDisplayPosition>` default `occupantslots`): bit 1 the
+    /// building itself, 2 its current occupants' ports, 4 every occupant slot.
+    pub phobos_chrono_sparkle_building_display_positions: u8,
+    /// Phobos `[General] ChronoSpherePreDelay=` (`Valueable<int>` default 60):
+    /// frames a Chronosphere-sphered unit waits before the warp starts.
+    pub phobos_chrono_sphere_pre_delay: i32,
+    /// Phobos `[General] ChronoSphereDelay=` (`Valueable<int>` default 0):
+    /// extra warp-in frames after a Chronosphere-sphered unit's state machine.
+    pub phobos_chrono_sphere_delay: i32,
 
     /// Rules+F3C: PurifierBonus ReadDouble66FC70 -> FSTP float66FC75.
     /// Caller73E42B/522DCD multiplies count, these bits, then cargo amount.
@@ -1472,6 +1929,21 @@ pub struct GeneralRules {
     /// (`0x00737E00..0x00737E16`). Parsed like `Weight=` so the two compare
     /// as native doubles do on stock values (3.0 against 1..5).
     pub ship_sinking_weight: SimFixed,
+    /// Phobos `RulesExt::Sinkable` (`[General] Sinkable=`, `Nullable<bool>`):
+    /// the game-wide default for `UnitTypeExt::Sinkable`. Unset keeps the
+    /// original gate (`Weight >= ShipSinkingWeight`, `Naval=`, not
+    /// `Underwater=` and not `Organic=`); `yes` lets any vehicle on Water enter
+    /// the sinking death path. Per-type `Sinkable=` wins.
+    pub sinkable: Option<bool>,
+    /// Phobos `RulesExt::SinkSpeed` (`[General] SinkSpeed=`, `Valueable<int>`):
+    /// leptons per frame a surface vehicle falls while sinking. The native
+    /// subtraction is 5; Phobos replaces the difference from that default.
+    /// `UnitTypeExt::SinkSpeed` wins per type.
+    pub sink_speed: i32,
+    /// Phobos `RulesExt::Sinkable_SquidGrab` (`[General] Sinkable.SquidGrab=`,
+    /// `Valueable<bool>`): the game-wide default for whether a Giant Squid cull
+    /// sinks its victim directly. The per-type key wins.
+    pub sinkable_squid_grab: bool,
 
     // -- Cliff/slope movement coefficients ([General]) --
     // Rules +0x768/+0x770/+0x778/+0x780, each `ReadDouble` over its current
@@ -1494,6 +1966,17 @@ pub struct GeneralRules {
     pub extra_infantry_light: i32,
     /// Signed `[AudioVisual] ExtraAircraftLight=` draw offset (`1000 == 1.0`).
     pub extra_aircraft_light: i32,
+    /// Phobos `[AudioVisual] AircraftLevelLightMultiplier=`,
+    /// `Valueable<double>` (constructor 1.0): `GetLevelIntensity` scales an
+    /// aircraft's height-in-levels contribution with it. Presentation-only;
+    /// the rules INI digest already covers the value.
+    pub aircraft_level_light_multiplier: f64,
+    /// Phobos `[AudioVisual] JumpjetLevelLightMultiplier=`, `Valueable<double>`
+    /// (constructor 0.0; a percent sign scales by 1/100): `GetLevelIntensity`
+    /// scales a Jumpjet's height-in-levels contribution with it.
+    /// Presentation-only; the rules INI digest already covers a different
+    /// value, so it needs no separate multiplayer rules part.
+    pub jumpjet_level_light_multiplier: f64,
 
     // -- Movement arrival --
     /// `Rules+0x1718`, `[General] CloseEnough=` in leptons: a blocked mover
@@ -1546,6 +2029,38 @@ pub struct GeneralRules {
     /// 0x3FC3333333333333). The repair step cost multiplies the per-step
     /// share of the cost by it (`0x00712101`).
     pub repair_percent: f64,
+    /// Phobos `[General] FixRepairStepCost` (`RulesExt`, default false):
+    /// `TechnoTypeClass::GetRepairStepCost @ 0x007120D0` divides `Strength`
+    /// by `RepairStep` with IDIV before sharing the type's cost, so a type
+    /// whose `Strength` is not a multiple of `RepairStep` pays for whole
+    /// steps it does not repair. Phobos's `0x007120DD` hook divides in
+    /// floating point (`max(Strength / (double)RepairStep, 1.0)`) instead.
+    /// Read in every build; with Phobos on but this false,
+    /// `sim::production::repair_step_cost` still takes the hook's integer
+    /// fallback, whose `RepairPercent=` multiply is binary64.
+    pub fix_repair_step_cost: bool,
+    /// Phobos `[General] BunkerStateUpdateDelay` (`RulesExt`, default 15):
+    /// game frames between Mission_Repair visits while a tank bunker's install
+    /// state is past Idle and before Bunkered. A BuildingType's
+    /// `BunkerStateUpdateDelay=` overrides it. Read in every build; the tank
+    /// bunker path only uses it while Phobos plays.
+    pub bunker_state_update_delay: i32,
+    /// Phobos `[General] ReadyToNextMission.MovingCheck` (`RulesExt`,
+    /// default false): gamemd's `UnitClass::Is_Ready_To_Commence @
+    /// 0x00744270` and `InfantryClass::Is_Ready_To_Commence @ 0x00521B60`
+    /// refuse while `Is_Moving_Now`, which keeps a unit from taking its next
+    /// mission halfway through a cell. Phobos's hooks at `0x007442D6` and
+    /// `0x00521BA7` skip that read unless this switch is set (it also
+    /// forces it for a queued Unload and a current Enter/Capture/Eaten/
+    /// Sabotage mission). Read in every build and only applied while the
+    /// Phobos switch is on (`sim::mission::readiness`).
+    pub ready_to_next_mission_moving_check: bool,
+    /// Phobos `[General] BuildingWaypoints=` (`RulesExt`, default false):
+    /// `BuildingTypeClass_CanUseWaypoint` (vtable `0x7E4610`) admits a
+    /// Building to planning mode. The Display hook at `0x4AE95E` only
+    /// dispatches Attack orders for a Building, so a planned Move,
+    /// AttackMove or other order is refused (`sim::world::planning`).
+    pub building_waypoints: bool,
 
     // -- Aircraft ammo reload --
     /// `[General] ReloadRate=` — `RulesClass+0x1508`, ReadDouble (call
@@ -1602,23 +2117,57 @@ pub struct GeneralRules {
     pub ai_auto_deploy_frame_delay: Vec<i32>,
     /// Phobos `[General] InfantryAutoDeploy` (`RulesExt`, default false): the
     /// default for the TechnoType key that re-enables the undeployed
-    /// `Approach_Target` arm at `0x00522434`.
-    #[cfg(feature = "phobos")]
+    /// `Approach_Target` arm at `0x00522434`. Read through the Phobos switch.
     pub infantry_auto_deploy: bool,
+    /// Phobos `[General] SecondaryFireSequenceLandOnly` (`RulesExt`, default
+    /// true): the fallback for the ART key of the same name. While it resolves
+    /// true, an infantryman in water plays `WetAttack` for his secondary
+    /// weapon instead of the land `SecondaryFire`/`SecondaryProne` sequences.
+    pub secondary_fire_sequence_land_only: bool,
     /// Phobos `[General] AllowDamageOnSelf` (`RulesExt`, default false): the
     /// fallback for a warhead's `Nullable<bool>` when the warhead section
-    /// leaves it unset.
-    #[cfg(feature = "phobos")]
+    /// leaves it unset. The key is read in every build through the Phobos
+    /// switch, so a game without Phobos ignores it.
     pub allow_damage_on_self: bool,
     /// Phobos `[General] DecloakDamagedTargets` (`RulesExt`, default true):
     /// the fallback for a warhead's `Nullable<bool>` when the warhead section
-    /// leaves it unset.
-    #[cfg(feature = "phobos")]
+    /// leaves it unset. The key is read in every build and only applied while
+    /// the Phobos switch is on.
     pub decloak_damaged_targets: bool,
+    /// Phobos `[General] ShakeIsLocal` (`RulesExt`, default false): the
+    /// fallback for a warhead's `Nullable<bool>` when the warhead section
+    /// leaves it unset. When true, a detonation outside the local tactical
+    /// view skips screen shake and its Main RNG draws. Read in every build
+    /// through the Phobos switch.
+    pub shake_is_local: bool,
+    /// Phobos `[General] Debris.Conventional` (`RulesExt`, default false):
+    /// the fallback for a warhead's `Nullable<bool>` `Debris.Conventional=`
+    /// when that section leaves it unset. While true, a detonation on a water
+    /// cell skips the warhead's debris block before its budget draw. Read in
+    /// every build through the Phobos switch and applied only while it is on.
+    pub debris_conventional: bool,
+    /// Phobos `[General] BuildingStartFacing` (`RulesExt`, default 0): the
+    /// direction a BuildingClass starts in, in 256ths of a circle (0 is north;
+    /// the Phobos key is not Tiberian Sun's 8-point one). gamemd takes the
+    /// building's start direction from the dormant `BuildingType+0xED8` byte,
+    /// which retail data leaves at 0. Read in every build and only applied
+    /// while the Phobos switch is on.
+    pub building_start_facing: i32,
+    /// Phobos `[General] BuildingStartFacing.Random` (`RulesExt`, default
+    /// false): start a building at a random 256-point direction instead.
+    pub building_start_facing_random: bool,
+    /// Phobos `[General] DisableOveroptimizationInTargeting` (`RulesExt`,
+    /// default false): gamemd's ring walk returns as soon as it holds a
+    /// candidate on the `radius/4` or `radius/2` ring
+    /// (`0x006F9AE2..0x006F9B0A`), so a defence shoots the attacker at its feet
+    /// instead of a worse-placed but juicier one further out. This takes that
+    /// test away and the walk visits every ring up to its bound. The key is
+    /// read in every build and only applied while the Phobos switch is on
+    /// (`sim::combat::greatest_threat`).
+    pub disable_overoptimization_in_targeting: bool,
     /// Phobos `[CombatDamage] ROF.RandomDelay` (`RulesExt`,
     /// `PartialVector2D<int>`, default `{0, 2}`): the full rearm's jitter
     /// range for a weapon that leaves its own key unset.
-    #[cfg(feature = "phobos")]
     pub rof_random_delay: crate::rules::ini_value::PartialIntPair,
     /// `[AI] AIForcePredictionFudge=`, the signed DynamicVector at `Rules+0x9A8`
     /// (items `+0x9AC`) indexed Hard/Normal/Easy by the House difficulty:
@@ -1731,7 +2280,6 @@ pub struct GeneralRules {
     /// a cameo with no art falls back to. The extension selects the loader —
     /// Phobos replaces the type's loaded `XXICON.SHP` handle when the name is
     /// a `.shp`, and blits a `.pcx` at draw time.
-    #[cfg(feature = "phobos")]
     pub missing_cameo: String,
     /// Whether `[AudioVisual] AmbientChangeRate=` passes the native ordered,
     /// nonzero gate before conversion. A nonzero mod value can chop to a
@@ -1862,35 +2410,53 @@ const U_REPAIR_RATE_MINUTES: f64 = 0.016;
 
 /// RulesClass665650, stores667371/66737B/667385 at+14F8/+14FC/+1500.
 /// Original gamemd; ReadGeneral670C13..670C6C keeps prior values.
-pub(crate) const DEFAULT_SURVIVOR_DIVISORS: [i32; 3] = [200, 100, 300];
+pub const DEFAULT_SURVIVOR_DIVISORS: [i32; 3] = [200, 100, 300];
 /// RulesClass665D92 initializes retained General.MaximumCheerRate (+580).
-pub(crate) const DEFAULT_MAXIMUM_CHEER_RATE: i32 = 1;
+pub const DEFAULT_MAXIMUM_CHEER_RATE: i32 = 1;
 /// Phobos `RulesExt`'s `MissingCameo` constructor value: the stock
 /// `XXICON.SHP` a type with no cameo art falls back to.
-#[cfg(feature = "phobos")]
-pub(crate) const DEFAULT_MISSING_CAMEO: &str = "XXICON.SHP";
+pub const DEFAULT_MISSING_CAMEO: &str = "XXICON.SHP";
 /// RulesClass665650's literal AmbientChangeRate (0.2) and AmbientChangeStep
 /// (0.1) doubles, before the AudioVisual authored reads.
-pub(crate) const DEFAULT_AMBIENT_CHANGE_RATE: NativeF64Bits =
+pub const DEFAULT_AMBIENT_CHANGE_RATE: NativeF64Bits =
     NativeF64Bits::from_bits(0x3fc9_9999_9999_999a);
-pub(crate) const DEFAULT_AMBIENT_CHANGE_STEP: NativeF64Bits =
+pub const DEFAULT_AMBIENT_CHANGE_STEP: NativeF64Bits =
     NativeF64Bits::from_bits(0x3fb9_9999_9999_999a);
 
-pub(crate) const fn default_fog_rate() -> NativeF64Bits {
+pub const fn default_fog_rate() -> NativeF64Bits {
     // RulesClass constructor66740C/667416, before any authored f32 read.
     NativeF64Bits::from_bits(0x3fa9_9999_9999_999a)
 }
 
-pub(crate) const fn default_shroud_rate() -> NativeF64Bits {
+pub const fn default_shroud_rate() -> NativeF64Bits {
     // RulesClass constructor6673FC/667402, independent of retail tuning.
     NativeF64Bits::from_bits(0x4010_0000_0000_0000)
 }
 
 /// Serde-only placeholder for the Phobos `MissingCameo` retained string: a
 /// saved state written without the key reads back as the constructor value.
-#[cfg(feature = "phobos")]
 pub(crate) fn default_missing_cameo() -> String {
     DEFAULT_MISSING_CAMEO.to_owned()
+}
+
+/// `HarvesterDumpRate=` in minutes as the whole-frame gate gamemd crosses.
+/// gamemd reads it with ReadDouble and gates on `rate × 900 <= accumulator`;
+/// the accumulator is integer-stepped, so the first crossing is
+/// ceil(rate × 900), taken at full double precision (no tenths rounding).
+/// Clamped to `u16::MAX` to keep the frame threshold in range.
+pub(crate) fn dump_gate_frames(rate_minutes: f64) -> u16 {
+    (rate_minutes * 900.0).clamp(0.0, u16::MAX as f64).ceil() as u16
+}
+
+/// Phobos `Valueable<EdgeType>`: `detail::read<EdgeType>` accepts only
+/// `owner`, `closest` and `random`; every other token, including `none`,
+/// `<none>` and `<default>`, is a rejected read that keeps the earlier
+/// layer's value. Unlike the type-level `Nullable<EdgeType>` keys, a global
+/// token never clears the field.
+fn read_phobos_edge_value(general: &IniSection, key: &str) -> AircraftEdgeMode {
+    general.read_string_with(key, 2048, AircraftEdgeMode::Owner, |current, raw| {
+        AircraftEdgeMode::parse(raw).unwrap_or(current)
+    })
 }
 
 impl Default for GeneralRules {
@@ -1909,10 +2475,23 @@ impl Default for GeneralRules {
             talk_bubble_time: 300,
             flash_frame_time: 7,
             weed_capacity: 0,
+            veinhole_growth_rate: 100,
+            veinhole_shrink_rate: 100,
+            max_veinhole_growth: 1000,
+            vein_damage: 2,
+            veinhole_type_class: "VEINTREE".to_owned(),
+            veinhole_warhead: None,
+            vein_attack: None,
             radar_combat_flash_time: 21,
             crater_level: 4,
             detail: DetailRules::default(),
             pose_dir: 0,
+            pose_dir_production_override: None,
+            pose_dir_field_override: None,
+            aircraft_docking_dir_default_to_pose_dir: true,
+            radial_indicator_visibility: AffectedHouse::ALLIES,
+            allow_deploy_controlled_mcv: false,
+            aircraft_weapon_kick_out_passengers: true,
             deploy_dir: 0,
             scroll_multiplier: 0.07,
             // RulesClass__Constructor @ 0x00665650 writes the double
@@ -1938,6 +2517,32 @@ impl Default for GeneralRules {
             self_heal_infantry_amount: 1,
             self_heal_unit_frames: 1000,
             self_heal_unit_amount: 1,
+            infantry_gain_self_heal_cap: None,
+            units_gain_self_heal_cap: None,
+            gain_self_heal_allow_multiplay_passive: true,
+            gain_self_heal_from_player_control: false,
+            gain_self_heal_from_allies: false,
+            explodes_kill_passengers: true,
+            explodes_during_buildup: true,
+            parasite_allow_water_exit: None,
+            parasite_grapple_anim: None,
+            crush_slowdown_multiplier: None,
+            skip_crush_slowdown: None,
+            self_heal_pips_infantry: [13, 20],
+            self_heal_pips_units: [13, 20],
+            self_heal_pips_buildings: [13, 20],
+            self_heal_pips_infantry_offset: [25, -35],
+            self_heal_pips_units_offset: [33, -32],
+            self_heal_pips_buildings_offset: [15, 10],
+            pip_generic_size: [4, 0],
+            pip_generic_buildings_size: [4, 2],
+            pip_ammo_size: [4, 0],
+            pip_ammo_buildings_size: [4, 2],
+            pip_tiberiums_frames: Vec::new(),
+            pip_tiberiums_empty_frame: 0,
+            pip_tiberiums_display_order: Vec::new(),
+            pip_tiberiums_weed_frame: 1,
+            pip_tiberiums_weed_empty_frame: 0,
             veteran_ratio: VETERAN_RATIO_DEFAULT,
             veteran_cap: VETERAN_CAP_DEFAULT,
             computer_base_defense_response: 3,
@@ -1974,14 +2579,31 @@ impl Default for GeneralRules {
             ally_change_allowed: true,
             comp_easy_bonus: true,
             paranoid: true,
+            ai_auto_deploy_mcv: true,
+            ai_set_base_center: true,
+            ai_bias_spawn_cell: false,
+            ai_forbid_con_yard: false,
+            ai_node_walls_only: false,
+            ai_clean_wall_node: false,
             tunnel_speed: SimFixed::ONE,
+            subterranean_height: -0x100,
+            subterranean_speed: 19,
             missile_rot_var: 0.25,
             safety_altitude: 500,
             line_trail_color_override: [0; 3],
             chrono_beam_color: [0; 3],
             flight_level: 500,
+            extended_aircraft_missions: false,
+            extended_aircraft_missions_unland_damage: -1,
+            aircraft_spawn_from_edge: AircraftEdgeMode::Owner,
+            aircraft_retreat_to_edge: AircraftEdgeMode::Owner,
             attacking_aircraft_sight_range: 5,
             display_cruise_height: 400, // Rules constructor665C3A
+            jumpjet_defaults: JumpjetDefaults::default(),
+            jumpjet_climb_predict_height: false,
+            jumpjet_climb_without_cutout: false,
+            omni_fire_turn_to_target: false,
+            no_turret_track_target: false,
             jumpjet_smooth_facing: false,
             jumpjet_land_nearby: 0,
             ai_nearest_enemy: false,
@@ -2000,6 +2622,12 @@ impl Default for GeneralRules {
             paradrop_radius: 1024,
             parachute_shp: None,
             vehicle_parachute: None,
+            paradrop_mission: crate::rules::mission_data::MissionType::Guard,
+            ai_paradrop_mission: crate::rules::mission_data::MissionType::Hunt,
+            // Phobos `RulesExt`'s constructor: `ParadropDelay`/`ParadropEndDelay`
+            // start at the original Overfly visit's five frames.
+            paradrop_delay: 5,
+            paradrop_end_delay: 5,
             amer_paradrop: ParadropList::default(),
             ally_paradrop: ParadropList::default(),
             sov_paradrop: ParadropList::default(),
@@ -2034,6 +2662,15 @@ impl Default for GeneralRules {
             wake: AnimRef {
                 name: String::new(),
             },
+            wake_grapple: None,
+            wake_sinking: None,
+            default_landing_anim: None,
+            default_landing_anim_dropship: None,
+            default_landing_anim_carryall: None,
+            walk_locomotor_makes_wake: false,
+            hover_locomotor_makes_wake: true,
+            drive_locomotor_makes_wake: true,
+            ship_locomotor_makes_wake: true,
             move_flash: AnimRef {
                 name: String::new(),
             },
@@ -2062,8 +2699,14 @@ impl Default for GeneralRules {
             tree_targeting: false,
             tree_strength: 25,
             condition_yellow: 0.5,
+            condition_yellow_terrain: None,
+            tibtree_is_passable: false,
+            terrain_is_passable: false,
+            tibtree_can_be_built_on: false,
+            terrain_can_be_built_on: false,
             condition_red: 0.5,
             cloaking_stages: 9,
+            no_alpha_image_on_buildup: false,
             cloak_delay_frames: 0,
             cloak_sound: None,
             ares_decloak_sound: None,
@@ -2084,8 +2727,11 @@ impl Default for GeneralRules {
             idle_action_frequency: f64::from_bits(0x3fb5_3f7c_ed91_6873),
             force_shield_color: 0,
             laser_target_color: 0,
+            color_add_use_8bit_rgb: false,
             airstrike_line_color: [255, 0, 0],
             airstrike_line_z_adjust: 0,
+            phobos_lepton_mind_control_offset: 70,
+            phobos_mind_control_ring_offset: 140,
             iron_curtain_color: 0,
             berserk_color: 0,
             airstrike_abort_sound: None,
@@ -2106,6 +2752,7 @@ impl Default for GeneralRules {
             normal_targeting_delay: 27,
             dead_bodies: Vec::new(),
             guard_area_targeting_delay: 36,
+            targeting_delays: TargetingDelayGlobals::default(),
             building_garrisoned_sound: None,
             building_abandoned_sound: None,
             sell_sound: None,
@@ -2222,26 +2869,48 @@ impl Default for GeneralRules {
             slave_miner_kick_frame_delay: 0x7FFF_FFFF,
             maximum_queued_objects: 5,
             building_production_queue: false,
-            #[cfg(feature = "phobos")]
+            fix_original_bugs: false,
+            collapse_isolated_fences: true,
+            collapse_detached_bridges: true,
+            pause_uncaptured_tech_anims: true,
+            stop_sold_gattling_sound: true,
+            alternate_single_burst_unit_sides: None,
+            unselectable_spawned_aircraft: true,
+            reset_scenario_screen_shake: true,
+            clear_held_scroll_keys_on_pause: true,
+            per_factory_queues: false,
+            astar_corridor: true,
             building_type_selectable: false,
             ai_fire_sale: true,
             ai_fire_sale_delay: 0,
             ai_all_to_hunt: true,
             gather_when_mcv_deploy: true,
+            unit_power_drain: false,
             art_image_swap: false,
-            #[cfg(feature = "phobos")]
+            damaged_speed: crate::rules::phobos_damaged_speed::DEFAULT_DAMAGED_SPEED,
+            alternate_flh_on_turret: true,
+            alternate_flh_apply_vehicle: false,
             timer_blink_color_scheme: 5,
+            approach_target_stop_when_in_range: false,
             harvester_too_far_distance: 5,
             approach_target_reset_multiplier: 1,
             chrono_harv_too_far_distance: 50,
             harvester_load_rate: 2,
             harvester_dump_frames: 15,
+            phobos_harvester_dump_amount: 0.0,
+            phobos_storage_tiberium_index: -1,
+            phobos_harvester_scan_after_unload: false,
+            phobos_building_radio_link_sync_owner: true,
             chrono_delay: 60,
             chrono_reinf_delay: 180,
             chrono_distance_factor: 48,
             chrono_trigger: true,
             chrono_minimum_delay: 16,
             chrono_range_minimum: 0,
+            phobos_chrono_sparkle_display_delay: 24,
+            phobos_chrono_sparkle_building_display_positions: 0x4,
+            phobos_chrono_sphere_pre_delay: 60,
+            phobos_chrono_sphere_delay: 0,
             purifier_bonus: NativeF32Bits::from_bits(0x3E80_0000),
             ai_virtual_purifiers: [4, 2, 0],
             disabled_disguise_detection_percent: Vec::new(),
@@ -2259,6 +2928,9 @@ impl Default for GeneralRules {
                 0x3fe0_0000_0000_0000,
             ),
             ship_sinking_weight: SimFixed::lit("3.0"),
+            sinkable: None,
+            sink_speed: 5,
+            sinkable_squid_grab: true,
             // RulesClass constructor 0x6660BE..0x6660ED.
             tracked_uphill: NativeF64Bits::ONE,
             tracked_downhill: NativeF64Bits::ONE,
@@ -2267,6 +2939,8 @@ impl Default for GeneralRules {
             extra_unit_light: 0,
             extra_infantry_light: 0,
             extra_aircraft_light: 0,
+            aircraft_level_light_multiplier: 1.0,
+            jumpjet_level_light_multiplier: 0.0,
             // RulesClass constructor 0x00667588.
             close_enough: 0x280,
             stray: 0x200,
@@ -2280,9 +2954,11 @@ impl Default for GeneralRules {
             infantry_repair_rate: 0.016,
             repair_step: 5,
             repair_percent: 0.25,
-            #[cfg(feature = "phobos")]
+            fix_repair_step_cost: false,
+            bunker_state_update_delay: 15,
+            ready_to_next_mission_moving_check: false,
+            building_waypoints: false,
             prone_speed_crawls: 0.67,
-            #[cfg(feature = "phobos")]
             prone_speed_no_crawls: 1.5,
             // RulesClass constructor 0x0066738F.
             reload_rate: 0.05,
@@ -2298,13 +2974,15 @@ impl Default for GeneralRules {
             enable_power_surplus: false,
             power_surplus_scale_to_drain_amount: 0,
             ai_auto_deploy_frame_delay: Vec::new(),
-            #[cfg(feature = "phobos")]
             infantry_auto_deploy: false,
-            #[cfg(feature = "phobos")]
+            secondary_fire_sequence_land_only: true,
             allow_damage_on_self: false,
-            #[cfg(feature = "phobos")]
             decloak_damaged_targets: true,
-            #[cfg(feature = "phobos")]
+            shake_is_local: false,
+            debris_conventional: false,
+            building_start_facing: 0,
+            building_start_facing_random: false,
+            disable_overoptimization_in_targeting: false,
             rof_random_delay: crate::rules::ini_value::PartialIntPair {
                 low: 0,
                 high: 2,
@@ -2338,7 +3016,6 @@ impl Default for GeneralRules {
             lightning_warhead: String::new(),
             weather_con_bolt_explosion: String::new(),
             weapon_nullify_anim: String::new(),
-            #[cfg(feature = "phobos")]
             missing_cameo: DEFAULT_MISSING_CAMEO.to_owned(),
             ambient_change_rate_nonzero,
             ambient_change_interval_frames,
@@ -2390,7 +3067,7 @@ const VETERAN_CAP_DEFAULT: f64 = 2.0;
 /// whether the rate is nonzero (`0x0055B351..0x0055B362`), the interval
 /// `ftol(rate * 900)` (`0x0055B3D8..0x0055B3E4`) and the step
 /// `ftol(step * 100)` (`0x0055B447..0x0055B453`).
-pub(crate) fn ambient_change_terms(rate: f64, step: f64) -> (bool, i32, i32) {
+pub fn ambient_change_terms(rate: f64, step: f64) -> (bool, i32, i32) {
     use crate::util::native_x87::{MaskedX87Chop53 as X, MaskedX87Ordering, NativeF64Bits};
     let rate = X::load_f64(NativeF64Bits::from_bits(rate.to_bits()));
     let step = X::load_f64(NativeF64Bits::from_bits(step.to_bits()));
@@ -2419,16 +3096,90 @@ pub(crate) fn ambient_change_terms(rate: f64, step: f64) -> (bool, i32, i32) {
 /// call at `0x0052BAD1`), so rules that never set the key keep the byte of the
 /// scenario played before. VERA starts every scenario at 0. No retail rules
 /// omit the key.
-pub(crate) fn read_cliff_back_impassability(general: Option<&IniSection>) -> u8 {
+pub fn read_cliff_back_impassability(general: Option<&IniSection>) -> u8 {
     general.map_or(0, |general| general.read_int("CliffBackImpassability", 0)) as u8
 }
 
+/// Phobos `Valueable<ChronoSparkleDisplayPosition>` read: comma-separated
+/// `building`, `occupants`, `occupantslots` or `all`, exact-case-insensitive
+/// tokens with no surrounding-space trim (Phobos `strtok_s` over `,` only).
+/// Any unknown token rejects the whole value and keeps the previous setting,
+/// as Phobos' reader returns false.
+fn read_chrono_sparkle_positions(section: &IniSection, key: &str, current: u8) -> u8 {
+    const BUILDING: u8 = 0x1;
+    const OCCUPANTS: u8 = 0x2;
+    const OCCUPANT_SLOTS: u8 = 0x4;
+    const ALL: u8 = 0xFF;
+    section.read_string_with(key, 0x100, current, |current, raw| {
+        let mut parsed = 0u8;
+        for token in raw.split(',') {
+            if token.is_empty() {
+                continue;
+            }
+            match token.to_ascii_lowercase().as_str() {
+                "building" => parsed |= BUILDING,
+                "occupants" => parsed |= OCCUPANTS,
+                "occupantslots" => parsed |= OCCUPANT_SLOTS,
+                "all" => parsed |= ALL,
+                _ => return current,
+            }
+        }
+        parsed
+    })
+}
+
+/// Phobos `Valueable<AnimTypeClass*>` read for `DefaultLandingAnim`: an
+/// absent or empty key keeps the previous value, `<default>` keeps it too,
+/// and `none`/`<none>` clear it. The name stays unresolved here; the landing
+/// resolver rejects one the anim catalog does not hold.
+fn read_anim_name(section: &IniSection, key: &str, default: &Option<String>) -> Option<String> {
+    section.read_string_with(key, 2048, default.clone(), |current, raw| {
+        if raw.eq_ignore_ascii_case("<default>") {
+            current
+        } else if crate::rules::ini_parser::is_native_none_type_name(raw) {
+            None
+        } else {
+            Some(raw.to_owned())
+        }
+    })
+}
+
 impl GeneralRules {
+    /// The stock cadence a passive scan re-arms its timer with: Area Guard uses
+    /// `GuardAreaTargetingDelay=`, everything else (an attack-mover included,
+    /// whose Phobos key falls back here) `NormalTargetingDelay=`.
+    pub const fn native_targeting_delay(&self, kind: TargetingDelayKind) -> i32 {
+        match kind {
+            TargetingDelayKind::GuardArea => self.guard_area_targeting_delay,
+            TargetingDelayKind::Normal | TargetingDelayKind::AttackMove => {
+                self.normal_targeting_delay
+            }
+        }
+    }
+
+    /// The cadence `kind` re-arms with for a human or computer owner: the
+    /// Phobos per-side key when set, else the stock value. Phobos'
+    /// `TechnoClass_TargetAndEstimateDamage_TargetingDelay` hook at `0x70982C`
+    /// makes this choice before it adds the `RandomRanged(0, 2)` draw.
+    pub fn targeting_delay(&self, kind: TargetingDelayKind, human: bool) -> i32 {
+        self.targeting_delays
+            .delays
+            .delay(kind, human)
+            .unwrap_or_else(|| self.native_targeting_delay(kind))
+    }
+
+    /// Phobos `[AudioVisual] ConditionYellow.Terrain=`, falling back to the
+    /// stock `ConditionYellow`.
+    pub fn condition_yellow_terrain(&self) -> f64 {
+        self.condition_yellow_terrain
+            .unwrap_or(self.condition_yellow)
+    }
+
     pub fn allow_shrouded_subterannean_moves(&self) -> bool {
         self.allow_shrouded_subterannean_moves
     }
 
-    pub(crate) fn threat_coefficient_defaults(
+    pub fn threat_coefficient_defaults(
         &self,
     ) -> crate::rules::threat_coefficients::ThreatCoefficients {
         self.threat_coefficient_defaults
@@ -2528,11 +3279,11 @@ impl GeneralRules {
         self.maximum_cheer_rate
     }
 
-    pub(crate) fn ai_hate_delays(&self) -> &[i32] {
+    pub fn ai_hate_delays(&self) -> &[i32] {
         &self.ai_hate_delays
     }
 
-    pub(crate) fn cheer_sound(&self) -> Option<&str> {
+    pub fn cheer_sound(&self) -> Option<&str> {
         self.cheer_sound.as_deref()
     }
 
@@ -2562,7 +3313,7 @@ impl GeneralRules {
 
     /// Script16's FLD/FMUL900/ftol at6ECD46..6ECD57. Reuse the common,
     /// deterministic rules-minute converter rather than host float math.
-    pub(crate) fn patrol_scan_frames(&self) -> i32 {
+    pub fn patrol_scan_frames(&self) -> i32 {
         native_minutes_to_frames(f64::from_bits(self.patrol_scan_minutes.bits()))
     }
 
@@ -2574,7 +3325,7 @@ impl GeneralRules {
     }
 
     /// `[AudioVisual] GateUp` (`up`) or `GateDown`.
-    pub(crate) fn gate_sound(&self, up: bool) -> Option<&str> {
+    pub fn gate_sound(&self, up: bool) -> Option<&str> {
         self.gate_sounds[usize::from(up)].as_deref()
     }
 
@@ -2585,14 +3336,71 @@ impl GeneralRules {
             .and_then(Option::as_deref)
     }
 
-    pub(super) fn from_ini(ini: &IniFile) -> Self {
+    pub fn from_ini(ini: &IniFile) -> Self {
         let defaults = Self::default();
-        // Separate ReadJumpjetControls674467..67447E, no General gate.
-        let display_cruise_height = ini
-            .section("JumpjetControls")
-            .map_or(defaults.display_cruise_height, |s| {
-                s.read_int("CruiseHeight", defaults.display_cruise_height)
-            });
+        // Separate ReadJumpjetControls674467..67447E, no General gate. Phobos
+        // also seeds the TechnoType block from this section again and adds
+        // `Crash=` and `NoWobbles=` as defaults the original never read here.
+        let jumpjet_controls = ini.section_or_empty("JumpjetControls");
+        let jumpjet_section = ini.section("JumpjetControls");
+        let stock_jumpjet = defaults.jumpjet_defaults.params.clone();
+        let display_cruise_height =
+            jumpjet_controls.read_int("CruiseHeight", defaults.display_cruise_height);
+        let jumpjet_cruise_height = jumpjet_section.map_or(stock_jumpjet.height, |section| {
+            section.read_int("CruiseHeight", stock_jumpjet.height)
+        });
+        let jumpjet_params = JumpjetParams {
+            turn_rate: jumpjet_controls.read_int("TurnRate", stock_jumpjet.turn_rate),
+            speed: SimFixed::saturating_from_num(
+                jumpjet_controls.read_int("Speed", stock_jumpjet.speed.to_num::<i32>()),
+            ),
+            climb: jumpjet_controls.read_float("Climb", stock_jumpjet.climb),
+            crash: phobos_read(|| jumpjet_controls.read_float("Crash", stock_jumpjet.crash)),
+            height: jumpjet_cruise_height,
+            accel: jumpjet_controls.read_float("Acceleration", stock_jumpjet.accel),
+            wobbles: jumpjet_controls.read_float("WobblesPerSecond", stock_jumpjet.wobbles),
+            deviation: jumpjet_controls.read_int("WobbleDeviation", stock_jumpjet.deviation),
+            no_wobbles: phobos_read(|| {
+                jumpjet_controls.read_bool("NoWobbles", stock_jumpjet.no_wobbles)
+            }),
+        };
+        let jumpjet_defaults = JumpjetDefaults {
+            params: jumpjet_params,
+            rotate_on_crash: phobos_read(|| {
+                jumpjet_controls
+                    .read_bool("RotateOnCrash", defaults.jumpjet_defaults.rotate_on_crash)
+            }),
+            allow_layer_deviation: phobos_read(|| {
+                jumpjet_controls.read_bool(
+                    "AllowLayerDeviation",
+                    defaults.jumpjet_defaults.allow_layer_deviation,
+                )
+            }),
+            climb_ignore_building: phobos_read(|| {
+                ini.section_or_empty("General").read_bool(
+                    "JumpjetClimbIgnoreBuilding",
+                    defaults.jumpjet_defaults.climb_ignore_building,
+                )
+            }),
+        };
+        let jumpjet_climb_predict_height = phobos_read(|| {
+            ini.section_or_empty("General")
+                .read_bool("JumpjetClimbPredictHeight", false)
+        });
+        let jumpjet_climb_without_cutout = phobos_read(|| {
+            ini.section_or_empty("General")
+                .read_bool("JumpjetClimbWithoutCutOut", false)
+        });
+        let omni_fire_turn_to_target = phobos_read(|| {
+            ini.section_or_empty("General")
+                .read_bool("OmniFire.TurnToTarget", false)
+        });
+        // Phobos' compatibility key for the REARM answer: false by default,
+        // so a reloading OmniFire unit keeps its hull still.
+        let no_turret_track_target = phobos_read(|| {
+            ini.section_or_empty("General")
+                .read_bool("NoTurret.TrackTarget", false)
+        });
         // VERA key, not a gamemd one; absent means the original's snaps.
         let jumpjet_smooth_facing = ini
             .section("JumpjetControls")
@@ -2649,11 +3457,81 @@ impl GeneralRules {
         // into Rules+14C8; Process668F56 reaches it independently of General.
         let savour_delay_minutes =
             audio_visual.read_double("SavourDelay", defaults.savour_delay_minutes);
+        // Phobos Fly landing animations (`Ext/Rules/Body.cpp:602-604`). The
+        // generic arm is `Valueable<AnimTypeClass*>`: `<default>` keeps the
+        // previous value and `none` clears it. The two variants are
+        // `Nullable<AnimTypeClass*>` and also clear on `<default>`/`none`.
+        let default_landing_anim = phobos_read(|| {
+            read_anim_name(
+                &audio_visual,
+                "DefaultLandingAnim",
+                &defaults.default_landing_anim,
+            )
+        });
+        let default_landing_anim_dropship = phobos_read(|| {
+            audio_visual.read_phobos_nullable_with(
+                "DefaultLandingAnim.Dropship",
+                defaults.default_landing_anim_dropship.clone(),
+                |raw| Some(raw.to_owned()),
+            )
+        });
+        let default_landing_anim_carryall = phobos_read(|| {
+            audio_visual.read_phobos_nullable_with(
+                "DefaultLandingAnim.Carryall",
+                defaults.default_landing_anim_carryall.clone(),
+                |raw| Some(raw.to_owned()),
+            )
+        });
         let pose_dir = audio_visual.read_int("PoseDir", defaults.pose_dir);
+        // Phobos' `PoseDir_Production`/`PoseDir_Field` are nullable RulesExt
+        // integers read after stock PoseDir; an absent key leaves the stock
+        // derivation to the accessors on `RuleSet`.
+        let pose_dir_production_override =
+            phobos_read(|| audio_visual.read_phobos_nullable_int("PoseDir.Production", None));
+        let pose_dir_field_override =
+            phobos_read(|| audio_visual.read_phobos_nullable_int("PoseDir.Field", None));
+        let aircraft_docking_dir_default_to_pose_dir = phobos_read(|| {
+            audio_visual.read_bool(
+                "AircraftDockingDir.DefaultToPoseDir",
+                defaults.aircraft_docking_dir_default_to_pose_dir,
+            )
+        });
+        // Phobos `RulesExt` `[AudioVisual] RadialIndicatorVisibility=`,
+        // default Allies. A stock game authors no key and keeps its own-ring
+        // presentation through the Phobos switch in the presentation query.
+        let radial_indicator_visibility = phobos_read(|| {
+            read_affected_house(
+                &audio_visual,
+                "RadialIndicatorVisibility",
+                defaults.radial_indicator_visibility,
+            )
+        });
         let deploy_dir = audio_visual
             .read_int("DeployDir", defaults.deploy_dir >> 5)
             .wrapping_shl(5);
         let condition_yellow_native = audio_visual.read_double("ConditionYellow", 0.5);
+        // `TerrainTypeExt`'s global inputs: `ConditionYellow.Terrain` is a
+        // Phobos Nullable<double>, and the four passability/build defaults are
+        // Phobos `Valueable<bool>` reads in `RulesExt::LoadAfterTypeData`.
+        let condition_yellow_terrain_native = phobos_read(|| {
+            audio_visual.read_phobos_nullable_double("ConditionYellow.Terrain", None)
+        });
+        let tibtree_is_passable_native = phobos_read(|| {
+            ini.section_or_empty("General")
+                .read_bool("Tibtree.IsPassable", false)
+        });
+        let terrain_is_passable_native = phobos_read(|| {
+            ini.section_or_empty("General")
+                .read_bool("Terrain.IsPassable", false)
+        });
+        let tibtree_can_be_built_on_native = phobos_read(|| {
+            ini.section_or_empty("General")
+                .read_bool("Tibtree.CanBeBuiltOn", false)
+        });
+        let terrain_can_be_built_on_native = phobos_read(|| {
+            ini.section_or_empty("General")
+                .read_bool("Terrain.CanBeBuiltOn", false)
+        });
         let condition_red_native = audio_visual.read_double("ConditionRed", defaults.condition_red);
         // Fixed-catalog IDs are read by the retained native Process owner;
         // this scalar projection alone has no catalog or sound-name reader.
@@ -2670,6 +3548,20 @@ impl GeneralRules {
         // Constructor66760E..66761E supplies PathDelay0.016 and blockage60.
         let ai = ini.section_or_empty("AI");
         let paranoid = ai.read_bool("Paranoid", defaults.paranoid);
+        // Phobos `RulesExt::ExtData::LoadBeforeTypeData` reads these six
+        // `[AI]` keys beside Paranoid; each one's presence is a Phobos input.
+        let ai_auto_deploy_mcv =
+            phobos_read(|| ai.read_bool("AIAutoDeployMCV", defaults.ai_auto_deploy_mcv));
+        let ai_set_base_center =
+            phobos_read(|| ai.read_bool("AISetBaseCenter", defaults.ai_set_base_center));
+        let ai_bias_spawn_cell =
+            phobos_read(|| ai.read_bool("AIBiasSpawnCell", defaults.ai_bias_spawn_cell));
+        let ai_forbid_con_yard =
+            phobos_read(|| ai.read_bool("AIForbidConYard", defaults.ai_forbid_con_yard));
+        let ai_node_walls_only =
+            phobos_read(|| ai.read_bool("AINodeWallsOnly", defaults.ai_node_walls_only));
+        let ai_clean_wall_node =
+            phobos_read(|| ai.read_bool("AICleanWallNode", defaults.ai_clean_wall_node));
         // RulesProcess668EC0 reaches 671EA0 independently of ReadGeneral too.
         let allies_allowed = ini
             .section_or_empty("MultiplayerDialogSettings")
@@ -2702,11 +3594,86 @@ impl GeneralRules {
         let extra_aircraft_light = defaults.extra_aircraft_light;
         // Phobos `RulesExt` reads these `[AudioVisual]` keys independently of
         // RulesClass's `[General]` gate.
+        let color_add_use_8bit_rgb = phobos_read(|| {
+            audio_visual.read_bool("ColorAddUse8BitRGB", defaults.color_add_use_8bit_rgb)
+        });
+        let aircraft_level_light_multiplier = phobos_read(|| {
+            audio_visual.read_phobos_double(
+                "AircraftLevelLightMultiplier",
+                defaults.aircraft_level_light_multiplier,
+            )
+        });
+        let jumpjet_level_light_multiplier = phobos_read(|| {
+            audio_visual.read_phobos_double(
+                "JumpjetLevelLightMultiplier",
+                defaults.jumpjet_level_light_multiplier,
+            )
+        });
         let airstrike_line_color = phobos_read(|| {
             audio_visual.read_phobos_color("AirstrikeLineColor", defaults.airstrike_line_color)
         });
         let airstrike_line_z_adjust = phobos_read(|| {
             audio_visual.read_ares_int("AirstrikeLineZAdjust", defaults.airstrike_line_z_adjust)
+        });
+        // Phobos `RulesExt` seeds every TechnoType constructor from these two
+        // `[AudioVisual]` offsets; the per-type Ares reads override them.
+        let phobos_lepton_mind_control_offset = phobos_read(|| {
+            audio_visual.read_phobos_int(
+                "LeptonMindControlOffset",
+                defaults.phobos_lepton_mind_control_offset,
+            )
+        });
+        let phobos_mind_control_ring_offset = phobos_read(|| {
+            audio_visual.read_phobos_int(
+                "MindControlRingOffset",
+                defaults.phobos_mind_control_ring_offset,
+            )
+        });
+        // Phobos PipScale globals are `[AudioVisual]` reads, independent of
+        // ReadGeneral, so they bind before the missing-[General] return too.
+        let pip_generic_size = phobos_read(|| {
+            audio_visual.read_phobos_int_pair("Pips.Generic.Size", defaults.pip_generic_size)
+        });
+        let pip_generic_buildings_size = phobos_read(|| {
+            audio_visual.read_phobos_int_pair(
+                "Pips.Generic.Buildings.Size",
+                defaults.pip_generic_buildings_size,
+            )
+        });
+        let pip_ammo_size = phobos_read(|| {
+            audio_visual.read_phobos_int_pair("Pips.Ammo.Size", defaults.pip_ammo_size)
+        });
+        let pip_ammo_buildings_size = phobos_read(|| {
+            audio_visual
+                .read_phobos_int_pair("Pips.Ammo.Buildings.Size", defaults.pip_ammo_buildings_size)
+        });
+        let pip_tiberiums_frames = phobos_read(|| {
+            audio_visual
+                .read_phobos_int_list("Pips.Tiberiums.Frames")
+                .unwrap_or_else(|| defaults.pip_tiberiums_frames.clone())
+        });
+        let pip_tiberiums_empty_frame = phobos_read(|| {
+            audio_visual.read_phobos_int(
+                "Pips.Tiberiums.EmptyFrame",
+                defaults.pip_tiberiums_empty_frame,
+            )
+        });
+        let pip_tiberiums_display_order = phobos_read(|| {
+            audio_visual
+                .read_phobos_int_list("Pips.Tiberiums.DisplayOrder")
+                .unwrap_or_else(|| defaults.pip_tiberiums_display_order.clone())
+        });
+        let pip_tiberiums_weed_frame = phobos_read(|| {
+            audio_visual.read_phobos_int(
+                "Pips.Tiberiums.WeedFrame",
+                defaults.pip_tiberiums_weed_frame,
+            )
+        });
+        let pip_tiberiums_weed_empty_frame = phobos_read(|| {
+            audio_visual.read_phobos_int(
+                "Pips.Tiberiums.WeedEmptyFrame",
+                defaults.pip_tiberiums_weed_empty_frame,
+            )
         });
         let mut ice = defaults.ice.clone();
         ice.read_audio_visual(&audio_visual);
@@ -2716,17 +3683,31 @@ impl GeneralRules {
                 message_delay_minutes,
                 savour_delay_minutes,
                 pose_dir,
+                pose_dir_production_override,
+                pose_dir_field_override,
+                aircraft_docking_dir_default_to_pose_dir,
+                radial_indicator_visibility,
                 deploy_dir,
                 iq_production,
                 iq_harvester,
                 iq_super_weapons,
                 display_cruise_height,
+                jumpjet_defaults,
+                jumpjet_climb_predict_height,
+                jumpjet_climb_without_cutout,
+                omni_fire_turn_to_target,
+                no_turret_track_target,
                 jumpjet_smooth_facing,
                 jumpjet_land_nearby,
                 ai_nearest_enemy,
                 ai_mass_team_phase,
                 vera_ai,
                 condition_yellow: condition_yellow_native,
+                condition_yellow_terrain: condition_yellow_terrain_native,
+                tibtree_is_passable: tibtree_is_passable_native,
+                terrain_is_passable: terrain_is_passable_native,
+                tibtree_can_be_built_on: tibtree_can_be_built_on_native,
+                terrain_can_be_built_on: terrain_can_be_built_on_native,
                 condition_red: condition_red_native,
                 path_delay,
                 attack_delay,
@@ -2740,13 +3721,36 @@ impl GeneralRules {
                 allies_allowed,
                 ally_change_allowed,
                 paranoid,
+                ai_auto_deploy_mcv,
+                ai_set_base_center,
+                ai_bias_spawn_cell,
+                ai_forbid_con_yard,
+                ai_node_walls_only,
+                ai_clean_wall_node,
                 psychic_reveal_activate_sound,
                 psychic_reveal_radius,
                 extra_unit_light,
                 extra_infantry_light,
                 extra_aircraft_light,
+                aircraft_level_light_multiplier,
+                jumpjet_level_light_multiplier,
+                color_add_use_8bit_rgb,
                 airstrike_line_color,
                 airstrike_line_z_adjust,
+                phobos_lepton_mind_control_offset,
+                phobos_mind_control_ring_offset,
+                pip_generic_size,
+                pip_generic_buildings_size,
+                pip_ammo_size,
+                pip_ammo_buildings_size,
+                pip_tiberiums_frames,
+                pip_tiberiums_empty_frame,
+                pip_tiberiums_display_order,
+                pip_tiberiums_weed_frame,
+                pip_tiberiums_weed_empty_frame,
+                default_landing_anim,
+                default_landing_anim_dropship,
+                default_landing_anim_carryall,
                 ..defaults
             };
         };
@@ -2774,11 +3778,51 @@ impl GeneralRules {
         Self {
             ice,
             pose_dir,
+            pose_dir_production_override,
+            pose_dir_field_override,
+            aircraft_docking_dir_default_to_pose_dir,
+            radial_indicator_visibility,
+            allow_deploy_controlled_mcv: phobos_read(|| {
+                general.read_bool(
+                    "AllowDeployControlledMCV",
+                    defaults.allow_deploy_controlled_mcv,
+                )
+            }),
+            aircraft_weapon_kick_out_passengers: phobos_read(|| {
+                general.read_bool(
+                    "AircraftWeapon.KickOutPassengers",
+                    defaults.aircraft_weapon_kick_out_passengers,
+                )
+            }),
             deploy_dir,
             max_waypoint_path_length: general
                 .read_int("MaxWaypointPathLength", defaults.max_waypoint_path_length),
             flash_frame_time: general.read_int("FlashFrameTime", defaults.flash_frame_time),
             weed_capacity: general.read_int("WeedCapacity", defaults.weed_capacity),
+            veinhole_growth_rate: general
+                .read_int("VeinholeGrowthRate", defaults.veinhole_growth_rate),
+            veinhole_shrink_rate: general
+                .read_int("VeinholeShrinkRate", defaults.veinhole_shrink_rate),
+            max_veinhole_growth: general
+                .read_int("MaxVeinholeGrowth", defaults.max_veinhole_growth),
+            vein_damage: general.read_int("VeinDamage", defaults.vein_damage),
+            veinhole_type_class: {
+                let name =
+                    general.read_string("VeinholeTypeClass", &defaults.veinhole_type_class, 0x100);
+                if name.is_empty() {
+                    defaults.veinhole_type_class.clone()
+                } else {
+                    name
+                }
+            },
+            veinhole_warhead: {
+                let name = combat_damage.read_string("VeinholeWarhead", "", 0x100);
+                (!name.is_empty()).then_some(name)
+            },
+            vein_attack: {
+                let name = audio_visual.read_string("VeinAttack", "", 0x100);
+                (!name.is_empty()).then_some(name)
+            },
             radar_combat_flash_time: general
                 .read_int("RadarCombatFlashTime", defaults.radar_combat_flash_time),
             crater_level: general.read_int("CraterLevel", defaults.crater_level),
@@ -2827,6 +3871,10 @@ impl GeneralRules {
                 "GuardAreaTargetingDelay",
                 defaults.guard_area_targeting_delay,
             ),
+            // Phobos `RulesExt::ExtData::LoadFromINIFile` reads the six
+            // `AI*`/`Player*` delays and the two distribution switches from
+            // `[General]`; each key's presence is a Phobos input.
+            targeting_delays: phobos_read(|| TargetingDelayGlobals::read(general)),
             veteran_sight: general.read_double("VeteranSight", defaults.veteran_sight),
             veteran_combat: general.read_double("VeteranCombat", defaults.veteran_combat),
             veteran_speed: general.read_double("VeteranSpeed", defaults.veteran_speed),
@@ -2867,6 +3915,99 @@ impl GeneralRules {
                 .read_int("SelfHealUnitFrames", defaults.self_heal_unit_frames),
             self_heal_unit_amount: general
                 .read_int("SelfHealUnitAmount", defaults.self_heal_unit_amount),
+            // Phobos `RulesExt` reads these from `[General]`; the caps are
+            // Nullable<int>, so an absent key has no cap and a set value is
+            // clamped to 1 only at use.
+            infantry_gain_self_heal_cap: phobos_read(|| {
+                general.read_phobos_nullable_int(
+                    "InfantryGainSelfHealCap",
+                    defaults.infantry_gain_self_heal_cap,
+                )
+            }),
+            units_gain_self_heal_cap: phobos_read(|| {
+                general.read_phobos_nullable_int(
+                    "UnitsGainSelfHealCap",
+                    defaults.units_gain_self_heal_cap,
+                )
+            }),
+            gain_self_heal_allow_multiplay_passive: phobos_read(|| {
+                general.read_bool(
+                    "GainSelfHealAllowMultiplayPassive",
+                    defaults.gain_self_heal_allow_multiplay_passive,
+                )
+            }),
+            gain_self_heal_from_player_control: phobos_read(|| {
+                general.read_bool(
+                    "GainSelfHealFromPlayerControl",
+                    defaults.gain_self_heal_from_player_control,
+                )
+            }),
+            gain_self_heal_from_allies: phobos_read(|| {
+                general.read_bool(
+                    "GainSelfHealFromAllies",
+                    defaults.gain_self_heal_from_allies,
+                )
+            }),
+            explodes_kill_passengers: phobos_read(|| {
+                general.read_bool("Explodes.KillPassengers", defaults.explodes_kill_passengers)
+            }),
+            explodes_during_buildup: phobos_read(|| {
+                general.read_bool("Explodes.DuringBuildup", defaults.explodes_during_buildup)
+            }),
+            parasite_allow_water_exit: phobos_read(|| {
+                general.read_phobos_nullable_bool("Parasite.AllowWaterExit", None)
+            }),
+            parasite_grapple_anim: None,
+            crush_slowdown_multiplier: phobos_read(|| {
+                general.read_phobos_nullable_double("CrushSlowdownMultiplier", None)
+            }),
+            skip_crush_slowdown: phobos_read(|| {
+                general.read_phobos_nullable_bool("SkipCrushSlowdown", None)
+            }),
+            // Phobos reads these Point2D values from `[AudioVisual]`.
+            self_heal_pips_infantry: phobos_read(|| {
+                audio_visual.read_phobos_int_pair(
+                    "Pips.SelfHeal.Infantry",
+                    defaults.self_heal_pips_infantry,
+                )
+            }),
+            self_heal_pips_units: phobos_read(|| {
+                audio_visual
+                    .read_phobos_int_pair("Pips.SelfHeal.Units", defaults.self_heal_pips_units)
+            }),
+            self_heal_pips_buildings: phobos_read(|| {
+                audio_visual.read_phobos_int_pair(
+                    "Pips.SelfHeal.Buildings",
+                    defaults.self_heal_pips_buildings,
+                )
+            }),
+            self_heal_pips_infantry_offset: phobos_read(|| {
+                audio_visual.read_phobos_int_pair(
+                    "Pips.SelfHeal.Infantry.Offset",
+                    defaults.self_heal_pips_infantry_offset,
+                )
+            }),
+            self_heal_pips_units_offset: phobos_read(|| {
+                audio_visual.read_phobos_int_pair(
+                    "Pips.SelfHeal.Units.Offset",
+                    defaults.self_heal_pips_units_offset,
+                )
+            }),
+            self_heal_pips_buildings_offset: phobos_read(|| {
+                audio_visual.read_phobos_int_pair(
+                    "Pips.SelfHeal.Buildings.Offset",
+                    defaults.self_heal_pips_buildings_offset,
+                )
+            }),
+            pip_generic_size,
+            pip_generic_buildings_size,
+            pip_ammo_size,
+            pip_ammo_buildings_size,
+            pip_tiberiums_frames,
+            pip_tiberiums_empty_frame,
+            pip_tiberiums_display_order,
+            pip_tiberiums_weed_frame,
+            pip_tiberiums_weed_empty_frame,
             veteran_ratio: general.read_double("VeteranRatio", VETERAN_RATIO_DEFAULT),
             veteran_cap: general.read_double("VeteranCap", VETERAN_CAP_DEFAULT),
             computer_base_defense_response: ai.read_int(
@@ -2941,16 +4082,41 @@ impl GeneralRules {
             ally_change_allowed,
             comp_easy_bonus: defaults.comp_easy_bonus,
             paranoid,
+            ai_auto_deploy_mcv,
+            ai_set_base_center,
+            ai_bias_spawn_cell,
+            ai_forbid_con_yard,
+            ai_node_walls_only,
+            ai_clean_wall_node,
             // Saturating: an out-of-range literal scans as infinity.
             tunnel_speed: SimFixed::saturating_from_num(
                 general.read_double("TunnelSpeed", 1.0) as f32
             ),
+            subterranean_height: phobos_read(|| general.read_int("SubterraneanHeight", -0x100)),
+            subterranean_speed: phobos_read(|| general.read_speed_double("SubterraneanSpeed", 19)),
             flight_level: general.read_int("FlightLevel", 500),
+            extended_aircraft_missions: phobos_read(|| {
+                general.read_bool("ExtendedAircraftMissions", false)
+            }),
+            extended_aircraft_missions_unland_damage: phobos_read(|| {
+                general.read_int("ExtendedAircraftMissions.UnlandDamage", -1)
+            }),
+            aircraft_spawn_from_edge: phobos_read(|| {
+                read_phobos_edge_value(general, "AircraftSpawnFromEdge")
+            }),
+            aircraft_retreat_to_edge: phobos_read(|| {
+                read_phobos_edge_value(general, "AircraftRetreatToEdge")
+            }),
             attacking_aircraft_sight_range: general.read_int(
                 "AttackingAircraftSightRange",
                 defaults.attacking_aircraft_sight_range,
             ),
             display_cruise_height,
+            jumpjet_defaults,
+            jumpjet_climb_predict_height,
+            jumpjet_climb_without_cutout,
+            omni_fire_turn_to_target,
+            no_turret_track_target,
             jumpjet_smooth_facing,
             jumpjet_land_nearby,
             ai_nearest_enemy,
@@ -2970,6 +4136,18 @@ impl GeneralRules {
             hover_brake: general.read_double_bits("HoverBrake", defaults.hover_brake),
             hover_dampen: general.read_double_bits("HoverDampen", defaults.hover_dampen),
             paradrop_radius: general.read_int("ParadropRadius", 1024),
+            paradrop_mission: phobos_read(|| {
+                general.read_phobos_mission("ParadropMission", defaults.paradrop_mission)
+            }),
+            ai_paradrop_mission: phobos_read(|| {
+                general.read_phobos_mission("AIParadropMission", defaults.ai_paradrop_mission)
+            }),
+            paradrop_delay: phobos_read(|| {
+                general.read_phobos_int("ParadropDelay", defaults.paradrop_delay)
+            }),
+            paradrop_end_delay: phobos_read(|| {
+                general.read_phobos_int("ParadropEndDelay", defaults.paradrop_end_delay)
+            }),
             parachute_shp: defaults.parachute_shp.clone(),
             // The ordered RulesTypeReferences owner publishes the retained
             // NPSE ReadGeneral pointer (C31005..C31017), like Parachute.
@@ -3007,8 +4185,16 @@ impl GeneralRules {
             // projects it before Terrain parsing; this is only the ctor value.
             tree_strength: defaults.tree_strength,
             condition_yellow: condition_yellow_native,
+            condition_yellow_terrain: condition_yellow_terrain_native,
+            tibtree_is_passable: tibtree_is_passable_native,
+            terrain_is_passable: terrain_is_passable_native,
+            tibtree_can_be_built_on: tibtree_can_be_built_on_native,
+            terrain_can_be_built_on: terrain_can_be_built_on_native,
             condition_red: condition_red_native,
             cloaking_stages: general.read_int("CloakingStages", 9),
+            no_alpha_image_on_buildup: phobos_read(|| {
+                audio_visual.read_bool("NoAlphaImageOnBuildup", defaults.no_alpha_image_on_buildup)
+            }),
             cloak_delay_frames: (general.read_double("CloakDelay", 0.0) * 900.0)
                 .trunc()
                 .clamp(i32::MIN as f64, i32::MAX as f64) as i32,
@@ -3239,6 +4425,41 @@ impl GeneralRules {
             warp_away: defaults.warp_away.clone(),
             chrono_sparkle1: defaults.chrono_sparkle1.clone(),
             wake: defaults.wake.clone(),
+            wake_grapple: phobos_read(|| {
+                general.read_phobos_nullable_with(
+                    "Wake.Grapple",
+                    defaults.wake_grapple.clone(),
+                    |raw| Some(raw.to_owned()),
+                )
+            }),
+            wake_sinking: phobos_read(|| {
+                general.read_phobos_nullable_with(
+                    "Wake.Sinking",
+                    defaults.wake_sinking.clone(),
+                    |raw| Some(raw.to_owned()),
+                )
+            }),
+            default_landing_anim,
+            default_landing_anim_dropship,
+            default_landing_anim_carryall,
+            walk_locomotor_makes_wake: phobos_read(|| {
+                audio_visual.read_bool("WalkLocomotorMakesWake", defaults.walk_locomotor_makes_wake)
+            }),
+            hover_locomotor_makes_wake: phobos_read(|| {
+                audio_visual.read_bool(
+                    "HoverLocomotorMakesWake",
+                    defaults.hover_locomotor_makes_wake,
+                )
+            }),
+            drive_locomotor_makes_wake: phobos_read(|| {
+                audio_visual.read_bool(
+                    "DriveLocomotorMakesWake",
+                    defaults.drive_locomotor_makes_wake,
+                )
+            }),
+            ship_locomotor_makes_wake: phobos_read(|| {
+                audio_visual.read_bool("ShipLocomotorMakesWake", defaults.ship_locomotor_makes_wake)
+            }),
             move_flash: defaults.move_flash.clone(),
             behind: defaults.behind,
             infantry_death_anims,
@@ -3264,33 +4485,85 @@ impl GeneralRules {
             slave_miner_kick_frame_delay: general.read_int("SlaveMinerKickFrameDelay", 0x7FFF_FFFF),
             maximum_queued_objects: general.read_int("MaximumQueuedObjects", 5),
             building_production_queue: general.read_bool("BuildingProductionQueue", false),
-            #[cfg(feature = "phobos")]
-            building_type_selectable: crate::rules::ares_switch::ares_way()
-                && general.read_bool("BuildingTypeSelectable", false),
+            fix_original_bugs: general.read_bool("FixOriginalBugs", false),
+            collapse_isolated_fences: general.read_bool("CollapseIsolatedFences", true),
+            collapse_detached_bridges: general.read_bool("CollapseDetachedBridges", true),
+            pause_uncaptured_tech_anims: general.read_bool("PauseUncapturedTechAnims", true),
+            stop_sold_gattling_sound: general.read_bool("StopSoldGattlingSound", true),
+            alternate_single_burst_unit_sides: general
+                .read_bool_value("AlternateSingleBurstUnitSides"),
+            unselectable_spawned_aircraft: general.read_bool("UnselectableSpawnedAircraft", true),
+            reset_scenario_screen_shake: general.read_bool("ResetScenarioScreenShake", true),
+            clear_held_scroll_keys_on_pause: general.read_bool("ClearHeldScrollKeysOnPause", true),
+            per_factory_queues: general.read_bool("PerFactoryQueues", false),
+            astar_corridor: general.read_bool("AStarCorridor", defaults.astar_corridor),
+            building_type_selectable: phobos_read(|| {
+                general.read_bool("BuildingTypeSelectable", false)
+            }),
             ai_fire_sale: phobos_read(|| general.read_bool("AIFireSale", true)),
             ai_fire_sale_delay: phobos_read(|| general.read_int("AIFireSaleDelay", 0)),
             ai_all_to_hunt: phobos_read(|| general.read_bool("AIAllToHunt", true)),
             gather_when_mcv_deploy: phobos_read(|| general.read_bool("GatherWhenMCVDeploy", true)),
+            unit_power_drain: phobos_read(|| general.read_bool("UnitPowerDrain", false)),
             art_image_swap: phobos_read(|| general.read_bool("ArtImageSwap", false)),
+            damaged_speed: phobos_read(|| {
+                crate::rules::phobos_damaged_speed::clamp_damaged_speed(general.read_phobos_double(
+                    "DamagedSpeed",
+                    f64::from_bits(
+                        crate::rules::phobos_damaged_speed::DEFAULT_DAMAGED_SPEED.bits(),
+                    ),
+                ))
+            }),
+            alternate_flh_on_turret: phobos_read(|| {
+                general.read_bool("AlternateFLH.OnTurret", defaults.alternate_flh_on_turret)
+            }),
+            alternate_flh_apply_vehicle: phobos_read(|| {
+                general.read_bool(
+                    "AlternateFLH.ApplyVehicle",
+                    defaults.alternate_flh_apply_vehicle,
+                )
+            }),
             harvester_too_far_distance: general.read_int("HarvesterTooFarDistance", 5),
+            approach_target_stop_when_in_range: phobos_read(|| {
+                let legacy = general.read_bool("AttackMove.StopWhenTargetAcquired", false);
+                general.read_bool("ApproachTarget.StopWhenInRange", legacy)
+            }),
             approach_target_reset_multiplier: general.read_int("ApproachTargetResetMultiplier", 1),
             chrono_harv_too_far_distance: general.read_int("ChronoHarvTooFarDistance", 50),
             harvester_load_rate: general.read_int("HarvesterLoadRate", 2),
-            harvester_dump_frames: {
-                // gamemd reads HarvesterDumpRate with ReadDouble and gates on
-                // `rate × 900 <= accumulator`; the accumulator is integer-stepped,
-                // so the first crossing is ceil(rate × 900). Take the ceiling at
-                // full double precision to match that crossing exactly (no tenths
-                // rounding). Clamp to u16::MAX to keep the frame threshold in range.
-                let rate = general.read_double("HarvesterDumpRate", 0.016);
-                (rate * 900.0).clamp(0.0, u16::MAX as f64).ceil() as u16
-            },
+            harvester_dump_frames: dump_gate_frames(
+                general.read_double("HarvesterDumpRate", 0.016),
+            ),
+            phobos_harvester_dump_amount: phobos_read(|| {
+                general.read_phobos_double("HarvesterDumpAmount", 0.0) as f32
+            }),
+            phobos_storage_tiberium_index: phobos_read(|| {
+                general.read_phobos_int("Storage.TiberiumIndex", -1)
+            }),
+            phobos_harvester_scan_after_unload: phobos_read(|| {
+                general
+                    .read_phobos_nullable_bool("HarvesterScanAfterUnload", Some(false))
+                    .unwrap_or(false)
+            }),
+            phobos_building_radio_link_sync_owner: phobos_read(|| {
+                general.read_bool("BuildingRadioLink.SyncOwner", true)
+            }),
             chrono_delay: general.read_int("ChronoDelay", 60),
             chrono_reinf_delay: general.read_int("ChronoReinfDelay", 180),
             chrono_distance_factor: general.read_int("ChronoDistanceFactor", 48),
             chrono_trigger: general.read_bool("ChronoTrigger", true),
             chrono_minimum_delay: general.read_int("ChronoMinimumDelay", 16),
             chrono_range_minimum: general.read_int("ChronoRangeMinimum", 0),
+            phobos_chrono_sparkle_display_delay: phobos_read(|| {
+                general.read_int("ChronoSparkleDisplayDelay", 24)
+            }),
+            phobos_chrono_sparkle_building_display_positions: phobos_read(|| {
+                read_chrono_sparkle_positions(general, "ChronoSparkleBuildingDisplayPositions", 0x4)
+            }),
+            phobos_chrono_sphere_pre_delay: phobos_read(|| {
+                general.read_int("ChronoSpherePreDelay", 60)
+            }),
+            phobos_chrono_sphere_delay: phobos_read(|| general.read_int("ChronoSphereDelay", 0)),
             purifier_bonus: general.read_double_to_float("PurifierBonus", defaults.purifier_bonus),
             // An IntVector (`0x00475D70`) indexed by difficulty.
             ai_virtual_purifiers: general
@@ -3325,6 +4598,13 @@ impl GeneralRules {
                 general.read_double("ShipSinkingWeight", defaults.ship_sinking_weight.to_num())
                     as f32,
             ),
+            sinkable: phobos_read(|| {
+                general.read_phobos_nullable_bool("Sinkable", defaults.sinkable)
+            }),
+            sink_speed: phobos_read(|| general.read_phobos_int("SinkSpeed", defaults.sink_speed)),
+            sinkable_squid_grab: phobos_read(|| {
+                general.read_bool("Sinkable.SquidGrab", defaults.sinkable_squid_grab)
+            }),
             tracked_uphill: general.read_double_bits("TrackedUphill", defaults.tracked_uphill),
             tracked_downhill: general
                 .read_double_bits("TrackedDownhill", defaults.tracked_downhill),
@@ -3334,6 +4614,8 @@ impl GeneralRules {
             extra_unit_light,
             extra_infantry_light,
             extra_aircraft_light,
+            aircraft_level_light_multiplier,
+            jumpjet_level_light_multiplier,
             close_enough: general.read_range("CloseEnough", defaults.close_enough),
             stray: general.read_range("Stray", defaults.stray),
             relaxed_stray: general.read_range("RelaxedStray", defaults.relaxed_stray),
@@ -3341,12 +4623,28 @@ impl GeneralRules {
             // Repair service scalars below are projected from the ordered
             // native reader; do not reread them from this flattened INI.
             repair_percent: general.read_double("RepairPercent", defaults.repair_percent),
-            #[cfg(feature = "phobos")]
-            prone_speed_crawls: general
-                .read_phobos_double("ProneSpeed.Crawls", defaults.prone_speed_crawls),
-            #[cfg(feature = "phobos")]
-            prone_speed_no_crawls: general
-                .read_phobos_double("ProneSpeed.NoCrawls", defaults.prone_speed_no_crawls),
+            fix_repair_step_cost: phobos_read(|| {
+                general.read_bool("FixRepairStepCost", defaults.fix_repair_step_cost)
+            }),
+            bunker_state_update_delay: phobos_read(|| {
+                general
+                    .read_phobos_int("BunkerStateUpdateDelay", defaults.bunker_state_update_delay)
+            }),
+            ready_to_next_mission_moving_check: phobos_read(|| {
+                general.read_bool(
+                    "ReadyToNextMission.MovingCheck",
+                    defaults.ready_to_next_mission_moving_check,
+                )
+            }),
+            building_waypoints: phobos_read(|| {
+                general.read_bool("BuildingWaypoints", defaults.building_waypoints)
+            }),
+            prone_speed_crawls: phobos_read(|| {
+                general.read_phobos_double("ProneSpeed.Crawls", defaults.prone_speed_crawls)
+            }),
+            prone_speed_no_crawls: phobos_read(|| {
+                general.read_phobos_double("ProneSpeed.NoCrawls", defaults.prone_speed_no_crawls)
+            }),
             repair_step: general.read_int("RepairStep", defaults.repair_step),
             unit_repair_rate: defaults.unit_repair_rate,
             charge_to_drain_ratio: defaults.charge_to_drain_ratio,
@@ -3378,14 +4676,32 @@ impl GeneralRules {
             ai_auto_deploy_frame_delay: general
                 .read_int_list("AIAutoDeployFrameDelay")
                 .unwrap_or_default(),
-            #[cfg(feature = "phobos")]
-            infantry_auto_deploy: general.read_bool("InfantryAutoDeploy", false),
-            #[cfg(feature = "phobos")]
-            allow_damage_on_self: general.read_bool("AllowDamageOnSelf", false),
-            #[cfg(feature = "phobos")]
-            decloak_damaged_targets: general.read_bool("DecloakDamagedTargets", true),
-            #[cfg(feature = "phobos")]
-            rof_random_delay: crate::rules::ares_switch::not_ares_read(|| {
+            infantry_auto_deploy: phobos_read(|| general.read_bool("InfantryAutoDeploy", false)),
+            secondary_fire_sequence_land_only: phobos_read(|| {
+                general.read_bool("SecondaryFireSequenceLandOnly", true)
+            }),
+            allow_damage_on_self: crate::rules::phobos_switch::phobos_read(|| {
+                general.read_bool("AllowDamageOnSelf", false)
+            }),
+            decloak_damaged_targets: crate::rules::phobos_switch::phobos_read(|| {
+                general.read_bool("DecloakDamagedTargets", true)
+            }),
+            shake_is_local: crate::rules::phobos_switch::phobos_read(|| {
+                general.read_bool("ShakeIsLocal", false)
+            }),
+            debris_conventional: crate::rules::phobos_switch::phobos_read(|| {
+                general.read_bool("Debris.Conventional", false)
+            }),
+            building_start_facing: crate::rules::phobos_switch::phobos_read(|| {
+                general.read_int("BuildingStartFacing", 0)
+            }),
+            building_start_facing_random: crate::rules::phobos_switch::phobos_read(|| {
+                general.read_bool("BuildingStartFacing.Random", false)
+            }),
+            disable_overoptimization_in_targeting: crate::rules::phobos_switch::phobos_read(|| {
+                general.read_bool("DisableOveroptimizationInTargeting", false)
+            }),
+            rof_random_delay: crate::rules::phobos_switch::phobos_read(|| {
                 combat_damage.read_ares_partial_int_pair(
                     "ROF.RandomDelay",
                     crate::rules::ini_value::PartialIntPair {
@@ -3446,7 +4762,6 @@ impl GeneralRules {
                 )
                 .clamp(1, 20),
             // The sole ordered AV reader supplies these after projection.
-            #[cfg(feature = "phobos")]
             timer_blink_color_scheme: defaults.timer_blink_color_scheme,
             ambient_change_rate_nonzero: defaults.ambient_change_rate_nonzero,
             ambient_change_interval_frames: defaults.ambient_change_interval_frames,
@@ -3498,8 +4813,11 @@ impl GeneralRules {
             chrono_beam_color: defaults.chrono_beam_color,
             force_shield_color: defaults.force_shield_color,
             laser_target_color: defaults.laser_target_color,
+            color_add_use_8bit_rgb,
             airstrike_line_color,
             airstrike_line_z_adjust,
+            phobos_lepton_mind_control_offset,
+            phobos_mind_control_ring_offset,
             iron_curtain_color: defaults.iron_curtain_color,
             berserk_color: defaults.berserk_color,
             parachute_max_fall_rate: defaults.parachute_max_fall_rate,
@@ -3518,7 +4836,6 @@ impl GeneralRules {
             // The compatibility projection drops keys no native reader takes,
             // so the Phobos read reaches `GeneralRules` through the retained
             // Rules scalar instead (`from_processed_rules`).
-            #[cfg(feature = "phobos")]
             missing_cameo: defaults.missing_cameo.clone(),
         }
     }

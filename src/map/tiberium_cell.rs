@@ -6,7 +6,7 @@
 //! native neighbor order, density table/modulo, and signed value arithmetic.
 //! Depends on map overlay types, rules, and util direction; never on sim/.
 
-use crate::rules::overlay_types::{OverlayTypeRegistry, TiberiumImageError};
+use crate::rules::overlay_types::{OverlayId, OverlayTypeRegistry, TiberiumImageError};
 use crate::rules::tiberium_type::TiberiumTypeRegistry;
 use crate::util::direction::DIRECTION_DELTAS;
 
@@ -14,7 +14,7 @@ use crate::util::direction::DIRECTION_DELTAS;
 /// clear only an existing Tiberium overlay's identity and data, without Recalc.
 /// Live and generated cells commit this shared result through their owners;
 /// their type lookup differs because RMG has only its literal ore/gem ranges.
-pub(crate) fn terrain_unlimbo_overlay_fields(
+pub fn terrain_unlimbo_overlay_fields(
     overlay_id: i32,
     overlay_data: u8,
     is_tiberium: impl FnOnce(i32) -> bool,
@@ -33,8 +33,8 @@ pub(crate) fn terrain_unlimbo_overlay_fields(
 ///
 /// An inert `[Tiberiums]` entry (no usable `Image=`) owns no overlay, so its
 /// cells are no resource; the error is an invariant failure, not a data one.
-pub(crate) fn tiberium_value(
-    overlay_id: Option<u8>,
+pub fn tiberium_value(
+    overlay_id: Option<OverlayId>,
     overlay_data: u8,
     overlay_registry: &OverlayTypeRegistry,
     tiberium_types: &TiberiumTypeRegistry,
@@ -57,16 +57,16 @@ pub(crate) fn tiberium_value(
 /// `g_OreDensityByNeighborCount @ 0x0081CD28` (twelve dwords, low bytes):
 /// the stored `OverlayData` for a same-class neighbour count modulo
 /// `TiberiumClass+0xE4 (MaxDensity)`.
-pub(crate) const ORE_DENSITY_BY_NEIGHBOR_COUNT: [u8; 12] = [0, 1, 3, 4, 6, 7, 8, 10, 11, 7, 0, 1];
+pub const ORE_DENSITY_BY_NEIGHBOR_COUNT: [u8; 12] = [0, 1, 3, 4, 6, 7, 8, 10, 11, 7, 0, 1];
 
 /// One `SpreadCellGerminate(0)` result for a resource receiver.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct GerminatedCell {
+pub struct GerminatedCell {
     /// New `CellClass+0x11E` (OverlayData) of the receiver.
-    pub(crate) density: u8,
+    pub density: u8,
     /// Native return `(density + 1) * TiberiumClass+0xB8 (Value)`, signed
     /// wrapping 32-bit.
-    pub(crate) value: i32,
+    pub value: i32,
 }
 
 /// `CellClass::SpreadCellGerminate @ 0x004818E0` with `randomizeType = 0`.
@@ -88,12 +88,12 @@ pub(crate) struct GerminatedCell {
 /// through `read_neighbor_fields`, including its dummy stamp, so authored Mark,
 /// crate Mark, generated initialization, and live ore placement use one port.
 /// Connected original-execution goldens: tools/spatial_oracle/ore_queue.md.
-pub(crate) fn spread_cell_germinate_without_randomization(
+pub fn spread_cell_germinate_without_randomization(
     tiberium_types: &TiberiumTypeRegistry,
     overlay_registry: &OverlayTypeRegistry,
-    receiver_overlay_id: Option<u8>,
+    receiver_overlay_id: Option<OverlayId>,
     cell: (i16, i16),
-    mut read_neighbor_fields: impl FnMut((i16, i16)) -> (Option<u8>, u8),
+    mut read_neighbor_fields: impl FnMut((i16, i16)) -> (Option<OverlayId>, u8),
 ) -> Result<Option<GerminatedCell>, TiberiumImageError> {
     let Some(overlay_id) = receiver_overlay_id else {
         return Ok(None);

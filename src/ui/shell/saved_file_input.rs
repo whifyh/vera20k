@@ -3,6 +3,7 @@
 //! measurement remain app-owned.
 
 use crate::ui::shell::page::{self, PageCue, PageEvent};
+use crate::ui::shell::saved_games::REPLAYS;
 use crate::ui::skirmish_shell::saved_seed_browser::{
     ACTION, BACK, BROWSER_DIALOG, CONVERT, DELETE, EDIT, LIST, LOAD, NO, PROMPT, PROMPT_DIALOG,
     TITLE, YES,
@@ -61,6 +62,7 @@ fn sync<I: Clone + PartialEq>(
             CONVERT => layout.convert,
             LOAD => layout.load,
             DELETE => layout.delete,
+            REPLAYS => layout.replays,
             BACK => Some(layout.back),
             TITLE => statics.then_some(layout.title),
             PROMPT => statics.then_some(layout.prompt),
@@ -119,6 +121,9 @@ fn take_events<I: Clone + PartialEq>(
                 .map(BrowserInputResult::Outcome),
             PageEvent::Submitted(EDIT, _) if browser.mode == SavedSeedMode::Save => {
                 browser.action_outcome().map(BrowserInputResult::Outcome)
+            }
+            PageEvent::Activated(REPLAYS) => {
+                Some(BrowserInputResult::Outcome(SavedSeedOutcome::OpenReplays))
             }
             PageEvent::Activated(BACK) => {
                 Some(BrowserInputResult::Outcome(SavedSeedOutcome::Close))
@@ -182,6 +187,24 @@ pub fn key<I: Clone + PartialEq>(
     };
     browser.ui.on_input(event);
     take_events(browser, false)
+}
+
+/// The wheel: the browser's one list scrolls wherever the pointer is,
+/// [`page::wheel_rows`] rows (gamemd's list has no wheel case,
+/// `0x00618D40`; VERA's shell lists take it). None while a box is up or a
+/// press is held. Whether the list moved.
+pub fn wheel<I: Clone + PartialEq>(browser: &mut SavedSeedBrowserState<I>, lines: f32) -> bool {
+    let rows = page::wheel_rows(lines);
+    if rows == 0 || browser.prompt.is_some() || browser.ui.gui().pressed().is_some() {
+        return false;
+    }
+    let Some(node) = browser.node(LIST) else {
+        return false;
+    };
+    let now = browser.ui.now();
+    let scrolled = browser.ui.gui_mut().wheel_list(node, rows, now);
+    browser.ui.drain_events();
+    scrolled
 }
 
 /// Each frame: the scrollbar arrow's repeat (`0x0061C690`), and NewEdit
@@ -254,6 +277,33 @@ mod tests {
             affirmative: "OK".into(),
             negative: None,
         }
+    }
+
+    /// The wheel scrolls the saved games three rows a notch wherever the
+    /// pointer is, within the rows, and never picks one; a box over the
+    /// list takes none.
+    #[test]
+    fn the_wheel_scrolls_the_list_within_its_rows_but_not_under_a_box() {
+        let (mut browser, layout) = fixture(SavedSeedMode::Load, 30);
+        pointer(&mut browser, &layout, (800, 600), (0, 0), None);
+        let selected = browser.selected();
+        let max_top =
+            ShellListGeometry::new(layout.list, 30, 0, ListMetrics::scaled(layout.scale)).max_top;
+        assert!(max_top > 6, "the list scrolls");
+        assert!(wheel(&mut browser, -1.0));
+        assert_eq!(browser.top(), 3);
+        assert!(wheel(&mut browser, -0.2), "a trackpad fraction moves a row");
+        assert_eq!(browser.top(), 4);
+        assert!(wheel(&mut browser, -100.0));
+        assert_eq!(browser.top(), max_top);
+        assert!(!wheel(&mut browser, -1.0), "already at the end");
+        browser.show_prompt(error());
+        assert!(!wheel(&mut browser, 1.0));
+        assert_eq!(browser.top(), max_top);
+        browser.take_prompt();
+        assert!(wheel(&mut browser, 1.0));
+        assert_eq!(browser.top(), max_top - 3);
+        assert_eq!(browser.selected(), selected);
     }
 
     #[test]
@@ -397,6 +447,32 @@ mod tests {
                 BrowserInputResult::Outcome(SavedSeedOutcome::Close)
             ]
         ));
+    }
+
+    #[test]
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    fn replays_opens_even_with_no_saves_but_never_through_a_prompt() {
+        let (mut browser, seed_layout) = fixture(SavedSeedMode::Load, 0);
+        let layout = crate::ui::shell::saved_games::main_menu_saved_game_layout(
+            SavedSeedMode::Load,
+            800,
+            600,
+        )
+        .browser;
+        let button = layout.replays.unwrap();
+        let at = (button.x + 5, button.y + 5);
+        assert!(seed_layout.replays.is_none());
+        assert!(!browser.action_enabled());
+        assert!(matches!(
+            click(&mut browser, &layout, at).as_slice(),
+            [
+                BrowserInputResult::Cue(PageCue::Button),
+                BrowserInputResult::Outcome(SavedSeedOutcome::OpenReplays)
+            ]
+        ));
+        assert_eq!(browser.hovered_help(), Some("VERA:ReplaysHelp"));
+        browser.show_prompt(error());
+        assert!(click(&mut browser, &layout, at).is_empty());
     }
 
     #[test]

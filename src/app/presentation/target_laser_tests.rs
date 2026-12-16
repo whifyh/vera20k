@@ -74,9 +74,13 @@ fn first_shot(
     let palette = palette();
     for _ in 0..300 {
         sim.advance_tick(&[], Some(rules), None, None, 67);
-        let entity = sim.entities().get(firer).unwrap();
-        if entity.last_fire_frame.frame() >= 0 {
-            return entity.last_fire_frame.frame() as u32;
+        let last_fire = sim
+            .entities()
+            .last_fire_frame(firer)
+            .unwrap_or_default()
+            .frame();
+        if last_fire >= 0 {
+            return last_fire as u32;
         }
         let frame = PresentationFrame::of_test(sim, rules);
         let record = frame.object(firer).unwrap();
@@ -115,7 +119,14 @@ fn the_players_apocalypse_marks_its_target_for_fourteen_frames() {
     );
 
     let word = action_line_word(&palette, 8);
-    let line = action_line_endpoints(entity, &sim, Some(rules), None).unwrap();
+    let line = action_line_endpoints(
+        entity,
+        sim.entities().on_bridge(entity.stable_id()),
+        &sim,
+        Some(rules),
+        None,
+    )
+    .unwrap();
     let [start, end] = [line.start, line.end].map(|p| [p.x as i32 + 1000, p.y as i32]);
     let lit = |frame| {
         let draws = at(frame);
@@ -148,9 +159,9 @@ fn the_players_apocalypse_marks_its_target_for_fourteen_frames() {
     assert_eq!(lit(shot + 14), second, "the 14th render");
     assert!(at(shot + 15).is_empty(), "the timer ran out");
 
-    sim.entity_mut_for_test(apoc)
+    sim.entities_mut_for_test()
+        .attack_target_mut_for_test(apoc)
         .unwrap()
-        .attack_target
         .set_for_test(None);
     let presentation = PresentationFrame::of_test(&sim, rules);
     let record = presentation.object(apoc).unwrap();
@@ -181,8 +192,7 @@ fn neither_a_computer_apocalypse_nor_the_players_rhino_draws_a_laser() {
     for (kind, shooter) in [("APOC", "Russians"), ("HTNK", "Americans")] {
         let (mut sim, firer, target) = duel(rules, kind, shooter);
         first_shot(&mut sim, rules, shooter, firer, target);
-        let entity = sim.entities().get(firer).unwrap();
-        assert!(entity.attack_target.target().is_some());
+        assert!(sim.entities().attack_target_of(firer).is_some());
         let presentation = PresentationFrame::of_test(&sim, rules);
         let record = presentation.object(firer).unwrap();
         assert!(
@@ -220,13 +230,23 @@ fn an_infantry_attack_line_starts_where_its_shot_leaves() {
     }
     let muzzle = muzzle.expect("the GI fires at the Rhino");
     let entity = sim.entities().get(gi).unwrap();
-    let start = action_line_endpoints(entity, &sim, Some(rules), None)
-        .unwrap()
-        .start;
+    let start = action_line_endpoints(
+        entity,
+        sim.entities().on_bridge(entity.stable_id()),
+        &sim,
+        Some(rules),
+        None,
+    )
+    .unwrap()
+    .start;
     let at = |x, y, z| -> ScreenPoint {
         crate::util::lepton::absolute_leptons_to_screen(x, y, z).into()
     };
     assert_eq!(start, at(muzzle.x, muzzle.y, muzzle.z));
-    let feet = crate::sim::movement::ground_pose::object_location(entity, sim.resolved_terrain());
+    let feet = crate::sim::movement::ground_pose::object_location(
+        entity,
+        sim.entities().on_bridge(gi),
+        sim.resolved_terrain(),
+    );
     assert_ne!(start, at(feet.x, feet.y, feet.z));
 }

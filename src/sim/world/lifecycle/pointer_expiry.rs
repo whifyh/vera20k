@@ -62,11 +62,12 @@ impl Simulation {
     /// `0x007258D0` broadcast skips entities; the listener's fields are the truth.
     pub(in crate::sim::world) fn entity_expiry_holds(
         listener: &GameEntity,
+        attack_target: crate::sim::combat::TarCom,
         listener_id: u64,
         spawn_managers: &SpawnManagerStore,
         mut name: impl FnMut(u64),
     ) -> bool {
-        let _ = Self::entity_expiry_names(listener, listener_id, spawn_managers, |id| {
+        let _ = Self::entity_expiry_names(listener, attack_target, listener_id, spawn_managers, |id| {
             name(id);
             ControlFlow::Continue(())
         });
@@ -76,13 +77,14 @@ impl Simulation {
     /// The ids [`Self::entity_expiry_holds`] names, to `name` until it breaks.
     fn entity_expiry_names(
         listener: &GameEntity,
+        attack_target: crate::sim::combat::TarCom,
         listener_id: u64,
         spawn_managers: &SpawnManagerStore,
         mut name: impl FnMut(u64) -> ControlFlow<()>,
     ) -> ControlFlow<()> {
         listener.held_anims().try_for_each(&mut name)?;
         for target in [
-            listener.attack_target.target(),
+            attack_target.target(),
             listener.seldom.suspended_attack_target.target(),
             listener.archive_target(),
         ] {
@@ -137,8 +139,8 @@ impl Simulation {
                 .pending_c4_detonation
                 .pending()
                 .and_then(|pending| pending.source_entity_id()),
-            listener.lift.target(),
-            listener.lift.source(),
+            listener.lift().target(),
+            listener.lift().source(),
             listener.seldom.drop_credit.manipulated_by(),
             listener.building.building_light.light(),
             listener.building.natural_particle_system.system(),
@@ -157,7 +159,9 @@ impl Simulation {
             .try_for_each(&mut name)?;
         // The SpawnManager, CaptureManager and TemporalClass forwards act on
         // the listener's own expiry and on the ids they hold.
-        if let Some(manager) = spawn_managers.get(listener_id) {
+        if !spawn_managers.records().is_empty()
+            && let Some(manager) = spawn_managers.get(listener_id)
+        {
             manager.expiry_names().try_for_each(&mut name)?;
         }
         // A fixture or a not-yet-mirrored cache may still name an id the store
@@ -169,7 +173,7 @@ impl Simulation {
             manager.victims().try_for_each(&mut name)?;
         }
         listener
-            .temporal
+            .temporal()
             .warp_target()
             .into_iter()
             .try_for_each(name)
@@ -178,7 +182,7 @@ impl Simulation {
     /// Whether `listener` holds an object a forward reaches whatever expires:
     /// an airstrike manager, its parasite.
     fn entity_expiry_reaches_all(listener: &GameEntity) -> bool {
-        listener.seldom.airstrike.owns_manager() || listener.parasite.eater().is_some()
+        listener.seldom.airstrike.owns_manager() || listener.parasite().eater().is_some()
     }
 
     /// Whether the pointer-expiry forwards an entity listener receives can
@@ -187,13 +191,14 @@ impl Simulation {
     /// every expiry. The walk stops at the first match.
     pub(in crate::sim::world) fn entity_expiry_listener_acts(
         listener: &GameEntity,
+        attack_target: crate::sim::combat::TarCom,
         listener_id: u64,
         expired_id: u64,
         spawn_managers: &SpawnManagerStore,
     ) -> bool {
         listener_id == expired_id
             || Self::entity_expiry_reaches_all(listener)
-            || Self::entity_expiry_names(listener, listener_id, spawn_managers, |id| {
+            || Self::entity_expiry_names(listener, attack_target, listener_id, spawn_managers, |id| {
                 if id == expired_id {
                     ControlFlow::Break(())
                 } else {
@@ -353,8 +358,10 @@ impl Simulation {
                     false
                 });
             // `0x0070D513..0x0070D532`, whatever the Restore did.
-            if let Some(listener) = self.substrate.entities.get_mut(listener_id) {
-                crate::sim::aircraft::restart_patrol_after_restore(listener);
+            if let Some((listener, mission)) =
+                self.substrate.entities.get_mut_with_mission(listener_id)
+            {
+                crate::sim::aircraft::restart_patrol_after_restore(listener, mission);
             }
 
             let target_cleared = listener_targets(
@@ -391,7 +398,7 @@ impl Simulation {
             }
         }
         self.team_script_vm
-            .detach_target(target.into(), self.map.resolved_terrain.as_ref());
+            .detach_target(target, self.map.resolved_terrain.as_ref());
         TargetingSweepReceipt {
             #[cfg(any(test, feature = "test-support"))]
             cell_detaches,
@@ -414,8 +421,8 @@ impl Simulation {
     /// The sweep ([`Self::stop_all_targeting_target`]) for the cell
     /// `(rx, ry)`, as the area-damage, cliff, bridge, foundation and
     /// wall-sale callers make it.
-    #[cfg(test)]
-    pub(crate) fn stop_all_targeting_cell(
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn stop_all_targeting_cell(
         &mut self,
         rx: u16,
         ry: u16,
@@ -435,8 +442,7 @@ fn listener_targets(
     target: TargetKind,
 ) -> bool {
     entities
-        .get(listener_id)
-        .and_then(|listener| listener.attack_target.target())
+        .attack_target_of(listener_id)
         .is_some_and(|held| {
             //70D539 compares pointers, including fixed512 aliases and
             //the one shared Dummy. Reading an already held Cell never
@@ -469,14 +475,14 @@ impl Simulation {
         let mut listeners =
             EntityStore::descending_ids(|category| category == EntityCategory::Infantry);
         while let Some(listener_id) = listeners.next(&self.substrate.entities) {
-            let Some(hut) = self.substrate.entities.get(hut_id) else {
+            let Some((hut, hut_hot)) = self.substrate.entities.get_with_hot(hut_id) else {
                 return;
             };
             let facts = (
                 object_get_coords_cell(hut),
-                hut.lifecycle.object_alive,
-                hut.health.current(),
-                hut.mission.current().known() == Some(crate::sim::mission::MissionType::Selling),
+                hut_hot.status().is_object_alive(),
+                hut_hot.health().current(),
+                hut_hot.mission().current().known() == Some(crate::sim::mission::MissionType::Selling),
                 hut.owner(),
             );
             self.notify_entity_pointer_expired(
@@ -546,16 +552,15 @@ pub(crate) fn shorten_passive_scan_timer(
     let now = binary_frame;
     if object_placement_scope_active(object_placement_scope_depth)
         || entities
-            .get(id)
-            .is_none_or(|entity| entity.passive_scan.timer().remaining(now) <= 10)
+            .passive_scan(id)
+            .is_none_or(|scan| scan.timer().remaining(now) <= 10)
     {
         return false;
     }
     let delay = rng.next_range_u32_inclusive(4, 8);
     entities
-        .get_mut(id)
+        .passive_scan_mut(id)
         .expect("queried passive timer owner remains present")
-        .passive_scan
         .arm_timer(now, delay);
     true
 }
@@ -597,16 +602,17 @@ impl Simulation {
                 .unwrap()
                 .parachute_animation_expired(expired_id);
         }
-        let Some(listener) = self.substrate.entities.get(listener_id) else {
+        let Some((listener, listener_hot)) = self.substrate.entities.get_with_hot(listener_id) else {
             return;
         };
-        let current_target_matches = listener
-            .attack_target
+        let current_target_matches = listener_hot
+            .attack_target()
             .target()
             .is_some_and(|target| matches!(target, TargetKind::Entity(id) if id == expired_id));
         let listener_owner = listener.owner();
+        let listener_mission = listener_hot.mission();
         let mission_is_suspended =
-            listener.mission.suspended() != crate::sim::mission::MissionId::NONE;
+            listener_mission.suspended() != crate::sim::mission::MissionId::NONE;
         // What the radio and cargo clears below would change. A listener is
         // handed out mutably only when something changes: every hand-out
         // enters the store's touch logs, and most listeners hold no
@@ -714,15 +720,18 @@ impl Simulation {
                     log::error!("expiry: listener {listener_id} kept its override: {error}");
                 }
                 // `0x00707A51..0x00707A6C`.
-                if let Some(listener) = self.substrate.entities.get_mut(listener_id) {
-                    crate::sim::aircraft::restart_patrol_after_restore(listener);
+                if let Some((listener, mission)) =
+                    self.substrate.entities.get_mut_with_mission(listener_id)
+                {
+                    crate::sim::aircraft::restart_patrol_after_restore(listener, mission);
                 }
             }
         }
 
         // Decide every clear from a read, then hand the listener out mutably
-        // only when one applies (see `drops_contact`).
-        let Some(listener) = self.substrate.entities.get(listener_id) else {
+        // only when one applies (see `drops_contact`). Re-read the hot row so
+        // `mission` reflects any `mission_restore_represented` commit above.
+        let Some((listener, listener_hot)) = self.substrate.entities.get_with_hot(listener_id) else {
             return;
         };
         // `+0x2B8` is cleared on an exact match under `allowClear` alone — the
@@ -777,7 +786,7 @@ impl Simulation {
         let retain_capture_nav = current_nav_matches
             && listener.category() == EntityCategory::Infantry
             && listener.seldom.removal_facts.occupier()
-            && listener.mission.current().known()
+            && listener_hot.mission().current().known()
                 == Some(crate::sim::mission::MissionType::Capture)
             && expired_object_alive
             && expired_health > 0
@@ -881,13 +890,13 @@ impl Simulation {
             listener.seldom.damage_smoke_system_id.forget();
         }
         if clear_fire_system {
-            listener.seldom.fire_particle_system.forget();
+            listener.release_fire_particle_system();
         }
         if clear_spark_system {
-            listener.seldom.spark_particle_system.forget();
+            listener.forget_spark_particle_system();
         }
         if clear_railgun_system {
-            listener.seldom.railgun_particle_system.forget();
+            listener.forget_railgun_particle_system();
         }
         if clear_natural_system {
             listener.building.natural_particle_system.forget();
@@ -916,7 +925,7 @@ impl Simulation {
         }
         if clear_dock {
             // `0x00707AF5`.
-            listener.pending_entry.expire(expired_id);
+            listener.expire_pending_entry(expired_id);
         }
         if clear_airfield {
             let note = listener.note_names();
@@ -1138,7 +1147,7 @@ fn projectile_lost_target(
     target_id: u64,
     context: UninitContext<'_>,
 ) -> ProjectileTarget {
-    let entity = entities.get(target_id);
+    let entity_with_status = entities.get_with_status(target_id);
     // NPATCH (NPExt bug-fix changelog item 99, issue #2951): a dying or
     // docking aircraft is low, so native's repair substitutes the pad's
     // ground cell and the missile flew into the airbase. The repair
@@ -1147,13 +1156,14 @@ fn projectile_lost_target(
     // (`0x0044404D`) and only Find_Docking_Bay or PointerExpired clears,
     // so it covers any padded aircraft not in the air, parked or taking
     // off too; an aircraft in the air already loses the target below.
-    if context.rules().npatch_fixes()
-        && let Some(entity) = entity
+    if context.rules().drops_expired_low_aircraft_target()
+        && let Some((entity, status)) = entity_with_status
         && entity.category() == crate::map::entities::EntityCategory::Aircraft
-        && (entity.death.is_dying() || entity.ammo().is_some_and(|ammo| ammo.dock().is_some()))
+        && (status.is_dying() || entity.ammo().is_some_and(|ammo| ammo.dock().is_some()))
     {
         return ProjectileTarget::None;
     }
+    let entity = entity_with_status.map(|(entity, _)| entity);
     let xy = entity
         .map(crate::sim::movement::ground_pose::object_center_xy)
         .or_else(|| {
@@ -1182,9 +1192,10 @@ fn projectile_lost_target(
     );
     let terrain = context.terrain().or(resolved_terrain);
     if object_placement_scope_active(object_placement_scope_depth)
-        || entity.is_some_and(|entity| {
+        || entity_with_status.is_some_and(|(entity, status)| {
             crate::sim::movement::air_movement::is_high_flying(
                 entity,
+                status,
                 terrain,
                 Some((context.rules(), interner)),
             )
@@ -1323,6 +1334,9 @@ impl Simulation {
         self.substrate
             .particle_systems
             .expire_gas_cloud_system(expired_id);
+        // A muzzle flash on a LimboLaunch firer ends before its
+        // projectile reaches the victim, including the squid's grab.
+        self.substrate.anims.presented_pointer_expired(expired_id);
         // VERA-only: the presentation particle systems that name the object,
         // which the listener index leaves out, run the same callback a shared
         // one's entry does. Nothing in the simulation reads them.
@@ -1352,7 +1366,9 @@ impl Simulation {
         // leaves the name where the walk cleared it, and a checked debug
         // build asserts. The game's own saves never hold one; such a team
         // would wait on an object that no longer exists.
-        let techno = self.substrate.entities.contains(expired_id);
+        let expired_category = self.substrate.entities.category_of(expired_id);
+        let techno = expired_category.is_some();
+        let is_structure = expired_category == Some(EntityCategory::Structure);
         let team_object = techno || self.terrain_objects.objects().contains_key(&expired_id);
         let checked = crate::sim::touch_log::live_read_check_enabled();
         // `TeamClass::PointerExpired @ 0x006EAE60`, each team a listener.
@@ -1377,14 +1393,18 @@ impl Simulation {
             // every house's `HouseExt::OnDetach` / `InvalidatePointer` (Ares
             // `100052B0`), which clear the AI factory slots naming it; no
             // other listener reads them.
-            let slot_detach = (context.rules.phobos() || context.rules.ares())
-                && control == PointerExpiryControl::Uninit;
-            for house in self.houses.values_mut() {
-                named |= house.forget_lost_building(expired_id);
-                if slot_detach {
-                    named |= house
-                        .ai_production_mut()
-                        .forget_parallel_factory(expired_id);
+            // Only structures can appear in a house's lost-building or parallel
+            // AI factory slots; non-structure expiry skips the per-house walk.
+            if is_structure || checked {
+                let slot_detach = (context.rules.phobos() || context.rules.ares())
+                    && control == PointerExpiryControl::Uninit;
+                for house in self.houses.values_mut() {
+                    named |= house.forget_lost_building(expired_id);
+                    if slot_detach {
+                        named |= house
+                            .ai_production_mut()
+                            .forget_parallel_factory(expired_id);
+                    }
                 }
             }
             debug_assert!(
@@ -1401,13 +1421,13 @@ impl Simulation {
         )) = self
             .substrate
             .entities
-            .get(expired_id)
-            .map(|expired| {
+            .get_with_hot(expired_id)
+            .map(|(expired, hot)| {
                 (
                     object_get_coords_cell(expired),
-                    expired.lifecycle.object_alive,
-                    expired.health.current(),
-                    expired.mission.current().known()
+                    hot.status().is_object_alive(),
+                    hot.health().current(),
+                    hot.mission().current().known()
                         == Some(crate::sim::mission::MissionType::Selling),
                     Some(expired.owner()),
                 )
@@ -1548,6 +1568,7 @@ impl Simulation {
         // list every listener, each with whether the index found it, and
         // check at each one's turn that a listener it left out changes
         // nothing.
+        let mut acting = self.expiry_listeners.take_reached_scratch();
         let (index, stores) = expiry_listener_index(
             &mut self.substrate.entities,
             &mut self.substrate.anims,
@@ -1558,7 +1579,7 @@ impl Simulation {
             &self.substrate.spawn_managers,
             &mut self.expiry_listeners,
         );
-        let acting = index.reached_by(stores, expired_id);
+        index.reached_by_into(stores, expired_id, &mut acting);
         if crate::sim::touch_log::live_read_check_enabled() {
             let (_, stores) = expiry_listener_index(
                 &mut self.substrate.entities,
@@ -1597,6 +1618,7 @@ impl Simulation {
         #[cfg(any(test, feature = "test-support"))]
         let listeners: Vec<(u64, ObjectKind, bool)> = {
             let found: std::collections::BTreeSet<u64> = acting.iter().map(|&(id, _)| id).collect();
+            self.expiry_listeners.restore_reached_scratch(acting);
             removal_listener_order(
                 &self.substrate.anims,
                 &self.substrate.particle_systems,
@@ -1611,24 +1633,38 @@ impl Simulation {
             .collect()
         };
         #[cfg(not(any(test, feature = "test-support")))]
-        let listeners: Vec<(u64, ObjectKind, bool)> = {
+        let merged_listeners: Option<Vec<(u64, ObjectKind, bool)>> = if scalable_expiry_pending {
             let mut listeners: Vec<(u64, ObjectKind, bool)> = acting
-                .into_iter()
-                .map(|(id, kind)| (id, kind, true))
+                .iter()
+                .map(|&(id, kind)| (id, kind, true))
                 .collect();
-            if scalable_expiry_pending {
-                listeners.extend(
-                    self.projectiles
-                        .iter()
-                        .map(|(&id, _)| (id, ObjectKind::Projectile, false)),
-                );
-                // Stable: a Bullet the index found keeps its first entry.
-                listeners.sort_by_key(|&(id, ..)| id);
-                listeners.dedup_by_key(|&mut (id, ..)| id);
-            }
-            listeners
+            listeners.extend(
+                self.projectiles
+                    .iter()
+                    .map(|(&id, _)| (id, ObjectKind::Projectile, false)),
+            );
+            // Stable: a Bullet the index found keeps its first entry.
+            listeners.sort_by_key(|&(id, ..)| id);
+            listeners.dedup_by_key(|&mut (id, ..)| id);
+            Some(listeners)
+        } else {
+            None
         };
-        for (listener_id, kind, found) in listeners {
+        #[cfg(not(any(test, feature = "test-support")))]
+        let listener_count = merged_listeners.as_ref().map_or(acting.len(), Vec::len);
+        #[cfg(any(test, feature = "test-support"))]
+        let listener_count = listeners.len();
+        for listener_idx in 0..listener_count {
+            #[cfg(any(test, feature = "test-support"))]
+            let (listener_id, kind, found) = listeners[listener_idx];
+            #[cfg(not(any(test, feature = "test-support")))]
+            let (listener_id, kind, found) = match &merged_listeners {
+                Some(merged) => merged[listener_idx],
+                None => {
+                    let (id, kind) = acting[listener_idx];
+                    (id, kind, true)
+                }
+            };
             // A callback may have removed a later listener; an ID never
             // moves to another store. An entity listener is read once, for
             // its presence and for whether it holds anything this expiry
@@ -1638,10 +1674,11 @@ impl Simulation {
                 ObjectKind::Entity => {
                     self.substrate
                         .entities
-                        .get(listener_id)
-                        .is_some_and(|listener| {
+                        .get_in_hot_slot(listener_id)
+                        .is_some_and(|(slot, listener)| {
                             entity_acts = Self::entity_expiry_listener_acts(
                                 listener,
+                                self.substrate.entities.attack_target_at(slot),
                                 listener_id,
                                 expired_id,
                                 &self.substrate.spawn_managers,
@@ -1680,8 +1717,8 @@ impl Simulation {
                 let (target_alive, target_in_limbo) = self
                     .substrate
                     .entities
-                    .get(expired_id)
-                    .map(|target| (target.lifecycle.object_alive, target.lifecycle.in_limbo))
+                    .status(expired_id)
+                    .map(|status| (status.is_object_alive(), status.in_limbo()))
                     .or_else(|| {
                         self.substrate
                             .particle_systems
@@ -2007,6 +2044,8 @@ impl Simulation {
                 );
             }
         }
+        #[cfg(not(any(test, feature = "test-support")))]
+        self.expiry_listeners.restore_reached_scratch(acting);
         // The kamikaze tracker's Remove (`0x00725972`) follows the listeners
         // and the BombList; a SpawnManager's slot guard reads the membership
         // before it.

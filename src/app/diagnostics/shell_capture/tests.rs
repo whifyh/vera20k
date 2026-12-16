@@ -70,9 +70,35 @@ fn skirmish_in_game_menu_checkpoints_round_trip_with_the_game_budget() {
     let AppLaunchMode::ShellCapture(request) = parse_launch_args(values).expect("parse") else {
         panic!("expected capture");
     };
-    let session = ShellCaptureSession::new(request);
+    let session = ShellCaptureSession::new(*request);
     assert!(session.skirmish.is_some());
     assert_eq!(session.timeout(), Duration::from_secs(180));
+}
+
+#[test]
+fn menu_capture_defaults_to_basic_and_accepts_one_advanced_profile_flag() {
+    for name in [
+        "options-0xd5-steady",
+        "skirmish-0x102-steady",
+        "play-profiles-steady",
+        "play-profiles-picker",
+    ] {
+        assert_eq!(ShellCaptureCheckpoint::parse(name).unwrap().as_str(), name);
+        let mut values = valid_args(&new_output_path("play-profile"));
+        values[1] = name.into();
+        for (i, n) in [(3, "1024"), (5, "768"), (7, "512"), (9, "384")] {
+            values[i] = n.into();
+        }
+        for advanced in [false, true] {
+            let AppLaunchMode::ShellCapture(request) = parse_launch_args(values.clone()).unwrap()
+            else {
+                panic!("expected capture");
+            };
+            assert_eq!(request.advanced_profile, advanced);
+            values.push("--advanced-profile".into());
+        }
+        assert!(parse_launch_args(values).is_err());
+    }
 }
 
 #[test]
@@ -92,14 +118,14 @@ fn options_hover_checkpoints_round_trip_their_names() {
     // Each point rests on the control its name gives.
     use crate::ui::main_menu_dialogs::options::shell::LauncherOptionsLayout;
     use crate::ui::main_menu_dialogs::options::{LauncherCheckboxId, LauncherTrackbarId};
-    let [difficulty, tooltips, music] = OPTIONS_0XD5_HOVER_CHECKPOINTS
+    let [scroll, tooltips, music] = OPTIONS_0XD5_HOVER_CHECKPOINTS
         .map(|(_, category, (x, y))| (LauncherOptionsLayout::new(800, 600, category), x, y));
     let slider = |(layout, x, y): &(LauncherOptionsLayout, i32, i32), id| {
         layout
             .trackbar_rect(id)
             .is_some_and(|rect| rect.contains(*x, *y))
     };
-    assert!(slider(&difficulty, LauncherTrackbarId::Difficulty));
+    assert!(slider(&scroll, LauncherTrackbarId::Scroll));
     assert!(slider(&music, LauncherTrackbarId::Score));
     let (layout, x, y) = &tooltips;
     assert!(
@@ -363,6 +389,13 @@ fn campaign_start_checkpoints_select_only_the_normal_route_targets() {
             },
         ),
         (
+            CHECKPOINT_CAMPAIGN_ALL1_CONTROLS,
+            movies::MoviesTarget::CampaignStart {
+                side: Allied,
+                target: movies::CampaignStartTarget::Restart(movies::RestartTarget::GameControls),
+            },
+        ),
+        (
             CHECKPOINT_CAMPAIGN_ALL1_RESTATE,
             movies::MoviesTarget::CampaignStart {
                 side: Allied,
@@ -520,4 +553,36 @@ fn running_title_waits_for_the_retained_terminal_frame() {
     let mut snapshot = ready_snapshot();
     snapshot.title_terminal_persistent = false;
     assert!(!steady_main_menu_capture_ready(snapshot).expect("wait"));
+}
+
+#[test]
+fn extracted_crate_resolves_workspace_native_corpus() {
+    let corpus = movies::native_corpus("tools/storage_oracle/lan_lobby.json")
+        .expect("native corpus should resolve relative to the workspace root");
+    assert!(corpus.is_object(), "expected JSON object corpus");
+}
+
+#[test]
+fn host_view_projections_preserve_flags_and_frames() {
+    let control = host::ShellControlView {
+        sandbox_full_visibility: true,
+        scenario_restart_requested: true,
+        debug_pause: false,
+        spectate_hold: false,
+        spectate_pause: false,
+    };
+    assert!(control.sandbox_full_visibility());
+    assert!(control.scenario_restart_requested());
+
+    let empty_exit = host::ShellExitView::default();
+    assert!(empty_exit.is_none());
+    assert!(!empty_exit.is_some());
+    assert!(empty_exit.wave(ShellSlideKind::MainMenu).is_none());
+
+    let movie = host::ShellMoviePlayerView {
+        playing: true,
+        displayed_frame: Some(42),
+    };
+    assert!(movie.is_playing());
+    assert_eq!(movie.displayed_frame(), Some(42));
 }

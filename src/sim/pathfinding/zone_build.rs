@@ -7,23 +7,25 @@
 //! - Part of sim/ — depends on sim/pathfinding, sim/locomotor.
 //! - sim/ NEVER depends on render/, ui/, audio/, net/.
 
-pub(crate) mod hierarchy;
-
-use std::collections::VecDeque;
+pub mod hierarchy;
 
 use super::PathGrid;
 use super::passability;
 use super::zone_hierarchy::{ZoneEdgeRecord, ZoneLevelGraph};
 use super::zone_map::{ZONE_INVALID, ZoneId, ZoneMap};
 use crate::map::resolved_terrain::{ResolvedTerrainGrid, zone_class};
+use crate::map::zone_build::{
+    BaseEdgeBuckets, base_record_index, node_movement_classes, rebuild_node_indices,
+    rebuild_zone_ids_for_passability,
+};
 use crate::rules::locomotor_type::MovementZone;
 use crate::rules::terrain_rules::LandType;
-use crate::sim::bridge_state::BridgeEndpointRecord;
+use crate::sim::sim_geo::BridgeEndpointRecord;
 use crate::util::lookup_hash::LookupSet;
 
 /// Shared persistent topology projected through all 13 MovementZone rows.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
-pub(crate) struct BaseZoneTopology {
+pub struct BaseZoneTopology {
     /// Derived record source Size, shared by full and incremental hierarchy use.
     pub(super) native_bridge_source_size: Option<(i32, i32)>,
     pub(super) movement_classes: Vec<u8>,
@@ -39,67 +41,96 @@ pub(crate) struct BaseZoneTopology {
 }
 
 impl BaseZoneTopology {
-    pub(crate) fn native_bridge_source_size(&self) -> Option<(i32, i32)> {
+    pub fn native_bridge_source_size(&self) -> Option<(i32, i32)> {
         self.native_bridge_source_size
     }
 
     #[cfg(any(test, feature = "test-support"))]
-    pub(crate) fn movement_classes(&self) -> &[u8] {
+    pub fn movement_classes(&self) -> &[u8] {
         &self.movement_classes
     }
 
     #[cfg(any(test, feature = "test-support"))]
-    pub(crate) fn levels(&self) -> &[u8] {
+    pub fn levels(&self) -> &[u8] {
         &self.levels
     }
 
     #[cfg(any(test, feature = "test-support"))]
-    pub(crate) fn zone_ids(&self) -> &[ZoneId] {
+    pub fn zone_ids(&self) -> &[ZoneId] {
         &self.zone_ids
     }
 
     #[cfg(any(test, feature = "test-support"))]
-    pub(crate) fn raw_zone_ids_by_row(&self) -> &[Vec<ZoneId>; passability::ZONE_LAYER_COUNT] {
+    pub fn raw_zone_ids_by_row(&self) -> &[Vec<ZoneId>; passability::ZONE_LAYER_COUNT] {
         &self.raw_zone_ids_by_row
     }
 
     #[cfg(any(test, feature = "test-support"))]
-    pub(crate) fn set_native_bridge_source_size_for_test(&mut self, value: Option<(i32, i32)>) {
+    pub fn set_native_bridge_source_size_for_test(&mut self, value: Option<(i32, i32)>) {
         self.native_bridge_source_size = value;
     }
 
     #[cfg(any(test, feature = "test-support"))]
-    pub(crate) fn movement_classes_mut_for_test(&mut self) -> &mut Vec<u8> {
+    pub fn movement_classes_mut_for_test(&mut self) -> &mut Vec<u8> {
         &mut self.movement_classes
     }
 
     #[cfg(any(test, feature = "test-support"))]
-    pub(crate) fn levels_mut_for_test(&mut self) -> &mut Vec<u8> {
+    pub fn levels_mut_for_test(&mut self) -> &mut Vec<u8> {
         &mut self.levels
     }
 
     #[cfg(any(test, feature = "test-support"))]
-    pub(crate) fn zone_ids_mut_for_test(&mut self) -> &mut Vec<ZoneId> {
+    pub fn native_bridge_source_size_for_test(&self) -> Option<(i32, i32)> {
+        self.native_bridge_source_size
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn new_for_test(
+        movement_classes: Vec<u8>,
+        zone_ids: Vec<ZoneId>,
+    ) -> Self {
+        assert_eq!(movement_classes.len(), zone_ids.len());
+        let zone_count = zone_ids.iter().copied().max().unwrap_or(ZONE_INVALID);
+        let adjacency = vec![Vec::new(); zone_count as usize + 1];
+        let node_classes = node_movement_classes(&movement_classes, &zone_ids, zone_count);
+        let raw_zone_ids_by_row = std::array::from_fn(|row| {
+            rebuild_zone_ids_for_movement_zone(
+                &node_classes,
+                zone_count,
+                &adjacency,
+                MovementZone::all_ground()[row],
+                crate::map::cell_index::CellGrid::Retail,
+            )
+        });
+        Self {
+            movement_classes,
+            levels: vec![0; zone_ids.len()],
+            zone_ids,
+            raw_zone_ids_by_row,
+            native_bridge_source_size: None,
+        }
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn zone_ids_mut_for_test(&mut self) -> &mut Vec<ZoneId> {
         &mut self.zone_ids
     }
 
     #[cfg(any(test, feature = "test-support"))]
-    pub(crate) fn raw_zone_ids_by_row_mut_for_test(
+    pub fn raw_zone_ids_by_row_mut_for_test(
         &mut self,
     ) -> &mut [Vec<ZoneId>; passability::ZONE_LAYER_COUNT] {
         &mut self.raw_zone_ids_by_row
     }
 }
 
-struct BaseEdgeBuckets {
-    buckets: Vec<Vec<(ZoneId, ZoneId)>>,
-}
-
+#[doc(hidden)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct HierarchyTempEdge {
-    existing: ZoneId,
-    current: ZoneId,
-    flag: u8,
+pub struct HierarchyTempEdge {
+    pub existing: ZoneId,
+    pub current: ZoneId,
+    pub flag: u8,
 }
 
 /// Native temporary edge table used by `BuildZoneLevel`.
@@ -109,7 +140,8 @@ struct HierarchyTempEdge {
 /// preserves its first flag and discovery position. The bridge transcript can
 /// file one stored pair under several buckets
 /// (`register_native_hierarchy_pair`). Buckets drain in ascending index order.
-struct HierarchyEdgeBuckets {
+#[doc(hidden)]
+pub struct HierarchyEdgeBuckets {
     buckets: Vec<Vec<HierarchyTempEdge>>,
     /// Every pushed edge's bucket and pair, so a repeat is found without
     /// scanning its bucket (large maps hold hundreds per bucket).
@@ -117,14 +149,16 @@ struct HierarchyEdgeBuckets {
 }
 
 impl HierarchyEdgeBuckets {
-    fn new() -> Self {
+    #[doc(hidden)]
+    pub fn new() -> Self {
         Self {
             buckets: vec![Vec::new(); 256],
             pushed: LookupSet::default(),
         }
     }
 
-    fn register(&mut self, existing: ZoneId, current: ZoneId, flag: u8) {
+    #[doc(hidden)]
+    pub fn register(&mut self, existing: ZoneId, current: ZoneId, flag: u8) {
         let bucket = (((existing & 0x0f) << 4) | (current & 0x0f)) as usize;
         self.push_new(
             bucket,
@@ -136,8 +170,15 @@ impl HierarchyEdgeBuckets {
         );
     }
 
+    #[cfg(any(test, feature = "test-support"))]
+    #[doc(hidden)]
+    pub fn buckets(&self) -> &[Vec<HierarchyTempEdge>] {
+        &self.buckets
+    }
+
     /// Push `edge` unless `bucket` already holds its exact pair.
-    fn push_new(&mut self, bucket: usize, edge: HierarchyTempEdge) {
+    #[doc(hidden)]
+    pub fn push_new(&mut self, bucket: usize, edge: HierarchyTempEdge) {
         // Tuple identity prevents the extended IDs from overlapping packed fields.
         let key = (bucket, edge.existing, edge.current);
         if self.pushed.insert(key) {
@@ -155,12 +196,13 @@ impl HierarchyEdgeBuckets {
     }
 }
 
+#[doc(hidden)]
 #[derive(Debug, Clone, Copy)]
-struct HierarchyBlock {
-    x_min: i32,
-    x_max: i32,
-    y_min: i32,
-    y_max: i32,
+pub struct HierarchyBlock {
+    pub x_min: i32,
+    pub x_max: i32,
+    pub y_min: i32,
+    pub y_max: i32,
 }
 
 impl HierarchyBlock {
@@ -169,38 +211,8 @@ impl HierarchyBlock {
     }
 }
 
-impl BaseEdgeBuckets {
-    fn new() -> Self {
-        Self {
-            buckets: vec![Vec::new(); 256],
-        }
-    }
-
-    fn register(&mut self, neighbor: ZoneId, current: ZoneId) {
-        if neighbor == ZONE_INVALID || current == ZONE_INVALID || neighbor == current {
-            return;
-        }
-        let bucket = (((neighbor & 0x0f) << 4) | (current & 0x0f)) as usize;
-        let pair = (neighbor, current);
-        if !self.buckets[bucket].contains(&pair) {
-            self.buckets[bucket].push(pair);
-        }
-    }
-
-    /// Each base cluster's bordering clusters (1-indexed), in discovery order.
-    fn into_adjacency(self, zone_count: ZoneId) -> Vec<Vec<ZoneId>> {
-        let mut adjacency = vec![Vec::new(); zone_count as usize + 1];
-        for bucket in self.buckets {
-            for (neighbor, current) in bucket {
-                add_adjacency(&mut adjacency, neighbor, current);
-            }
-        }
-        adjacency
-    }
-}
-
 /// Build the one native base topology shared by every MovementZone projection.
-pub(crate) fn build_base_zone_topology(
+pub fn build_base_zone_topology(
     path_grid: &PathGrid,
     resolved_terrain: &ResolvedTerrainGrid,
     bridge_records: &[BridgeEndpointRecord],
@@ -226,7 +238,7 @@ pub(crate) fn build_base_zone_topology(
 /// Original56C510 consumes retained Map+68 class/height bytes. Recalc owns those
 /// bytes; connectivity clears/rebuilds only the base IDs and derived rows.
 /// Evidence: tools/spatial_oracle/bridge_connectivity.{py,json,meta.json}.
-pub(crate) fn rebuild_base_zone_topology(
+pub fn rebuild_base_zone_topology(
     movement_classes: Vec<u8>,
     levels: Vec<u8>,
     signed_levels: bool,
@@ -279,7 +291,7 @@ pub(crate) fn rebuild_base_zone_topology(
 }
 
 /// Project the shared base topology through one exact MovementZone matrix row.
-pub(crate) fn build_zone_map_from_base_topology(
+pub fn build_zone_map_from_base_topology(
     base: &BaseZoneTopology,
     movement_zone: MovementZone,
     width: u16,
@@ -317,7 +329,7 @@ pub(crate) fn build_zone_map_from_base_topology(
     )
 }
 
-pub(crate) fn movement_class_for_cell(
+pub fn movement_class_for_cell(
     resolved_terrain: &ResolvedTerrainGrid,
     x: u16,
     y: u16,
@@ -337,345 +349,6 @@ fn retained_levels_from_path(path_grid: &PathGrid, width: u16, height: u16) -> V
         .collect()
 }
 
-fn rebuild_node_indices(
-    movement_classes: &[u8],
-    levels: &[u8],
-    signed_levels: bool,
-    width: u16,
-    height: u16,
-) -> (Vec<ZoneId>, ZoneId, BaseEdgeBuckets) {
-    let mut fill = BaseZoneFill {
-        movement_classes,
-        levels,
-        signed_levels,
-        width,
-        height,
-        node_indices: vec![0 as ZoneId; movement_classes.len()],
-        edge_buckets: BaseEdgeBuckets::new(),
-    };
-    let mut next_node: ZoneId = 1;
-    // One stack of pending runs serves every zone's fill.
-    let mut pending = Vec::new();
-
-    for ry in 0..height {
-        let mut rx = 0i32;
-        while rx < i32::from(width) {
-            if rx < 0 {
-                rx += 1;
-                continue;
-            }
-            let idx = ry as usize * width as usize + rx as usize;
-            if movement_classes[idx] == zone_class::OUTSIDE || fill.node_indices[idx] != 0 {
-                rx += 1;
-                continue;
-            }
-            let run_advance =
-                fill.flood_fill_node_index(rx, i32::from(ry), next_node, &mut pending);
-            next_node += 1;
-            // Native rechecks the returned rightmost run cell; the ordinary
-            // assigned-cell branch then advances past it.
-            rx += run_advance;
-        }
-    }
-
-    (
-        fill.node_indices,
-        next_node.saturating_sub(1),
-        fill.edge_buckets,
-    )
-}
-
-/// The retained class and Level bytes one base-zone pass reads, and the zone
-/// IDs and edges it writes.
-struct BaseZoneFill<'a> {
-    movement_classes: &'a [u8],
-    levels: &'a [u8],
-    signed_levels: bool,
-    width: u16,
-    height: u16,
-    node_indices: Vec<ZoneId>,
-    edge_buckets: BaseEdgeBuckets,
-}
-
-/// One filled scanline run whose adjacent rows are still being scanned: the
-/// state one native recursion level keeps in its frame.
-struct ScanlineRun {
-    seed_x: i32,
-    seed_y: i32,
-    /// The first cells left and right of the run.
-    left: i32,
-    right: i32,
-    /// The adjacent-row cell scanned next, in the row above until that row is
-    /// done, then in the row below.
-    scan_x: i32,
-    below: bool,
-}
-
-impl BaseZoneFill<'_> {
-    /// `MapClass__FloodFillBaseZoneScanline @ 0x0056CB90`: fills the run
-    /// through the seed, then each unassigned cell of the same class in the
-    /// rows above and below it, and returns how far the caller's scan
-    /// advances.
-    ///
-    /// Native calls itself at 0x0056CEB5 and 0x0056D000. VERA keeps the
-    /// pending runs on the heap so a winding zone can be filled in the same
-    /// depth-first order even when it exceeds the browser's call stack.
-    fn flood_fill_node_index(
-        &mut self,
-        start_x: i32,
-        start_y: i32,
-        node_id: ZoneId,
-        pending: &mut Vec<ScanlineRun>,
-    ) -> i32 {
-        let start_idx = start_y as usize * self.width as usize + start_x as usize;
-        // Every run below the seed's is entered only on a cell of this class.
-        let movement_class = self.movement_classes[start_idx];
-        let Some(seed_level) =
-            base_level_at(self.levels, start_x, start_y, self.width, self.height)
-        else {
-            return 0;
-        };
-
-        let root = self.fill_run(start_x, start_y, seed_level, node_id, movement_class);
-        pending.push(root);
-        while let Some(run) = pending.last_mut() {
-            if let Some((x, y, level)) = self.next_child_seed(run, node_id, movement_class) {
-                let child = self.fill_run(x, y, level, node_id, movement_class);
-                pending.push(child);
-                continue;
-            }
-            let advance = run.right - run.seed_x - 1;
-            pending.pop();
-            let Some(parent) = pending.last_mut() else {
-                return advance;
-            };
-            // Retail rechecks the rightmost cell in both rows. VERA's upper
-            // scan skips that recheck since the child already marked the cell
-            // with this zone ID. Keep the previous scan order on both rows.
-            parent.scan_x += if parent.below { advance } else { advance + 1 };
-        }
-        unreachable!("the root run's pop returns")
-    }
-
-    /// The seed row's scans, before the native function looks at the rows
-    /// above and below.
-    fn fill_run(
-        &mut self,
-        seed_x: i32,
-        seed_y: i32,
-        seed_level: u8,
-        node_id: ZoneId,
-        movement_class: u8,
-    ) -> ScanlineRun {
-        let (width, height) = (self.width, self.height);
-        let mut carried_level = seed_level;
-
-        // The native scan first walks left with a carried <=1 height reference.
-        // Horizontal scans overwrite prior zone IDs; only vertical recursion tests
-        // for an unassigned candidate.
-        let mut left = seed_x;
-        while let Some(index) = base_record_index(left, seed_y, width, height) {
-            if self.movement_classes[index] != movement_class {
-                break;
-            }
-            let Some(level) = base_level_at(self.levels, left, seed_y, width, height) else {
-                break;
-            };
-            if level_gap(level, carried_level, self.signed_levels) >= 2 {
-                break;
-            }
-            self.node_indices[index] = node_id;
-            carried_level = level;
-            left -= 1;
-        }
-        register_scanline_edge(
-            &mut self.edge_buckets,
-            left,
-            seed_y,
-            left + 1,
-            seed_y,
-            node_id,
-            movement_class,
-            &self.node_indices,
-            self.levels,
-            self.signed_levels,
-            width,
-            height,
-        );
-
-        // Right starts at the seed but retains the level carried out of the left
-        // scan. The retail comparison is strictly <4.
-        let mut right = seed_x;
-        while let Some(index) = base_record_index(right, seed_y, width, height) {
-            if self.movement_classes[index] != movement_class {
-                break;
-            }
-            let Some(level) = base_level_at(self.levels, right, seed_y, width, height) else {
-                break;
-            };
-            if level_gap(level, carried_level, self.signed_levels) >= 4 {
-                break;
-            }
-            self.node_indices[index] = node_id;
-            carried_level = level;
-            right += 1;
-        }
-        register_scanline_edge(
-            &mut self.edge_buckets,
-            right,
-            seed_y,
-            right - 1,
-            seed_y,
-            node_id,
-            movement_class,
-            &self.node_indices,
-            self.levels,
-            self.signed_levels,
-            width,
-            height,
-        );
-
-        ScanlineRun {
-            seed_x,
-            seed_y,
-            left,
-            right,
-            scan_x: left,
-            below: false,
-        }
-    }
-
-    /// Scans `run`'s adjacent rows on from `run.scan_x` and stops at the next
-    /// cell the native function calls itself on, returned with its Level;
-    /// `None` once both rows are done.
-    fn next_child_seed(
-        &mut self,
-        run: &mut ScanlineRun,
-        node_id: ZoneId,
-        movement_class: u8,
-    ) -> Option<(i32, i32, u8)> {
-        let (width, height) = (self.width, self.height);
-        loop {
-            // Both adjacent-row scans include the two flanks [L-1, R+1]. Their
-            // current-row reference is one cell right, clamped to R.
-            if run.scan_x > run.right {
-                if run.below {
-                    return None;
-                }
-                run.below = true;
-                run.scan_x = run.left;
-                continue;
-            }
-            let candidate_y = if run.below {
-                run.seed_y + 1
-            } else {
-                run.seed_y - 1
-            };
-            let reference_x = (run.scan_x + 1).min(run.right - 1);
-            if let (Some(candidate), Some(candidate_level), Some(reference_level)) = (
-                base_record_index(run.scan_x, candidate_y, width, height),
-                base_level_at(self.levels, run.scan_x, candidate_y, width, height),
-                base_level_at(self.levels, reference_x, run.seed_y, width, height),
-            ) {
-                let neighbor = self.node_indices[candidate];
-                let height_allowed =
-                    level_gap(candidate_level, reference_level, self.signed_levels) < 2;
-                if neighbor == 0
-                    && self.movement_classes[candidate] == movement_class
-                    && height_allowed
-                {
-                    return Some((run.scan_x, candidate_y, candidate_level));
-                } else if neighbor != 0
-                    && neighbor != node_id
-                    && (height_allowed || movement_class == zone_class::IMPASSABLE)
-                {
-                    self.edge_buckets.register(neighbor, node_id);
-                }
-            }
-            run.scan_x += 1;
-        }
-    }
-}
-
-fn base_record_index(x: i32, y: i32, width: u16, height: u16) -> Option<usize> {
-    if x < 0 || y < 0 || x >= i32::from(width) || y >= i32::from(height) {
-        return None;
-    }
-    Some(y as usize * width as usize + x as usize)
-}
-
-fn base_level_at(levels: &[u8], x: i32, y: i32, width: u16, height: u16) -> Option<u8> {
-    levels.get(base_record_index(x, y, width, height)?).copied()
-}
-
-/// Height gap between two retained zone Levels. Native reads both bytes
-/// zero-extended (`MapClass__FloodFillBaseZoneScanline @ 0x0056CBC0` and
-/// `MapClass__FloodFillZoneLevelScanline @ 0x0058253C`: `xor eax,eax;
-/// mov al,[record]`), the signed gap for every Level below 128. Terrain
-/// deformation lowers ground below Level 0, so with it switched on
-/// ([`ResolvedTerrainGrid::terrain_deformation`]) they read signed, as a
-/// cell's own height is; unsigned, a crater would split from the ground
-/// around it at the next zone rebuild.
-pub(super) fn level_gap(a: u8, b: u8, signed: bool) -> u8 {
-    if signed {
-        (a as i8).abs_diff(b as i8)
-    } else {
-        a.abs_diff(b)
-    }
-}
-
-fn register_scanline_edge(
-    edge_buckets: &mut BaseEdgeBuckets,
-    candidate_x: i32,
-    candidate_y: i32,
-    reference_x: i32,
-    reference_y: i32,
-    current_zone: ZoneId,
-    captured_class: u8,
-    node_indices: &[ZoneId],
-    levels: &[u8],
-    signed_levels: bool,
-    width: u16,
-    height: u16,
-) {
-    let Some(candidate) = base_record_index(candidate_x, candidate_y, width, height) else {
-        return;
-    };
-    let neighbor = node_indices[candidate];
-    if neighbor == ZONE_INVALID || neighbor == current_zone {
-        return;
-    }
-    let height_allowed = match (
-        base_level_at(levels, candidate_x, candidate_y, width, height),
-        base_level_at(levels, reference_x, reference_y, width, height),
-    ) {
-        (Some(candidate_level), Some(reference_level)) => {
-            level_gap(candidate_level, reference_level, signed_levels) < 2
-        }
-        _ => false,
-    };
-    if height_allowed || captured_class == zone_class::IMPASSABLE {
-        edge_buckets.register(neighbor, current_zone);
-    }
-}
-
-/// Each base node's movement class: that of its first cell in cell order.
-/// Every movement row reads the same table, so a rebuild scans the cells
-/// for it once rather than once per row.
-fn node_movement_classes(
-    movement_classes: &[u8],
-    node_indices: &[ZoneId],
-    node_count: ZoneId,
-) -> Vec<u8> {
-    let mut node_movement_classes = vec![zone_class::OUTSIDE; node_count as usize + 1];
-    for (&node, &movement_class) in node_indices.iter().zip(movement_classes.iter()) {
-        if node != 0 && node_movement_classes[node as usize] == zone_class::OUTSIDE {
-            node_movement_classes[node as usize] = movement_class;
-        }
-    }
-    node_movement_classes
-}
-
 fn rebuild_zone_ids_for_movement_zone(
     node_movement_classes: &[u8],
     node_count: ZoneId,
@@ -686,40 +359,16 @@ fn rebuild_zone_ids_for_movement_zone(
     let Some(row_index) = movement_zone.matrix_row() else {
         return vec![0 as ZoneId; node_count as usize + 1];
     };
-    let row = passability::MOVEMENT_ZONE_PASSABILITY[row_index];
-    let mut zone_id_by_node = vec![1 as ZoneId; node_count as usize + 1];
-    for node in 1..=node_count {
-        let movement_class = node_movement_classes[node as usize] as usize;
-        if row[movement_class] == 1 {
-            zone_id_by_node[node as usize] = 0;
-        }
-    }
-
-    let mut next_label: ZoneId = 2;
-    // Each label's walk empties the queue, so one serves them all.
-    let mut queue = VecDeque::new();
-    for start_node in 1..=node_count {
-        if zone_id_by_node[start_node as usize] != 0 {
-            continue;
-        }
-        zone_id_by_node[start_node as usize] = next_label;
-        queue.push_back(start_node);
-
-        while let Some(cur) = queue.pop_front() {
-            for &neighbor in &node_adj[cur as usize] {
-                if zone_id_by_node[neighbor as usize] != 0 {
-                    continue;
-                }
-                zone_id_by_node[neighbor as usize] = next_label;
-                queue.push_back(neighbor);
-            }
-        }
-
-        next_label += 1;
-    }
-
-    zone_id_by_node[0] = super::zone_map::raw_zone_invalid(grid);
-    zone_id_by_node
+    let invalid = super::zone_map::raw_zone_invalid(grid);
+    rebuild_zone_ids_for_passability(
+        node_movement_classes,
+        node_count,
+        node_adj,
+        |movement_class| {
+            passability::MOVEMENT_ZONE_PASSABILITY[row_index][movement_class as usize] == 1
+        },
+        invalid,
+    )
 }
 
 /// Native bridge-record consumer inside RebuildZoneConnectivity56C510:
@@ -742,16 +391,13 @@ fn register_bridge_base_edges(
             continue;
         }
         let pair = (a.min(b), a.max(b));
-        let bucket = (((pair.0 & 15) << 4) | (pair.1 & 15)) as usize;
         // Native includes node0; class7 prevents traversal, but the edge is
         // retained in native bucket/adjacency state. Generic register excludes0.
-        if !edge_buckets.buckets[bucket].contains(&pair) {
-            edge_buckets.buckets[bucket].push(pair);
-        }
+        edge_buckets.register_native_pair(pair.0, pair.1);
     }
 }
 
-pub(crate) fn bridge_endpoint_base_zone(
+pub fn bridge_endpoint_base_zone(
     zones: &[ZoneId],
     rust_width: u16,
     source_size: Option<(i32, i32)>,
@@ -779,7 +425,7 @@ pub(crate) fn bridge_endpoint_base_zone(
 
 /// Shared56D3F0/56D430 signed packed-coordinate projection. Clamp the linear
 /// index only: exterior X can alias a real cell on the next row.
-pub(crate) fn native_zone_grid_position(size: (i32, i32), coord: (i16, i16)) -> Option<(i32, i32)> {
+pub fn native_zone_grid_position(size: (i32, i32), coord: (i16, i16)) -> Option<(i32, i32)> {
     let side = size.0.wrapping_add(size.1).wrapping_add(1);
     let count = side.checked_mul(side)?;
     if side <= 0 || count <= 0 {
@@ -792,7 +438,7 @@ pub(crate) fn native_zone_grid_position(size: (i32, i32), coord: (i16, i16)) -> 
     Some((index % side, index / side))
 }
 
-pub(crate) fn projected_zone_record_index(
+pub fn projected_zone_record_index(
     width: u16,
     height: u16,
     source_size: Option<(i32, i32)>,
@@ -818,7 +464,7 @@ pub(crate) fn projected_zone_record_index(
 /// those two `HIGH_BRIDGE_WALK_DIRECTION` values, so its active records are
 /// monotone. Keeping the native comparisons here also makes injected/corrupt
 /// reversed records fail exactly as `FindBridgeRecord @ 0x0056DA10` does.
-pub(crate) fn find_high_bridge_record(
+pub fn find_high_bridge_record(
     bridge_records: &[BridgeEndpointRecord],
     start_index: usize,
     query: (u16, u16),
@@ -828,7 +474,7 @@ pub(crate) fn find_high_bridge_record(
         .map(|index| &bridge_records[index])
 }
 
-pub(crate) fn find_high_bridge_record_index(
+pub fn find_high_bridge_record_index(
     bridge_records: &[BridgeEndpointRecord],
     start_index: usize,
     query: (u16, u16),
@@ -877,7 +523,7 @@ fn high_record_reaches_column(record: &BridgeEndpointRecord, x: u16, tolerance: 
 
 ///583180/5835D0 subtract packed words before floating distance and retain
 /// only the signed low word of Math_ftol for comparison.
-pub(crate) fn native_packed_cell_distance(lhs: (u16, u16), rhs: (u16, u16)) -> i16 {
+pub fn native_packed_cell_distance(lhs: (u16, u16), rhs: (u16, u16)) -> i16 {
     crate::util::native_x87::sqrt_approx_length([
         i32::from(lhs.0.wrapping_sub(rhs.0) as i16),
         i32::from(lhs.1.wrapping_sub(rhs.1) as i16),
@@ -888,7 +534,7 @@ pub(crate) fn native_packed_cell_distance(lhs: (u16, u16), rhs: (u16, u16)) -> i
 /// Nonstructural cells a high record reaches resolve to themselves. Structural
 /// cells require the first matching high record at tolerance one. Every other
 /// cell is left absent, which reads as "no bridge layer here".
-pub(crate) fn build_bridge_redirect(
+pub fn build_bridge_redirect(
     _path_grid: &PathGrid,
     resolved_terrain: Option<&ResolvedTerrainGrid>,
     bridge_records: &[BridgeEndpointRecord],
@@ -988,32 +634,13 @@ fn bridge_redirect_for_structural_cell(
     }
 }
 
-/// Add a bidirectional adjacency edge, preserving first discovery order.
-pub(crate) fn add_adjacency(adj: &mut [Vec<ZoneId>], a: ZoneId, b: ZoneId) {
-    if !adj[a as usize].contains(&b) {
-        adj[a as usize].push(b);
-    }
-    if !adj[b as usize].contains(&a) {
-        adj[b as usize].push(a);
-    }
-}
-
-#[cfg(test)]
-pub(crate) use tests::{
-    assert_native_hierarchy_graphs, hierarchy_native_bounds, hierarchy_native_fixture,
-};
-
-#[cfg(test)] // shared by test groups
+#[cfg(all(test, tests_sim_pathfinding))]
 mod tests {
-    use super::hierarchy::*;
-    use crate::sim::pathfinding::zone_hierarchy::ZoneHierarchy;
-    include!("bridge_hierarchy_native_tests.rs");
-    include!("tube_hierarchy_native_tests.rs");
     use super::*;
     include!("bridge_base_native_tests.rs");
     use crate::map::resolved_terrain::ResolvedTerrainCell;
-    use crate::sim::bridge_state::{BridgeEndpointRecord, BridgeRecordKind};
-    use crate::sim::movement::locomotor::MovementLayer;
+    use crate::sim::sim_geo::{BridgeEndpointRecord, BridgeRecordKind};
+    use crate::sim::sim_geo::MovementLayer;
 
     // Existing projection regressions now invoke the sole production owner.
     // No configured bounds in these synthetic fixtures means membership is supplied.
@@ -1055,29 +682,6 @@ mod tests {
         let mut terrain = ResolvedTerrainGrid::from_cells(width, height, cells);
         terrain.test_set_high_bridge_set_starts(bridge_set_start, wood_bridge_set_start);
         terrain
-    }
-
-    fn hierarchy_base(movement_classes: Vec<u8>, zone_ids: Vec<ZoneId>) -> BaseZoneTopology {
-        assert_eq!(movement_classes.len(), zone_ids.len());
-        let zone_count = zone_ids.iter().copied().max().unwrap_or(ZONE_INVALID);
-        let adjacency = vec![Vec::new(); zone_count as usize + 1];
-        let node_classes = node_movement_classes(&movement_classes, &zone_ids, zone_count);
-        let raw_zone_ids_by_row = std::array::from_fn(|row| {
-            rebuild_zone_ids_for_movement_zone(
-                &node_classes,
-                zone_count,
-                &adjacency,
-                MovementZone::all_ground()[row],
-                crate::map::cell_index::CellGrid::Retail,
-            )
-        });
-        BaseZoneTopology {
-            native_bridge_source_size: None,
-            levels: vec![0; movement_classes.len()],
-            movement_classes,
-            zone_ids,
-            raw_zone_ids_by_row,
-        }
     }
 
     fn bridge_record(kind: BridgeRecordKind) -> BridgeEndpointRecord {
@@ -1197,18 +801,6 @@ mod tests {
         assert_eq!(
             project_live_cell_for_test(&terrain, &records, (2, 0), true),
             (2, 0)
-        );
-    }
-
-    fn assert_zero_edge(graph: &ZoneLevelGraph, a: (u16, u16), b: (u16, u16)) {
-        let za = graph.zone_at(a.0, a.1);
-        let zb = graph.zone_at(b.0, b.1);
-        assert!(
-            graph
-                .edges(za)
-                .iter()
-                .any(|edge| edge.neighbor == zb && edge.flag == 0),
-            "missing flag-0 edge {a:?} zone {za} -> {b:?} zone {zb}"
         );
     }
 

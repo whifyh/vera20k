@@ -3,8 +3,8 @@
 use std::ops::Range;
 
 use super::render::draw_plan_lowering::{ObjectTexture, PlannedObjectInstance, PlannedObjects};
+use super::world::PresentationMatch as MatchState;
 use crate::app::PlatformState;
-use crate::app::match_runtime::state::MatchState;
 use crate::app::persistence::options_profile::RetailOptionsProfile;
 use crate::app::presentation::display_members::ObjectKind;
 use crate::app::presentation::frame::ObjectRecord;
@@ -137,19 +137,19 @@ impl MarkerView {
         settings: &RetailOptionsProfile,
     ) -> Self {
         let camera = renderer.batch_renderer.camera_uniform().camera_pos;
-        let raster = super::window_ui::battlefield_raster(renderer, screen, matched);
+        let raster = super::window_ui::battlefield_raster(renderer, screen, *matched);
         let origin = raster.map_or([0.0; 2], |raster| raster.origin);
         let scale = raster.map_or(1.0, |raster| raster.scale);
         let (x, y, width, height) = crate::app::input::camera::tactical_viewport_px(
             platform,
             renderer,
             screen,
-            &matched.match_presentation,
+            matched.match_presentation.sidebar_layout_spec(),
             settings,
         );
         Self {
             projection: TextRaster {
-                scale: matched.input.zoom_level * scale,
+                scale: matched.input.zoom_level() * scale,
                 origin,
                 camera,
             },
@@ -212,7 +212,10 @@ pub(crate) fn build(
     out.shapes.clear();
     out.text.clear();
     if !super::yuri_shroud::available_for(platform, screen, matched)
-        || presentation.chrono_screen.overrides_tactical_draw()
+        || presentation
+            .effects()
+            .chrono_screen()
+            .overrides_tactical_draw()
     {
         return;
     }
@@ -230,15 +233,15 @@ pub(crate) fn build(
     if !player_markers && !status_markers {
         return;
     }
-    let Some(frame) = host.frame() else {
+    let Some(frame) = presentation.frame(host) else {
         return;
     };
     let Some(viewer) = sim.session().current_house() else {
         return;
     };
     let current_sight_only = sim.session().game_options().fog_of_war;
-    let sources = super::house_ui::HouseUiSources::from_state(
-        matched,
+    let sources = super::house_ui::HouseUiSources::new(
+        presentation.house_color_map(),
         Some(&runtime.resources.rules),
         strings.table(),
         "",
@@ -396,8 +399,8 @@ fn hidden_body_bounds(
 ) -> [f32; 4] {
     let building_bounds = if entity.category() == EntityCategory::Structure {
         presentation
-            .sprite_atlas
-            .as_ref()
+            .atlases()
+            .sprite_atlas()
             .and_then(|atlas| atlas.building_type_bounds(sim.interner().resolve(entity.type_ref())))
     } else {
         None
@@ -750,7 +753,7 @@ mod tests {
         sim.session_mut_for_test()
             .set_current_house_for_test(Some(viewer));
         let sub = sim.intern("SUB");
-        let mut entity = GameEntity::new_at_frame_zero_for_test(
+        let (mut entity, mut hot) = GameEntity::new_at_frame_zero_for_test(
             7,
             20,
             20,
@@ -764,11 +767,14 @@ mod tests {
             5,
             true,
         );
-        entity.lifecycle.set_in_limbo_for_test(false);
+        hot.status_mut_for_test()
+            .lifecycle_mut_for_test()
+            .set_in_limbo_for_test(false);
         let mut cloak = CloakRuntime::new(0);
         cloak.set_state_for_test(2);
         entity.set_cloak_for_test(Some(Box::new(cloak)));
-        sim.entities_mut_for_test().insert(entity);
+        sim.entities_mut_for_test()
+            .insert_with_hot_for_test(entity, hot);
 
         let frame = PresentationFrame::of_test(&sim, RuleSet::empty_for_test());
         let record = frame.object(7).expect("the object has a record");
@@ -799,7 +805,7 @@ mod tests {
         sim.session_mut_for_test()
             .set_current_house_for_test(Some(viewer));
         let spy = sim.intern("SPY");
-        let mut entity = GameEntity::new_at_frame_zero_for_test(
+        let (mut entity, mut hot) = GameEntity::new_at_frame_zero_for_test(
             9,
             20,
             20,
@@ -813,10 +819,13 @@ mod tests {
             5,
             false,
         );
-        entity.lifecycle.set_in_limbo_for_test(false);
+        hot.status_mut_for_test()
+            .lifecycle_mut_for_test()
+            .set_in_limbo_for_test(false);
         // Wearing the viewer's own house is the disguise that hides it.
         entity.set_disguise_for_test(Some(spy), viewer);
-        sim.entities_mut_for_test().insert(entity);
+        sim.entities_mut_for_test()
+            .insert_with_hot_for_test(entity, hot);
 
         let frame = PresentationFrame::of_test(&sim, RuleSet::empty_for_test());
         let record = frame.object(9).expect("the object has a record");
@@ -843,7 +852,7 @@ mod tests {
         sim.session_mut_for_test()
             .set_current_house_for_test(Some(viewer));
         let sub = sim.intern("SUB");
-        let mut entity = GameEntity::new_at_frame_zero_for_test(
+        let (mut entity, mut hot) = GameEntity::new_at_frame_zero_for_test(
             7,
             20,
             20,
@@ -857,11 +866,14 @@ mod tests {
             5,
             true,
         );
-        entity.lifecycle.set_in_limbo_for_test(false);
+        hot.status_mut_for_test()
+            .lifecycle_mut_for_test()
+            .set_in_limbo_for_test(false);
         let mut cloak = CloakRuntime::new(0);
         cloak.set_state_for_test(2);
         entity.set_cloak_for_test(Some(Box::new(cloak)));
-        sim.entities_mut_for_test().insert(entity);
+        sim.entities_mut_for_test()
+            .insert_with_hot_for_test(entity, hot);
 
         let frame = PresentationFrame::of_test(&sim, RuleSet::empty_for_test());
         let record = frame.object(7).expect("the object has a record");

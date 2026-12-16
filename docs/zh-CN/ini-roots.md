@@ -62,7 +62,7 @@ Ares=yes
 
 ## 经典《红色警戒 2》文件夹 mod
 
-若已选中的 mod 既没有加载声明，也没有 CnCNet 客户端目录，VERA 会在 mod 自身中查找 `rules.ini`、`art.ini`、`ai.ini` 或 `mpmodes.ini`，包括标准编号的 `expandNN.mix` 归档。只有当包内没有对应的《尤里的复仇》根或编号 YR 扩展归档时，才会选择 RA2 家族。显式的自定义 INI 配置档优先。
+若已选中的 mod 既没有加载声明，也没有外部客户端目录，VERA 会在 mod 自身中查找 `rules.ini`、`art.ini`、`ai.ini` 或 `mpmodes.ini`，包括标准编号的 `expandNN.mix` 归档。只有当包内没有对应的《尤里的复仇》根或编号 YR 扩展归档时，才会选择 RA2 家族。显式的自定义 INI 配置档优先。
 
 在该家族中，`rules.ini`、`art.ini` 与 `ai.ini` 走正常的 mod 与安装查找。`mpmodes.ini` 指定实际使用的模式 INI，遭遇战则用 `missions.pkt` 与 `multi.mix` 作为经典地图目录。选择**无 mod** 会回到已配置的安装默认值。
 
@@ -82,32 +82,32 @@ Ares=yes
 
 挂载顺序与回退规则不变。扩展仍按数字降序挂载；原生语言、主控、缓存、本地、音频、conquer 与建造图标槽位保留各自名称。Ares 保留自己的归档顺序规则。编号地图与影片媒体保留其基础 `mapsNN.mix`、`moviesNN.mix` 回退，VERA 仍在所选扩展主题归档之后补上 `theme.mix`。不新增全目录的归档扫描。
 
-`[Extensions] Ares=yes` 在启动读取任何游戏 INI 之前声明一项要求。玩家的 Ares 设置为“自动”时，本次启动按 Ares 方式读取。设为“关”会拒绝该 mod，并说明如何启用。已保存的玩家设置不变。见 [Ares](ares.md#the-ares-setting)。声明不会加载 DLL，也不会补上缺失文件。Ares 是目前受支持的声明；其他标记为必需的扩展会被拒绝，而不是悄悄忽略。
+`[Extensions]` 在启动读取任何游戏 INI 之前声明扩展需求（`Ares=yes`、`Kratos=yes` 或 `Phobos=yes`）。玩家对该扩展的设置为“自动”时，本次启动会启用该扩展。设为“关”会拒绝该 mod，并说明如何启用。已保存的玩家设置不变。见 [Ares](ares.md#the-ares-setting)、[Kratos](kratos.md) 与 [Phobos](phobos.md#the-phobos-switch)。声明不会加载 DLL，也不会补上缺失文件。其他标记为必需的扩展会被拒绝，而不是悄悄忽略。
 
 进程资产所有者会冻结所选文件与归档名。恢复时沿用同一份选择，不会重读已改动的清单，也不会根据新出现的文件去猜。改动 mod 定义后请重启。
 
 ## 宿主机配置
 
-没有 mod 的 `[Files]` 声明时，`config.toml` 可以选择 INI 根：
+没有 mod 的 `[Files]` 声明时，`VERA.INI` 可以选择 INI 根：
 
-```toml
-[ini]
-profile = "custom"
-rules = "example-rules.ini"
-art = "example-art.ini"
-ai = "example-ai.ini"
-sound = "example-sound.ini"
-eva = "example-eva.ini"
-theater_suffix = "example"
-theme = "example-theme.ini"
-battle = "example-battle.ini"
-mission = "example-mission.ini"
-mapsel = "example-mapselect.ini"
-modes = "example-modes.ini"
-map_catalog = "example-maps.pkt"
+```ini
+[INI]
+Profile=custom
+Rules=example-rules.ini
+Art=example-art.ini
+AI=example-ai.ini
+Sound=example-sound.ini
+EVA=example-eva.ini
+TheaterSuffix=example
+Theme=example-theme.ini
+Battle=example-battle.ini
+Mission=example-mission.ini
+MapSel=example-mapselect.ini
+Modes=example-modes.ini
+MapCatalog=example-maps.pkt
 ```
 
-`yr` 是默认配置档，使用原版三元组。`custom` 要求三个名称（规则/美术/AI）全部给出。`auto` 校验原版三元组，不会去发现 mod。可选条目沿用与 `[Files]` 相同的默认值与校验。宿主机的 `[ini]` 设置不选择归档名。
+`yr` 是默认配置档，使用原版三元组。`custom` 要求三个名称（规则/美术/AI）全部给出。`auto` 校验原版三元组，不会去发现 mod。可选条目沿用与 `[Files]` 相同的默认值与校验。宿主机的 `[INI]` 设置不选择归档名。
 
 ## 检查
 
@@ -118,7 +118,7 @@ asset ini-roots --ra2-dir <game directory> --mod-dir <mod directory>
 asset ini-get TEST Voxel --domain art --reader bool --default false --ra2-dir <game directory> --mod-dir <mod directory>
 ```
 
-`--mod-dir` 会读取该文件夹的 `mod.ini`，覆盖其文件并应用其扩展要求。它不使用桌面端已选中的 mod。不带它时，INI 命令使用宿主机的 `[ini]` 设置，除非用 `--ini-profile yr|auto|custom` 整体替换。命令行自定义配置档必须同时提供 `--rules-ini`、`--art-ini` 与 `--ai-ini`。
+`--mod-dir` 会读取该文件夹的 `mod.ini`，覆盖其文件并应用其扩展要求。它不使用桌面端已选中的 mod。不带它时，INI 命令使用宿主机的 `[INI]` 设置，除非用 `--ini-profile yr|auto|custom` 整体替换。命令行自定义配置档必须同时提供 `--rules-ini`、`--art-ini` 与 `--ai-ini`。
 
 `ini-roots --all-mixes` 仍是明确的、仅限工具的更大范围搜索，不是游戏的挂载策略。源名称与哈希描述被消费的输入，不构成与整个 mod 的兼容性。
 

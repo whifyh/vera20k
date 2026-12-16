@@ -57,23 +57,27 @@ pub(crate) fn handle_death(
         let answer = ask.and_then(|ask| world.decide(rules, ask).answer);
         let plan = super::super::death_plan::decided_death_plan(native, rules, answer);
         plans.push((dead_id, plan));
-        let dead_info = world.substrate.entities.get(dead_id).map(|e| {
-            if e.category() == EntityCategory::Structure {
-                structure_destroyed = true;
-            }
-            let location = crate::sim::movement::ground_pose::object_location(
-                e,
-                world.map.resolved_terrain.as_ref(),
-            );
-            (e.type_ref(), location, e.owner(), e.category())
-        });
+        let dead_info = world
+            .substrate
+            .entities
+            .get_with_status(dead_id)
+            .map(|(e, status)| {
+                if e.category() == EntityCategory::Structure {
+                    structure_destroyed = true;
+                }
+                let location = crate::sim::movement::ground_pose::object_location(
+                    e,
+                    status.on_bridge(),
+                    world.map.resolved_terrain.as_ref(),
+                );
+                (e.type_ref(), location, e.owner(), e.category())
+            });
 
         if let Some((type_id, location, owner, _category)) = dead_info {
             // Phobos `TechnoClass_ReceiveDamage_AttachEffectExpireWeapon`
             // (`0x702050`): effects with `ExpireWeapon.TriggerOn=death` fire
             // before the native death arm frees slaves and before the death
             // weapon.
-            #[cfg(feature = "phobos")]
             if callbacks_enabled(&world.receiver_fixture) {
                 world.apply_attach_effect_death_weapons(
                     dead_id,
@@ -263,6 +267,13 @@ pub(crate) fn handle_death(
                         let [x, y] = crate::sim::movement::ground_pose::object_center_xy(entity);
                         (x, y)
                     });
+                // Phobos `0x702299` returns early for a techno whose
+                // `Transporter` is set; the passenger relation is that field in
+                // VERA, transports and garrisons alike.
+                let transported =
+                    world.substrate.entities.get(dead_id).is_some_and(|entity| {
+                        entity.passenger_role().inside_transport_id().is_some()
+                    });
                 // Techno702232..70227B jumps to 0x702672 for a low dropped
                 // bomb over water, past the debris, KillPassengers and the
                 // death weapon; ordinary water deaths still run them. The
@@ -297,6 +308,7 @@ pub(crate) fn handle_death(
                         glam::IVec3::new(center.0, center.1, location.z),
                         &mut voxel_debris,
                         &mut explosion_effects,
+                        transported,
                     );
                 }
                 // An exploding object's passengers die with it
@@ -304,9 +316,14 @@ pub(crate) fn handle_death(
                 // inlined, credited to the killing hit's source) before its
                 // death weapon. A unit that does not explode lets them escape
                 // after this arm (`finish_concrete_death`). The plan holds
-                // the gate (`death_arm_explodes`, read at the arm's entry).
+                // the gate (`death_arm_explodes`, read at the arm's entry);
+                // Phobos `Explodes.KillPassengers=false` (hook `0x702603`)
+                // skips only this loop, leaving the death weapon to run.
                 let explodes = plan.explode;
-                if explodes && callbacks_enabled(&world.receiver_fixture) {
+                if explodes
+                    && obj.explodes_kill_passengers(rules)
+                    && callbacks_enabled(&world.receiver_fixture)
+                {
                     let attacker =
                         killing_attacker(&world.substrate.entities, damage_events, dead_id);
                     crate::sim::world::kill_passengers(
@@ -345,7 +362,6 @@ pub(crate) fn handle_death(
             // Phobos `TechnoClass_ReceiveDamage_RevengeWeapon` (`0x702672`):
             // after the death weapon, an effect-granted revenge weapon fires
             // at the killing source, if one exists.
-            #[cfg(feature = "phobos")]
             if callbacks_enabled(&world.receiver_fixture)
                 && let Some(attacker_id) =
                     killing_attacker(&world.substrate.entities, damage_events, dead_id)
@@ -392,14 +408,14 @@ pub(crate) fn handle_death(
         // Techno702035 also forces result4 on an admitted Health0 re-entry. A
         // nested effect that cleared ObjectAlive skips the concrete wrapper
         // at44242C, and PostMortem never reaches this result4 continuation.
-        let Some(entity) = world.substrate.entities.get(dead_id) else {
+        let Some((entity, status)) = world.substrate.entities.get_with_status(dead_id) else {
             continue;
         };
         let Some(&(_, plan)) = plans.iter().find(|(id, _)| *id == dead_id) else {
             continue;
         };
         let category = entity.category();
-        if category == EntityCategory::Structure && !entity.lifecycle.object_alive() {
+        if category == EntityCategory::Structure && !status.is_object_alive() {
             continue;
         }
         let bunker_occupant = entity.bunker.occupant();
@@ -431,6 +447,7 @@ pub(crate) fn handle_death(
                         &world.map.resolved_terrain,
                         &world.map.shared_cell_dummy,
                         world.map.overlay_grid.as_ref(),
+                        world.map.zone_grid.as_ref(),
                         &world.ares_tunnels,
                         world.session.binary_frame(),
                         dead_id,
@@ -808,19 +825,20 @@ fn finish_concrete_death(
             .substrate
             .entities
             .get(dead_id)
-            .is_some_and(|entity| entity.sinking.is_active())
+            .is_some_and(|entity| entity.sinking().is_active())
     {
         // Non-Infantry SHP lifetime remains on its existing, VERA-only path.
         // Natively only InfantryClass::ReceiveDamage reads InfDeath; this
         // corpse borrows the infantry table's Die1/Die2 arms.
-        if let Some(entity) = world.substrate.entities.get_mut(dead_id) {
-            entity.death.begin();
+        if let Some((entity, status)) = world.substrate.entities.get_mut_with_status(dead_id) {
+            status.death_mut().begin();
             if let (Some(sequence), Some(anim)) = (
                 crate::sim::world::InfantryDeathSequence::for_inf_death(inf_death),
                 entity.animation.as_mut(),
             ) {
                 anim.switch_to(sequence.animation());
             }
+            world.substrate.entities.note_death_begin();
         }
         // VERA-only death sequence: native's UnInit would Limbo the object
         // here, whose ReReveal (`0x006F6B16`) takes its sight off the maps.
@@ -903,7 +921,7 @@ fn finish_concrete_death(
             .substrate
             .entities
             .get(dead_id)
-            .is_some_and(|entity| entity.sinking.is_active())
+            .is_some_and(|entity| entity.sinking().is_active())
     {
         // Unit738493 checks +3CD after Mark(UP), passenger/crew handling and
         // Crashable; a Crashable type its Crash refused is UnInit even when

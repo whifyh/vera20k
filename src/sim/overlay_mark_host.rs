@@ -17,7 +17,7 @@ use crate::map::overlay_mark::{OverlayCellAnim, OverlayMarkHost};
 use crate::map::resolved_terrain::SharedCellDummy;
 use crate::map::resolved_terrain::{NativeCellQuery, ResolvedTerrainGrid};
 use crate::rules::locomotor_type::{MovementZone, SpeedType};
-use crate::rules::overlay_types::OverlayTypeRegistry;
+use crate::rules::overlay_types::{OverlayId, OverlayTypeRegistry};
 use crate::rules::ruleset::RuleSet;
 use crate::sim::anim_class::AnimStore;
 use crate::sim::anim_class::spawn_anim_at_world_with_constructor;
@@ -273,7 +273,7 @@ impl OverlayMarkHost for SimulationMarkHost<'_> {
     fn write_identity(
         &mut self,
         cell: NativeCellIdentity,
-        overlay_id: u8,
+        overlay_id: OverlayId,
     ) -> Result<(), RuntimeOverlayError> {
         match self.real_coord(cell) {
             Some((x, y)) => {
@@ -754,12 +754,12 @@ pub(crate) fn tint_overlay_cell_anim(
 impl Simulation {
     /// The Mark body alone at a cell's center, outside any constructor or
     /// Unlimbo: fixtures that stamp an Overlay through the production owner.
-    pub(crate) fn mark_overlay_for_test(
+    pub fn mark_overlay_for_test(
         &mut self,
         rules: &RuleSet,
         registry: &OverlayTypeRegistry,
         cell: (u16, u16),
-        overlay_id: u8,
+        overlay_id: OverlayId,
     ) -> crate::map::overlay_mark::OverlayMarkOutcome {
         use crate::map::overlay_mark::{MarkCrateImages, OverlayMarkRequest, mark_overlay};
         let request = OverlayMarkRequest {

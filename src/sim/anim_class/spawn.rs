@@ -577,8 +577,6 @@ pub(crate) fn spawn_combat_explosion_anim_with_z_adjust(
     owner_house: Option<InternedId>,
     keeps: bool,
 ) -> Option<AnimId> {
-    #[cfg(not(feature = "phobos"))]
-    let _ = houses;
     let descriptor = AnimClassSpawnDescriptor {
         delay: 0,
         loop_count: 1,
@@ -623,27 +621,9 @@ pub(crate) fn spawn_combat_explosion_anim_with_z_adjust(
     ) {
         Ok(id) => {
             if let Some(house) = owner_house {
-                substrate.set_anim_owner_house(id, house);
-                // `SetAnimOwnerHouseKind` updates LightConvert only for a
-                // `MakeInfantry=` type or a `CreateUnit=` type with
-                // `CreateUnit.RemapAnim=`, and not for a defeated House.
-                #[cfg(feature = "phobos")]
-                {
-                    let (make_infantry, create_unit) = {
-                        let name = interner.resolve(type_name);
-                        rules
-                            .art()
-                            .anim_runtime_config(name)
-                            .map_or((false, None), |config| {
-                                (config.make_infantry > -1, config.phobos_create_unit)
-                            })
-                    };
-                    let remaps = make_infantry || create_unit.is_some_and(|(_, remap)| remap);
-                    let defeated = houses.get(&house).is_some_and(|state| state.is_defeated());
-                    if remaps && !defeated {
-                        substrate.anims.set_anim_house_remap(id, house);
-                    }
-                }
+                assign_combat_explosion_owner_house(
+                    substrate, interner, houses, rules, type_name, id, house,
+                );
             }
             Some(id)
         }
@@ -653,6 +633,38 @@ pub(crate) fn spawn_combat_explosion_anim_with_z_adjust(
                 interner.resolve(type_name)
             );
             None
+        }
+    }
+}
+
+/// Install the Phobos Bullet-tail animation owner after construction
+/// (`AnimExt::SetAnimOwnerHouseKind`): store the owner House and update
+/// LightConvert only for a `MakeInfantry=` type or a `CreateUnit=` type with
+/// `CreateUnit.RemapAnim=`, and not for a defeated House.
+pub(crate) fn assign_combat_explosion_owner_house(
+    substrate: &mut ObjectSubstrate,
+    interner: &StringInterner,
+    houses: &Houses,
+    rules: &RuleSet,
+    type_name: InternedId,
+    id: AnimId,
+    house: InternedId,
+) {
+    substrate.set_anim_owner_house(id, house);
+    if rules.phobos() {
+        let (make_infantry, create_unit) = {
+            let name = interner.resolve(type_name);
+            rules
+                .art()
+                .anim_runtime_config(name)
+                .map_or((false, None), |config| {
+                    (config.make_infantry > -1, config.phobos_create_unit)
+                })
+        };
+        let remaps = make_infantry || create_unit.is_some_and(|(_, remap)| remap);
+        let defeated = houses.get(&house).is_some_and(|state| state.is_defeated());
+        if remaps && !defeated {
+            substrate.anims.set_anim_house_remap(id, house);
         }
     }
 }
@@ -713,6 +725,153 @@ impl Simulation {
             world_coord,
         )
     }
+
+    /// [`spawn_owned_anim`] on this world's owners.
+    pub(crate) fn spawn_owned_anim(
+        &mut self,
+        rules: &RuleSet,
+        type_name: InternedId,
+        world_coord: AnimWorldCoord,
+        delay: u16,
+        draw_flags: u32,
+        owner_house: InternedId,
+        owner_object: Option<u64>,
+        invoker: Option<u64>,
+    ) -> Option<AnimId> {
+        spawn_owned_anim(
+            self.object_placement_scope_depth(),
+            &mut self.substrate,
+            &mut self.interner,
+            &mut self.terrain_objects,
+            &self.ore_growth_config,
+            &mut self.ore_growth_state,
+            &self.session,
+            &mut self.scenario_rng,
+            &mut self.native_unique_ids,
+            &mut self.lifecycle_test_events,
+            &mut self.sound_events,
+            &mut self.projectiles,
+            &mut self.waves,
+            &mut self.map.resolved_terrain,
+            &self.map.shared_cell_dummy,
+            &mut self.map.overlay_grid,
+            &mut self.map.smudge_grid,
+            &mut self.dirty_cells,
+            &mut self.alpha_shapes,
+            rules,
+            type_name,
+            world_coord,
+            delay,
+            draw_flags,
+            owner_house,
+            owner_object,
+            invoker,
+        )
+    }
+}
+
+/// `AnimExt::CreateRandomAnim`'s construction half: a new anim at
+/// `world_coord` with the `AnimClass` constructor's `delay` and `flags`, and
+/// `owner_house` installed through the same
+/// `SetAnimOwnerHouseKind(..., false, true)` tail the combat producer
+/// uses for `SetOwnerObject`. `invoker` is retained for the native call's
+/// invoker house; this owner keeps the invoker House.
+pub(crate) fn spawn_owned_anim(
+    object_placement_scope_depth: u32,
+    substrate: &mut ObjectSubstrate,
+    interner: &mut StringInterner,
+    terrain_objects: &mut TerrainObjectStore,
+    ore_growth_config: &OreGrowthConfig,
+    ore_growth_state: &mut OreGrowthState,
+    session: &ScenarioSession,
+    rng: &mut crate::sim::rng::SimRng,
+    native_unique_ids_slot: &mut Option<NativeUniqueIdCursor>,
+    lifecycle_test_events: &mut LifecycleTestEvents,
+    sounds: &mut FrameChannel<SimSoundEvent>,
+    projectiles: &mut ProjectileStore,
+    waves: &mut WaveStore,
+    resolved_terrain: &mut Option<ResolvedTerrainGrid>,
+    shared_cell_dummy: &SharedCellDummy,
+    overlay_grid: &mut Option<OverlayGrid>,
+    smudge_grid_slot: &mut Option<SmudgeGrid>,
+    dirty_cells: &mut DirtyCells,
+    alpha_shapes: &mut AlphaShapes,
+    rules: &RuleSet,
+    type_name: InternedId,
+    world_coord: AnimWorldCoord,
+    delay: u16,
+    draw_flags: u32,
+    owner_house: InternedId,
+    owner_object: Option<u64>,
+    invoker: Option<u64>,
+) -> Option<AnimId> {
+    let (rx, ry, sub_x, sub_y, z) = world_coord.to_cell_sub_z();
+    let descriptor = AnimClassSpawnDescriptor {
+        delay,
+        draw_flags,
+        owner: owner_object,
+        ..AnimClassSpawnDescriptor::new(type_name, rx, ry, sub_x, sub_y, z)
+    };
+    let id = spawn_anim_at_world(
+        object_placement_scope_depth,
+        substrate,
+        interner,
+        terrain_objects,
+        ore_growth_config,
+        ore_growth_state,
+        session,
+        rng,
+        native_unique_ids_slot,
+        lifecycle_test_events,
+        sounds,
+        projectiles,
+        waves,
+        resolved_terrain,
+        shared_cell_dummy,
+        overlay_grid,
+        smudge_grid_slot,
+        dirty_cells,
+        alpha_shapes,
+        rules,
+        descriptor,
+        world_coord,
+    )
+    .ok()?;
+    substrate.set_anim_owner_house(id, owner_house);
+    substrate.set_anim_invoker(id, invoker, Some(owner_house));
+    Some(id)
+}
+
+/// `AnimExt::CreateRandomAnim`'s name/random half: only names with a
+/// declared `[AnimTypes]` type take part in `RandomRanged(0, size - 1)`,
+/// one Scenario draw, and none is drawn when no name qualifies. The
+/// construction half is [`spawn_owned_anim`].
+pub(crate) fn pick_random_anim_type(
+    interner: &mut StringInterner,
+    rng: &mut crate::sim::rng::SimRng,
+    rules: &RuleSet,
+    names: &[String],
+) -> Option<InternedId> {
+    let anims = resolved_anim_names(rules, names);
+    if anims.is_empty() {
+        return None;
+    }
+    let pick = rng.next_range_i32_inclusive(0, anims.len() as i32 - 1) as usize;
+    Some(interner.intern(anims.get(pick)?))
+}
+
+/// The name half every Phobos anim list shares: `ValueableVector<AnimTypeClass*>`
+/// drops a name that has no `[AnimTypes]` entry while reading
+/// (`detail::read<AnimTypeClass*>`), so later index picks — the
+/// `CreateRandomAnim` draw above and `HandleDebrisImpact`'s
+/// `SplashAnims.PickRandom` — count only the names that resolved, in authored
+/// order.
+pub(crate) fn resolved_anim_names<'a>(rules: &RuleSet, names: &'a [String]) -> Vec<&'a str> {
+    names
+        .iter()
+        .map(String::as_str)
+        .filter(|name| rules.has_anim_type(name))
+        .collect()
 }
 
 pub fn spawn_anim_at_world(
@@ -938,10 +1097,9 @@ pub(crate) fn trigger_play_anim_at_cell(
 /// RESIDUAL: a local anim runs the whole AnimClass::AI, as gamemd's does.
 /// A MoveFlash type that damages, leaves a scorch or crater, spawns
 /// particles, a `TrailerAnim=` or a `Next=` anim or marks `MakeInfantry=`
-/// cells would change the clicking game alone, as in gamemd. A
-/// `Layer=Ground` one keeps its own list (`DisplayLayers::local_ground`),
-/// so it moves no shared member, but draws after every Ground member
-/// rather than at its sort key. Retail RING does none of these.
+/// cells would change the clicking game alone, as in gamemd. Each layer keeps
+/// its local anims in its own list (`DisplayLayers::local_members`), so a
+/// local anim moves no shared member. Retail RING does none of these.
 pub(crate) fn spawn_move_flash(
     object_placement_scope_depth: u32,
     substrate: &mut ObjectSubstrate,
@@ -1155,8 +1313,8 @@ impl Simulation {
     /// TAction8 DropZoneFlare6E1CC0: its tail waypoint, inline ground/bridge
     ///coordinate, Rules+147C, then Anim421EA0(delay0,loop1,flags600). The
     ///post-constructor +198 write leaves first Start and DropZone reveal live.
-    #[cfg(test)]
-    pub(crate) fn trigger_drop_zone_flare(&mut self, rules: &RuleSet, waypoint: i32) -> bool {
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn trigger_drop_zone_flare(&mut self, rules: &RuleSet, waypoint: i32) -> bool {
         trigger_drop_zone_flare(
             self.object_placement_scope_depth(),
             &mut self.substrate,
@@ -1280,7 +1438,9 @@ pub(super) fn reveal_drop_zone_from_anim(
     rules: &RuleSet,
     world: AnimWorldCoord,
 ) {
-    let owners = represented_player_maps(session, &*houses);
+    let mut owners = represented_player_maps(session, &*houses);
+    // VERA-only: a Wasm module seat's map reveals it as a player's does.
+    crate::sim::world::add_module_seats(&mut owners, &*houses);
     // Preserve large positive inputs through the narrower Rust parameter;
     // Map567A3E/the shared reveal owner still applies the native cap10.
     let radius = (rules.general.drop_zone_radius / 256).min(i32::from(u16::MAX));
@@ -1297,7 +1457,14 @@ pub(super) fn reveal_drop_zone_from_anim(
     let config = sight_reveal_config(playfield_bounds, playfield_size_height, &*houses, rules);
     for owner in owners {
         let clients = fog_viewers(session, &*houses, &*reveal_viewers);
-        let viewers = reveal_viewers.direct(alliances.as_map(), owner, &config, interner, &clients);
+        // A Wasm module seat reveals on its own map alone: the players'
+        // maps took their own reveal.
+        let viewers: std::sync::Arc<[_]> =
+            if crate::sim::world::computer_seat_map(session, &*houses, owner) {
+                std::sync::Arc::from([owner])
+            } else {
+                reveal_viewers.direct(alliances.as_map(), owner, &config, interner, &clients)
+            };
         for final_pass in [false, true] {
             let _ = reveal_area(
                 object_placement_scope_depth,
@@ -1438,6 +1605,7 @@ pub(crate) fn spawn_anim_at_world_with_constructor(
             constructor_reverse: descriptor.reverse,
             inactive: false,
             paused: false,
+            is_veins: config.is_veins,
             temporal_paused: false,
         },
         draw_runtime: descriptor.draw_runtime,
@@ -1450,6 +1618,12 @@ pub(crate) fn spawn_anim_at_world_with_constructor(
         owner_entity: None,
         building_slot: None,
         building_anim: false,
+        invoker: None,
+        invoker_house: None,
+        from_death_unit: false,
+        death_unit_facing: None,
+        death_unit_has_turret: false,
+        death_unit_turret_facing: None,
         damage_fire_slot: None,
         completed: false,
         start_sound_active: false,
@@ -1468,8 +1642,14 @@ pub(crate) fn spawn_anim_at_world_with_constructor(
         owner_house: None,
         attached_bullet: None,
         owner_terrain: None,
+        kratos_damage_timer: CdTimer::default(),
+        kratos_damage_timer_started: false,
+        kratos_creator: None,
+        kratos_creator_dead: false,
         presentation: presentation.then_some(None),
         presentation_order: 0,
+        owner_dead_on_attach: false,
+        firing_anim: None,
     };
     // The insert must run in every build profile: wrapped in
     // `debug_assert!` it was compiled out of release binaries and no
@@ -1670,7 +1850,7 @@ pub(super) fn anim_cell_overlay_fields(
     shared_cell_dummy: &SharedCellDummy,
     overlays: Option<&OverlayGrid>,
     location: AnimWorldCoord,
-) -> (Option<u8>, u8) {
+) -> (Option<crate::rules::overlay_types::OverlayId>, u8) {
     let grid_fields = |(rx, ry): (u16, u16)| {
         overlays
             .filter(|grid| rx < grid.width() && ry < grid.height())
@@ -2022,6 +2202,67 @@ pub(crate) fn spawn_named_anim<'k>(
     draw_flags: u32,
     z_adjust: i32,
 ) -> bool {
+    spawn_named_anim_with_owner(
+        object_placement_scope_depth,
+        substrate,
+        interner,
+        terrain_objects,
+        ore_growth_config,
+        ore_growth_state,
+        session,
+        rng,
+        native_unique_ids_slot,
+        lifecycle_test_events,
+        sounds,
+        projectiles,
+        waves,
+        resolved_terrain,
+        shared_cell_dummy,
+        overlay_grid,
+        smudge_grid_slot,
+        dirty_cells,
+        alpha_shapes,
+        rules,
+        type_name,
+        coord,
+        delay,
+        draw_flags,
+        z_adjust,
+        None,
+    )
+}
+
+/// [`spawn_named_anim`] plus Kratos' post-constructor `pAnim->Owner = owner`
+/// write (`AnimExtHook.cpp` `0x423CD5`): the water wake and splash take the
+/// landing chunk's owner house when it has one.
+pub(crate) fn spawn_named_anim_with_owner<'k>(
+    object_placement_scope_depth: u32,
+    substrate: &mut ObjectSubstrate,
+    interner: &mut StringInterner,
+    terrain_objects: &mut TerrainObjectStore,
+    ore_growth_config: &OreGrowthConfig,
+    ore_growth_state: &mut OreGrowthState,
+    session: &ScenarioSession,
+    rng: &mut crate::sim::rng::SimRng,
+    native_unique_ids_slot: &mut Option<NativeUniqueIdCursor>,
+    lifecycle_test_events: &mut LifecycleTestEvents,
+    sounds: &mut FrameChannel<SimSoundEvent>,
+    projectiles: &mut ProjectileStore,
+    waves: &mut WaveStore,
+    resolved_terrain: &mut Option<ResolvedTerrainGrid>,
+    shared_cell_dummy: &SharedCellDummy,
+    overlay_grid: &mut Option<OverlayGrid>,
+    smudge_grid_slot: &mut Option<SmudgeGrid>,
+    dirty_cells: &mut DirtyCells,
+    alpha_shapes: &mut AlphaShapes,
+    rules: &RuleSet,
+    type_name: impl Into<InternKey<'k>>,
+    coord: AnimWorldCoord,
+    delay: u16,
+    draw_flags: u32,
+    z_adjust: i32,
+    owner_house: Option<crate::sim::intern::InternedId>,
+) -> bool {
     let type_name = type_name.into();
     let type_id = interner.intern_key(type_name);
     let (rx, ry, sub_x, sub_y, z) = coord.to_cell_sub_z();
@@ -2057,7 +2298,12 @@ pub(crate) fn spawn_named_anim<'k>(
         descriptor,
         coord,
     ) {
-        Ok(_) => true,
+        Ok(anim) => {
+            if let Some(house) = owner_house {
+                substrate.set_anim_owner_house(anim, house);
+            }
+            true
+        }
         Err(error) => {
             log::debug!(
                 "anim [{}] did not construct: {error}",
@@ -2070,7 +2316,7 @@ pub(crate) fn spawn_named_anim<'k>(
 
 /// The type's effective End and LoopEnd, or `None` when its ART body was read
 /// but no SHP frame count was bound.
-pub(super) fn effective_bounds(config: &AnimTypeRuntimeConfig) -> Option<(i32, i32)> {
+pub(crate) fn effective_bounds(config: &AnimTypeRuntimeConfig) -> Option<(i32, i32)> {
     if !config.art_body_read {
         return Some((config.end, config.loop_end));
     }
@@ -2130,9 +2376,8 @@ pub(crate) enum AnimConstructorInput {
     /// whose only reader caps the fall rate (`ObjectFall`); trigger: a Techno
     /// that starts falling within a few frames of firing; effect: it falls at
     /// the ordinary rate; frequency: rare (a bridge collapsing under a firing
-    /// unit). It ends with its owner's UnInit, where gamemd detaches it in
-    /// place; an owner that enters Limbo (a transport, a garrison) keeps it
-    /// drawing until its own end, a few frames.
+    /// unit). The presentation owner index retires an attached effect at
+    /// detach time, including entry into a transport or a garrison.
     Presentation,
 }
 
@@ -2191,4 +2436,43 @@ pub(super) fn anim_random_rate(
     config
         .random_rate_logic_frames
         .map(|(low, high)| rng.next_range_u32_inclusive(u32::from(low), u32::from(high)) as u16)
+}
+
+impl crate::sim::world::Simulation {
+    /// `trigger_play_anim_at_cell` on the world's owners: animation
+    /// `anim_type_index` at `cell`, for `house`. Whether it played.
+    pub fn play_anim_at_cell(
+        &mut self,
+        rules: &RuleSet,
+        anim_type_index: i32,
+        cell: (i16, i16),
+        house: Option<InternedId>,
+    ) -> bool {
+        trigger_play_anim_at_cell(
+            self.object_placement_scope_depth(),
+            &mut self.substrate,
+            &mut self.interner,
+            &mut self.terrain_objects,
+            &self.ore_growth_config,
+            &mut self.ore_growth_state,
+            &self.session,
+            &mut self.scenario_rng,
+            &mut self.native_unique_ids,
+            &mut self.lifecycle_test_events,
+            &mut self.sound_events,
+            &mut self.projectiles,
+            &mut self.waves,
+            &mut self.houses,
+            &mut self.map.resolved_terrain,
+            &self.map.shared_cell_dummy,
+            &mut self.map.overlay_grid,
+            &mut self.map.smudge_grid,
+            &mut self.dirty_cells,
+            &mut self.alpha_shapes,
+            rules,
+            anim_type_index,
+            cell,
+            house,
+        )
+    }
 }

@@ -29,7 +29,7 @@ lang: zh-CN
 |---|---|---|
 | `CanMakeStuffUp` | 规则抽取与 90 帧步兵恐慌已经移植，写入的值也保存在 `AresMadeUpRules` 里，但还没有任何代码读取它们：涉及 28 个 Rules 字段、约 110 处读取点，其中不少位于没有 Simulation 的自由函数中 | [ares-warhead-residuals.md](ares-warhead-residuals.md) |
 | EMP | 一处 LaserFencePost 的栅栏重算（0x4533A0；VERA 不构建栅栏段） | [ares-emp.md](ares-emp.md) |
-| 炼油厂储存 | `Weeder` 的储存、Removed_From_Game 的 keepTiberium 分支、第五个泰伯利亚矿槽、储存格（0x44D755、0x709B4E）以及 `Message.SilosNeeded` 文本（需要一条 sim 到客户端的消息事件） | [ares-tiberium.md](ares-tiberium.md) |
+| 炼油厂储存 | Removed_From_Game 的 keepTiberium 分支、第五个泰伯利亚矿槽、储存格（0x44D755、0x709B4E）以及 `Message.SilosNeeded` 文本（需要一条 sim 到客户端的消息事件） | [ares-tiberium.md](ares-tiberium.md) |
 | 壕沟穿越 | 只有纯建筑选择才能拿到光标和点击；在友方壕沟上按 Ctrl+Alt 仍得到原版的回答；`GarrisonedIn` 未保留 | [ares-building-hooks.md](ares-building-hooks.md) |
 | 风暴区 | 除开关之外的重新计算写入者（覆盖层变化、触发动作 40），以及在风暴期间放置一段，都会保留旧的区域类别 | [ares-firestorm.md](ares-firestorm.md) |
 | DropPod | 负数计数（原生会循环约 2^32 次尝试）、SetDestination 的前导与传送器分支、吊舱飞行期间 Foot 自身的移动器仍会应答、越过 `DropPod=` 末尾的着陆 | [ares-superweapon-types.md](ares-superweapon-types.md) |
@@ -54,7 +54,6 @@ lang: zh-CN
 | 过期的 Flamer/Scorch 动画不会生成 SmallFire/LargeFire 动画（需要 `MapClass::GetRandomCoordsNear`）；原版两个键都没有设置 | `0x4250C9`, `0x42511B`, `0x42513F` | [ares-anim-particles.md](ares-anim-particles.md) |
 | 在原版数据上休眠：Doggie、`DeathAnims=` 的所有者、Mission_Guard 的超级武器门、ICBM 箱的 Ares 核弹类型、Phobos 之外的子弹伤害动画 MakeInfantryOwner | `0x51F628`, `0x518CB3`, `0x51ABD7`, `0x5200C1`, `0x51849A`, `0x449716`, `0x6CEEB0`, `0x469C4E` | [ares-building-house-hooks.md](ares-building-house-hooks.md) |
 | 超级武器资金：用 `Money.Amount` 激活充能消耗 | 无 | [ares-superweapon-money.md](ares-superweapon-money.md) |
-| AttachEffect：`TemporalHidesAnim` 与空中半程收集 | 无 | [ares-attach-effect.md](ares-attach-effect.md) |
 | 国家电厂：没有候选的阵营在原生下是致命错误（`0x1001DEF6`）；VERA 不做拼接 | 无 | [ares-country-powerplants.md](ares-country-powerplants.md) |
 | 与 Phobos 同用时：Phobos 的 `SuperWeaponSidebar.*Houses` 保留 0x80 缓冲区 | `0x4750EC`, `0x475107` | [ares-bugfixes.md](ares-bugfixes.md) |
 

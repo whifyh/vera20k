@@ -338,7 +338,7 @@ pub(super) fn ares_launch(
         range,
         cell,
     ) {
-        let Some(entity) = sim.substrate.entities.get(id) else {
+        let Some((entity, status)) = sim.substrate.entities.get_with_status(id) else {
             continue;
         };
         if entity.category() != EntityCategory::Infantry
@@ -351,6 +351,7 @@ pub(super) fn ares_launch(
             || !super::protect::techno_affected(
                 sim.map.resolved_terrain.as_ref(),
                 entity,
+                status.on_bridge(),
                 targeting.affects_target(),
             )
         {

@@ -101,9 +101,20 @@ impl App {
             false,
             app.mod_switch.as_ref(),
             None,
+            None,
+            None,
+            None,
         )?;
         match step.finish_synchronously()? {
-            InitializationStep::Ready(state, _events) => app.state = Some(*state),
+            InitializationStep::Ready(state, _events) => {
+                app.canonical_dummy_guard = Some(
+                    state
+                        .process_assets
+                        .shared_cell_dummy
+                        .guard_canonical_writes(),
+                );
+                app.state = Some(*state);
+            }
             InitializationStep::Pending(_) => {
                 bail!("headless initialization stayed pending");
             }

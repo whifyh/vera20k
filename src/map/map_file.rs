@@ -180,7 +180,7 @@ impl MapHeader {
 
     /// Bounded cell-grid capacity shared by admission and materialization.
     /// Keep signed-bit-pattern and oversized INI values out of allocation loops.
-    pub(crate) fn fits_cell_grid(&self) -> bool {
+    pub fn fits_cell_grid(&self) -> bool {
         self.width != 0
             && self.height != 0
             && self
@@ -235,9 +235,9 @@ pub struct MapCell {
 /// to MapClass's shared dummy instead.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct IsoMapPackLookup {
-    pub(crate) raw_x: i16,
-    pub(crate) raw_y: i16,
-    pub(crate) canonical: Option<(u16, u16)>,
+    pub raw_x: i16,
+    pub raw_y: i16,
+    pub canonical: Option<(u16, u16)>,
 }
 
 #[derive(Debug)]
@@ -249,21 +249,18 @@ struct ParsedIsoMapPack {
 /// The only capability accepted by the authored pack finalizer. Production
 /// code can obtain it only by moving the one slot out of `MapFile`.
 #[derive(Debug)]
-pub(crate) struct AuthoredOverlayPackReceipt {
+pub struct AuthoredOverlayPackReceipt {
     identity: OverlayIdentityPack,
     data: OverlayDataPack,
 }
 
 impl AuthoredOverlayPackReceipt {
-    pub(crate) fn into_parts(self) -> (OverlayIdentityPack, OverlayDataPack) {
+    pub fn into_parts(self) -> (OverlayIdentityPack, OverlayDataPack) {
         (self.identity, self.data)
     }
 
     #[cfg(any(test, feature = "test-support"))]
-    pub(crate) fn from_parts_for_test(
-        identity: OverlayIdentityPack,
-        data: OverlayDataPack,
-    ) -> Self {
+    pub fn from_parts_for_test(identity: OverlayIdentityPack, data: OverlayDataPack) -> Self {
         Self { identity, data }
     }
 }
@@ -358,7 +355,7 @@ impl MapFile {
     /// fallback before the four view bookmarks and object-section consumers.
     /// Run at authored materialization, after early start-slot admission;
     /// metadata parsing and live random-map generation do not run this pass.
-    pub(crate) fn initialize_authored_home_waypoint(&mut self) {
+    pub fn initialize_authored_home_waypoint(&mut self) {
         let home = self.basic.home_cell.unwrap_or(699);
         let Some(index) = waypoints::waypoint_slot(home) else {
             // Native SetWaypoint68BF50 would write outside the Scenario.
@@ -435,11 +432,12 @@ impl MapFile {
         let iso_map_pack = parse_iso_map_pack(&ini, header.cell_grid())?;
         let entities: Vec<MapEntity> =
             entities::parse_map_entities(&ini, basic.new_ini_format.unwrap_or(0));
+        let wide_overlay_pack = basic.new_ini_format.unwrap_or(0) >= 5;
         let overlay::ParsedOverlayPacks {
             identity: overlay_identity,
             entries: overlays,
             data: overlay_data,
-        } = overlay::parse_overlay_packs(&ini, header.cell_grid());
+        } = overlay::parse_overlay_packs(&ini, header.cell_grid(), wide_overlay_pack);
         let terrain_objects: Vec<TerrainObject> =
             overlay::parse_terrain_objects(&ini, basic.new_ini_format.unwrap_or(0));
         let smudges: Vec<MapSmudgeEntry> = parse_map_smudges(&ini);
@@ -489,7 +487,7 @@ impl MapFile {
         Ok(())
     }
 
-    pub(crate) fn take_authored_overlay_packs(
+    pub fn take_authored_overlay_packs(
         &mut self,
     ) -> Result<AuthoredOverlayPackReceipt, OverlayPacksAlreadyConsumed> {
         self.authored_overlay_packs.take()
@@ -1011,5 +1009,51 @@ mod tests {
         let ini: IniFile = IniFile::from_str(text);
         let result = parse_header(&ini);
         assert!(result.is_err());
+    }
+
+    /// `[Basic] NewINIFormat` alone picks the `[OverlayPack]` width: the same
+    /// section is a word per cell at 5 (Phobos' word pack) and a byte per cell
+    /// below that, so the bytes land on different cells.
+    #[test]
+    fn new_ini_format_picks_the_overlay_pack_width() {
+        let side = 512usize;
+        let mut words = vec![0u8; side * side * 2];
+        for cell in 0..side * side {
+            words[cell * 2..cell * 2 + 2].copy_from_slice(&0xFFFFu16.to_le_bytes());
+        }
+        let word_cell = side + 3;
+        words[word_cell * 2..word_cell * 2 + 2].copy_from_slice(&0x0123u16.to_le_bytes());
+        let identity =
+            crate::util::base64::base64_encode(&crate::util::lcw::compress_chunks(&words, 8191));
+        let data = crate::util::base64::base64_encode(&crate::util::lcw::compress_chunks(
+            &vec![0u8; side * side],
+            8191,
+        ));
+        let text = |new_ini_format: u32| {
+            format!(
+                "[Basic]\nNewINIFormat={new_ini_format}\n\
+                 [Map]\nTheater=TEMPERATE\nSize=0,0,2,1\nLocalSize=0,0,2,1\n\
+                 [IsoMapPack5]\n1=DwALABwBAAIA/////wAAABEAAA==\n\
+                 [OverlayPack]\n1={identity}\n[OverlayDataPack]\n1={data}\n"
+            )
+        };
+
+        let wide = MapFile::from_bytes(text(5).as_bytes()).unwrap();
+        let wide_placed: Vec<_> = wide
+            .overlays
+            .iter()
+            .map(|overlay| (overlay.rx, overlay.ry, overlay.overlay_id))
+            .collect();
+        assert_eq!(wide_placed, [(3, 1, 0x0123)]);
+
+        // Byte 1030 of the same payload is cell (6, 2) of a 512-wide byte
+        // plane: the low byte first, then the high byte worth id 1.
+        let narrow = MapFile::from_bytes(text(4).as_bytes()).unwrap();
+        let narrow_placed: Vec<_> = narrow
+            .overlays
+            .iter()
+            .map(|overlay| (overlay.rx, overlay.ry, overlay.overlay_id))
+            .collect();
+        assert_eq!(narrow_placed, [(6, 2, 0x23), (7, 2, 0x01)]);
     }
 }

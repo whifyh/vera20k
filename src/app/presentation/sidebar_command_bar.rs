@@ -5,35 +5,37 @@
 //! (`presentation::sidebar_surface`); its gadgets take it in frame pixels.
 
 use super::*;
-use crate::app::frontend::state::FrontendState;
-use crate::app::match_runtime::state::MatchState;
+use crate::app::PlatformState;
 use crate::app::persistence::options_profile::RetailOptionsProfile;
 use crate::app::presentation::picture_hud::{ChromePieces, covering};
+use crate::app::presentation::world::PresentationMatch;
 use crate::app::renderer_state::RendererState;
-use crate::app::state::PlatformState;
-use crate::ui::sidebar::command_bar::{CommandBarLayout, spacer_pieces};
+use crate::ui::game_screen::GameScreen;
+use crate::ui::sidebar::command_bar::{
+    BAR_BUTTONS, COMMAND_NAMES, CommandBarLayout, spacer_pieces,
+};
 
-pub(crate) fn layout_and_slots(
+pub fn layout_and_slots(
     platform: &PlatformState,
     renderer: &RendererState,
-    frontend: &FrontendState,
-    match_state: &MatchState,
+    screen: &GameScreen,
+    match_state: PresentationMatch<'_>,
     rules: Option<&crate::rules::ruleset::RuleSet>,
     settings: &RetailOptionsProfile,
 ) -> Option<(CommandBarLayout, Vec<Option<usize>>)> {
     let art = &current_sidebar_chrome(match_state, rules)?.command_bar;
     let layout = layout_on_frame(
         art,
-        crate::app::state::sidebar_frame(
+        crate::app::presentation::sidebar_surface::sidebar_frame(
             platform,
             settings,
             renderer,
-            &frontend.screen,
-            &match_state.match_presentation.sidebar_layout_spec,
+            screen,
+            match_state.match_presentation.sidebar_layout_spec(),
         ),
         match_state
             .match_presentation
-            .sidebar_gadget_state
+            .sidebar().gadgets()
             .command_bar_closed,
     )?;
     let multiplayer = !match_state.session_mode().is_single_player();
@@ -130,7 +132,7 @@ pub(crate) fn draw(
     }
     picture(blit(art.right_cap, layout.right_cap.x, layout.right_cap.y));
     for (slot, command) in slots.iter().copied().enumerate() {
-        let Some(command) = command.filter(|&command| command < 11) else {
+        let Some(command) = command.filter(|&command| command < COMMAND_NAMES.len()) else {
             continue;
         };
         let piece = layout.slot(slot).and_then(|rect| {
@@ -140,7 +142,10 @@ pub(crate) fn draw(
         pieces.button(command, piece);
     }
     let thumb = art.left_cap[usize::from(gadgets.command_thumb_pressed)];
-    pieces.button(11, blit(thumb, layout.left_cap.x, layout.left_cap.y));
+    pieces.button(
+        COMMAND_NAMES.len(),
+        blit(thumb, layout.left_cap.x, layout.left_cap.y),
+    );
 }
 
 /// The bar's nodes in the order [`draw`] draws them, and how many: its
@@ -149,17 +154,22 @@ pub(crate) fn draw(
 pub(crate) fn paint_order(
     nodes: &crate::app::input::chrome_input::ChromePaintNodes,
     slots: &[Option<usize>],
-) -> ([vera20k_gui::NodeId; 13], usize) {
-    let mut order = [nodes.bar_parts[0]; 13];
+) -> ([vera20k_gui::NodeId; BAR_BUTTONS + 1], usize) {
+    let mut order = [nodes.bar_parts[0]; BAR_BUTTONS + 1];
     let mut drawn = 1;
     // `read_button_list` keeps one slot per command.
-    for command in slots.iter().flatten().copied().filter(|&command| command < 11) {
-        if drawn < 12 {
+    for command in slots
+        .iter()
+        .flatten()
+        .copied()
+        .filter(|&command| command < COMMAND_NAMES.len())
+    {
+        if drawn < BAR_BUTTONS {
             order[drawn] = nodes.bar_buttons[command];
             drawn += 1;
         }
     }
-    order[drawn] = nodes.bar_buttons[11];
+    order[drawn] = nodes.bar_buttons[COMMAND_NAMES.len()];
     (order, drawn + 1)
 }
 
@@ -219,7 +229,7 @@ mod tests {
             left_cap: [Some(piece(28.0)); 3],
             right_cap: Some(piece(28.0)),
             background: Some(piece(52.0)),
-            buttons: [[None; 2]; 11],
+            buttons: [[None; 2]; COMMAND_NAMES.len()],
             slots: [Vec::new(), Vec::new()],
         }
     }

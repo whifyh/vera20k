@@ -16,7 +16,6 @@
 //! copied as -1 and the game uses its absolute value, so an Armory without an
 //! explicit Ammo promotes exactly one soldier. `Ammo=0` promotes none.
 
-use crate::rules::ruleset::RuleSet;
 use crate::sim::entity_store::EntityStore;
 use crate::sim::game_entity::GameEntity;
 use crate::sim::mission::MissionType;
@@ -61,16 +60,16 @@ pub(super) fn mission_repair(
     entities: &mut EntityStore,
     call_follow_ups: &mut CallFollowUps,
     binary_frame: u32,
-    rules: &RuleSet,
     armory: u64,
+    repair_rate: f64,
 ) -> i32 {
     let now = binary_frame;
-    let Some(building) = entities.get_mut(armory) else {
+    let Some((building, mission)) = entities.get_mut_with_mission(armory) else {
         return 1;
     };
-    let state = building.mission.handler_state();
+    let state = mission.handler_state();
     if state == 0 {
-        building.mission.set_handler_state(2);
+        mission.set_handler_state(2);
         building.mission_leaf.set_building_ready_latch(0);
         building
             .mission_leaf
@@ -85,9 +84,7 @@ pub(super) fn mission_repair(
         .mission_leaf
         .advance_building_repair_progress(now as i32);
     let threshold = X87::mul(
-        X87::load_f64(NativeF64Bits::from_bits(
-            rules.general.infantry_repair_rate.to_bits(),
-        )),
+        X87::load_f64(NativeF64Bits::from_bits(repair_rate.to_bits())),
         X87::load_i32(900),
     );
     if X87::compare(threshold, X87::load_i32(progress)) == Ordering::Greater {

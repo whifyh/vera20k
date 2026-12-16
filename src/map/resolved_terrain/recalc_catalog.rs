@@ -11,7 +11,7 @@ use crate::map::tile_variant_selector::TileVariantSelector;
 use crate::util::lookup_hash::LookupMap;
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
-pub(crate) enum BridgeRecalcCatalogError {
+pub enum BridgeRecalcCatalogError {
     #[error("bridge Recalc has no resident metadata for registered tile {tile}")]
     Uncached { tile: i32 },
     #[error("bridge Recalc tile {tile} is unavailable: {reason}")]
@@ -125,7 +125,7 @@ fn read_resident_tmp(
 }
 
 #[derive(Debug, Clone)]
-pub(crate) struct BridgeRecalcCatalog {
+pub struct BridgeRecalcCatalog {
     // Lookup-only by tile: the tactical draw reads `files` for every visible
     // cell, where the standard SipHash dominated the terrain instance build.
     heads: LookupMap<u16, ResidentTmp>,
@@ -295,7 +295,7 @@ impl BridgeRecalcCatalog {
         catalog
     }
 
-    pub(super) fn for_tiles(
+    pub fn for_tiles(
         theater: &TheaterData,
         assets: &crate::assets::asset_manager::AssetManager,
         rules: &TerrainRules,
@@ -422,7 +422,7 @@ impl BridgeRecalcCatalog {
     /// Mouse Load5BE657 calls546DA0 after Cell bodies are restored. The pass
     /// only selects resident files; it never calls Fill or RecalcAttributes.
     /// Native executed controls: bridge_recalc_presentation.json/load_selector_cases.
-    pub(super) fn select_loaded_variant(
+    pub fn select_loaded_variant(
         &self,
         cell: &ResolvedTerrainCell,
         clear_tile: u16,
@@ -499,6 +499,24 @@ struct BridgePresentation {
 }
 
 impl ResolvedTerrainGrid {
+    /// Resolve artwork and elevation together from the current cell. If the
+    /// current family cannot select a variant, keep the cell's saved one.
+    pub fn tactical_draw_tile(&self, rx: u16, ry: u16) -> Option<(TileKey, u8)> {
+        let cell = self.cell(rx, ry)?;
+        let (tile_id, sub_tile) = self.presentation_tile(cell);
+        let variant = self.tactical_variant_for(cell).unwrap_or(cell.variant);
+        let key = TileKey {
+            tile_id,
+            sub_tile,
+            variant,
+        };
+        Some((key, cell.level))
+    }
+
+    pub fn tactical_draw_variant(&self, rx: u16, ry: u16) -> Option<u8> {
+        self.tactical_variant_for(self.cell(rx, ry)?)
+    }
+
     /// Cell480389..4803FA selects the CURRENT TMP's file count/damaged gate
     /// before calling the shared4814F0 coordinate selector. LAT47CA80 may have
     /// replaced the type since `cell.variant` was cached during authored Fill.
@@ -506,12 +524,11 @@ impl ResolvedTerrainGrid {
     /// process table and never initializes it or consumes Main RNG.
     /// Native caller/file controls: bridge_recalc_presentation.json and
     /// tmp_clear_render.json; raw instructions480389..480499.
-    pub fn tactical_draw_variant(&self, rx: u16, ry: u16) -> Option<u8> {
-        let cell = self.cell(rx, ry)?;
+    fn tactical_variant_for(&self, cell: &ResolvedTerrainCell) -> Option<u8> {
         if self.tile_registry_len.is_none() {
             // Explicit from_cells/synthetic authority has no physical registry.
             return Some(if cell.has_damaged_data {
-                u8::from(self.pavement_damaged_at(rx, ry))
+                u8::from(cell.pavement_damaged())
             } else {
                 cell.variant
             });
@@ -526,7 +543,7 @@ impl ResolvedTerrainGrid {
         }
         let source = pristine.tactical(cell.final_sub_tile);
         if !fallback && source.has_damaged_data {
-            return Some(u8::from(self.pavement_damaged_at(rx, ry)));
+            return Some(u8::from(cell.pavement_damaged()));
         }
         catalog.selector.select_initialized_variant(
             (i32::from(cell.rx), i32::from(cell.ry)),
@@ -537,6 +554,7 @@ impl ResolvedTerrainGrid {
             // Retail load's original Fill/registered-file selection initializes
             // this shared table before drawing. Preserve explicit cold/synthetic
             // fixtures instead of introducing a render-thread RNG mutation.
+            let (rx, ry) = (cell.rx, cell.ry);
             log::error!("tactical TMP selector is cold at ({rx},{ry}) tile {tile}; retaining cached variant");
             Some(cell.variant)
         })
@@ -545,7 +563,7 @@ impl ResolvedTerrainGrid {
     /// Unit73F12E..73F1D9 reads the CURRENT registered type's pristine
     /// dimensions, even when that type is not admitted by the runtime Recalc
     /// effect adapter. Registration546B46/546B50 stores the header low bytes.
-    pub(crate) fn current_tile_dimensions(&self, tile: i32) -> Result<(u8, u8), String> {
+    pub fn current_tile_dimensions(&self, tile: i32) -> Result<(u8, u8), String> {
         let catalog = self
             .bridge_recalc_catalog
             .as_ref()
@@ -563,10 +581,7 @@ impl ResolvedTerrainGrid {
 
     /// Original544CE0/465CC0. A missing name is a null ToTile pointer, not an
     /// invalid tile index; the input itself is never truncated to24 bytes.
-    pub(crate) fn resolve_registered_tile_name(
-        &self,
-        name: &str,
-    ) -> Result<Option<u16>, &'static str> {
+    pub fn resolve_registered_tile_name(&self, name: &str) -> Result<Option<u16>, &'static str> {
         let catalog = self
             .bridge_recalc_catalog
             .as_ref()
@@ -580,7 +595,7 @@ impl ResolvedTerrainGrid {
 
     ///47C76B tests Morphable only for a valid CURRENT tile index. Unlike the
     ///smudge receiver, invalid indices bypass this gate rather than using tile0.
-    pub(crate) fn tile_allows_morph_placement(&self, tile: i32) -> Result<bool, &'static str> {
+    pub fn tile_allows_morph_placement(&self, tile: i32) -> Result<bool, &'static str> {
         let catalog = self
             .bridge_recalc_catalog
             .as_ref()
@@ -594,7 +609,7 @@ impl ResolvedTerrainGrid {
     /// The native56EB80 raw +38 store, admitted before changing live state.
     /// This live bridge adapter accepts the stock valid middle entries. The
     /// shared scalar Recalc still models native invalid/sparse branches.
-    pub(crate) fn write_resident_bridge_tile(
+    pub fn write_resident_bridge_tile(
         &mut self,
         index: usize,
         tile: i32,
@@ -620,8 +635,8 @@ impl ResolvedTerrainGrid {
         }
         match overlay.identity() {
             NO_OVERLAY_IDENTITY => {}
-            identity @ 0..=254 => {
-                let overlay_id = identity as u8;
+            identity @ 0..=65534 => {
+                let overlay_id = identity as crate::rules::overlay_types::OverlayId;
                 if overlay_types.flags(overlay_id).is_none() {
                     return Err(LoadCellRecalcError::MissingOverlayType { overlay_id });
                 }
@@ -637,7 +652,7 @@ impl ResolvedTerrainGrid {
     /// Radar reads the selected file's raw table; tactical draw wraps its
     /// subtile by the selected dimensions. Neither changes pristine gameplay
     /// attributes. A sentinel uses ClearTile while radar retains raw Cell+11A.
-    pub(crate) fn refresh_resident_bridge_presentation(
+    pub fn refresh_resident_bridge_presentation(
         &mut self,
         index: usize,
         raw_main_draw: &mut dyn FnMut() -> u32,
@@ -740,7 +755,7 @@ impl ResolvedTerrainGrid {
     /// Resident scalar47D2B0 adapter for the admitted stock bridge source set.
     /// Caller retains ownership of ordered overlay/radar/navigation publication.
     /// The grid is never moved out of its Simulation owner for a callback.
-    pub(crate) fn recalc_resident_bridge_cell(
+    pub fn recalc_resident_bridge_cell(
         &mut self,
         index: usize,
         overlay: FinalizedOverlayCell,
@@ -771,6 +786,238 @@ impl ResolvedTerrainGrid {
             level_override,
             &mut RejectUnadmittedEffects,
         )
+    }
+
+    /// Pure read-only fixed-point check matching [`Self::recalc_resident_bridge_cell`]
+    /// with `level_override = -1`. Returns `true` when `recalc_resident_bridge_cell`
+    /// would leave the cell, overlay, and `shared_cell_dummy` completely unchanged
+    /// (including when no resident bridge catalog is loaded).
+    ///
+    /// Memoizes the exact pure result per `(cell, overlay)` in a lock-free
+    /// atomic table keyed by terrain writes, mutation epoch, tube count,
+    /// catalog identity, playfield bounds, and overlay recalc flags, so every
+    /// call returns the identical result across continuous runs, clones,
+    /// save/load restores, and thread counts.
+    #[inline]
+    pub fn recalc_resident_bridge_cell_is_noop(
+        &self,
+        index: usize,
+        overlay: FinalizedOverlayCell,
+        overlay_types: &OverlayTypeRegistry,
+        current_bounds: Option<PlayfieldBounds>,
+    ) -> bool {
+        let Some(catalog) = self.bridge_recalc_catalog.as_ref() else {
+            return true;
+        };
+        let Some(cell) = self.cells.get(index) else {
+            return true;
+        };
+        let identity = overlay.identity();
+        let (overlay_slot, overlay_id) = match identity {
+            crate::map::authored_overlay::NO_OVERLAY_IDENTITY => (0u32, None),
+            id @ 0..=65534 => (
+                id as u32 + 1,
+                Some(id as crate::rules::overlay_types::OverlayId),
+            ),
+            _ => return false,
+        };
+        let stamp = RecalcNoopStamp {
+            cells_writes: self.cells.writes(),
+            mutation_epoch: self.mutation_epoch,
+            tube_facts_len: self.tube_facts.len(),
+            bounds: current_bounds,
+        };
+        let table = self
+            .cells
+            .recalc_noop_memo()
+            .get_or_init(stamp, catalog, overlay_types, self.cells.len());
+        let use_cache = table.stamp == stamp
+            && table.catalog.as_ptr() == Arc::as_ptr(catalog)
+            && index < table.entries.len()
+            && match overlay_id {
+                None => true,
+                Some(id) => match overlay_types.flags(id) {
+                    Some(flags) => {
+                        table.overlay_sigs.get(usize::from(id))
+                            == Some(&OverlayRecalcSig::from_flags(flags))
+                    }
+                    None => return false,
+                },
+            };
+        if use_cache {
+            let packed = overlay_slot | (u32::from(overlay.state()) << 16);
+            let expected = NOOP_ENTRY_VALID | packed;
+            let entry = table.entries[index].load(std::sync::atomic::Ordering::Relaxed);
+            if (entry & NOOP_ENTRY_KEY_MASK) == expected {
+                let cached = (entry & NOOP_ENTRY_IS_NOOP) != 0;
+                debug_assert_eq!(
+                    cached,
+                    self.recalc_resident_bridge_cell_is_noop_uncached(
+                        catalog,
+                        cell,
+                        index,
+                        overlay,
+                        overlay_types,
+                        current_bounds,
+                    ),
+                    "cached recalc_resident_bridge_cell_is_noop diverged at index {index}"
+                );
+                return cached;
+            }
+            let is_noop = self.recalc_resident_bridge_cell_is_noop_uncached(
+                catalog,
+                cell,
+                index,
+                overlay,
+                overlay_types,
+                current_bounds,
+            );
+            table.entries[index].store(
+                expected | (u32::from(is_noop) << 30),
+                std::sync::atomic::Ordering::Relaxed,
+            );
+            return is_noop;
+        }
+        self.recalc_resident_bridge_cell_is_noop_uncached(
+            catalog,
+            cell,
+            index,
+            overlay,
+            overlay_types,
+            current_bounds,
+        )
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn recalc_resident_bridge_cell_is_noop_uncached(
+        &self,
+        catalog: &BridgeRecalcCatalog,
+        cell: &ResolvedTerrainCell,
+        index: usize,
+        overlay: FinalizedOverlayCell,
+        overlay_types: &OverlayTypeRegistry,
+        current_bounds: Option<PlayfieldBounds>,
+    ) -> bool {
+        if catalog
+            .metadata(cell.final_tile_index, cell.final_sub_tile)
+            .is_err()
+        {
+            return false;
+        }
+        let mut state =
+            LoadCellRecalcState::for_resident_bridge(catalog, overlay_types, current_bounds);
+        self.recalc_resident_cell_is_noop(&mut state, index, overlay)
+    }
+}
+
+const NOOP_ENTRY_VALID: u32 = 1 << 31;
+const NOOP_ENTRY_IS_NOOP: u32 = 1 << 30;
+const NOOP_ENTRY_KEY_MASK: u32 = NOOP_ENTRY_VALID | 0x00FF_FFFF;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct RecalcNoopStamp {
+    cells_writes: u64,
+    mutation_epoch: u64,
+    tube_facts_len: usize,
+    bounds: Option<PlayfieldBounds>,
+}
+
+/// Exact recalc-relevant fields of one [`OverlayTypeFlags`] entry, used to
+/// verify registry agreement for non-empty overlays without relying on pointer
+/// identity.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct OverlayRecalcSig {
+    land: LandType,
+    land_speed_costs: Option<SpeedCostProfile>,
+    bits: u8,
+}
+
+impl OverlayRecalcSig {
+    #[inline]
+    fn from_flags(flags: &crate::rules::overlay_types::OverlayTypeFlags) -> Self {
+        let bits = u8::from(flags.tiberium)
+            | (u8::from(flags.wall) << 1)
+            | (u8::from(flags.crushable) << 2)
+            | (u8::from(flags.is_rubble) << 3)
+            | (u8::from(flags.is_a_rock) << 4)
+            | (u8::from(flags.land_wheel_speed_zero) << 5)
+            | (u8::from(flags.no_use_tile_land_type) << 6)
+            | (u8::from(flags.land_ground_blocked) << 7);
+        Self {
+            land: flags.land,
+            land_speed_costs: flags.land_speed_costs,
+            bits,
+        }
+    }
+}
+
+#[derive(Debug)]
+pub(super) struct RecalcNoopTable {
+    stamp: RecalcNoopStamp,
+    catalog: std::sync::Weak<BridgeRecalcCatalog>,
+    overlay_sigs: Vec<OverlayRecalcSig>,
+    entries: Box<[std::sync::atomic::AtomicU32]>,
+}
+
+impl RecalcNoopTable {
+    #[cold]
+    #[inline(never)]
+    fn new(
+        stamp: RecalcNoopStamp,
+        catalog: &Arc<BridgeRecalcCatalog>,
+        overlay_types: &OverlayTypeRegistry,
+        cells_len: usize,
+    ) -> Self {
+        let mut overlay_sigs = Vec::with_capacity(overlay_types.len());
+        for id in 0..overlay_types.len() {
+            if let Ok(overlay_id) = crate::rules::overlay_types::OverlayId::try_from(id)
+                && let Some(flags) = overlay_types.flags(overlay_id)
+            {
+                overlay_sigs.push(OverlayRecalcSig::from_flags(flags));
+            } else {
+                break;
+            }
+        }
+        let entries = (0..cells_len)
+            .map(|_| std::sync::atomic::AtomicU32::new(0))
+            .collect::<Vec<_>>()
+            .into_boxed_slice();
+        Self {
+            stamp,
+            catalog: Arc::downgrade(catalog),
+            overlay_sigs,
+            entries,
+        }
+    }
+}
+
+/// Lock-free transient memo of `recalc_resident_bridge_cell_is_noop` results.
+#[derive(Debug, Default)]
+pub(super) struct RecalcNoopMemo(std::sync::OnceLock<RecalcNoopTable>);
+
+impl Clone for RecalcNoopMemo {
+    fn clone(&self) -> Self {
+        Self::default()
+    }
+}
+
+impl RecalcNoopMemo {
+    #[inline]
+    pub(super) fn clear(&mut self) {
+        let _ = self.0.take();
+    }
+
+    #[inline]
+    fn get_or_init(
+        &self,
+        stamp: RecalcNoopStamp,
+        catalog: &Arc<BridgeRecalcCatalog>,
+        overlay_types: &OverlayTypeRegistry,
+        cells_len: usize,
+    ) -> &RecalcNoopTable {
+        self.0
+            .get_or_init(|| RecalcNoopTable::new(stamp, catalog, overlay_types, cells_len))
     }
 }
 

@@ -34,15 +34,34 @@
 //!   type (`production::category_for_object`);
 //! - `TakeProduct` is the mobile PLACE (`Command::PlaceProducedMobile`,
 //!   House Place_Production `0x004FB0E0`) of the factory kind's category:
-//!   Infantry, Vehicle, Naval or Aircraft (kinds 2..5 of `FACTORY_KINDS`).
+//!   Infantry, Vehicle, Naval or Aircraft (kinds 2..5 of `FACTORY_KINDS`);
+//! - `PlanWaypoint`, `PlanConnect` and `PlanCommit` are the house's player's
+//!   Planning Mode input, executed by the PlanMgr receiver
+//!   (`sim::world::planning`) as the player's records are. A waypoint is,
+//!   for each unit, the MEGAMISSION the click of the command in `value`
+//!   would send, with planning flag 1 and the target as NavComAux (append
+//!   `0x00638120`); a connect is the click on a planned waypoint (`0x2A`,
+//!   `0x00639740`/`0x00639800`), which on the unit's own path closes the
+//!   loop there, checked and widened as the click is when it executes
+//!   (`Simulation::house_connect_group`); a commit is leaving Planning Mode (`0x2B`, `0x00636CE0`),
+//!   which starts the house's paths. Execute_DoList runs the paths' own
+//!   dispatches for the computer house too, while modules run
+//!   (`DoListHost::admits_ineligible`). The records carry the house's own
+//!   command source (`house_planning_source`): under custom control grants
+//!   the three commands answer `Unsupported`. `client_send_order` answers
+//!   `Unsupported` for them: the player plans in Planning Mode.
 //!
 //! Results (RFC 6i "Order results"), for player commands and module orders
-//! alike, raised after the receiver ran ([`Simulation::raise_module_command_outcome`]):
+//! alike, raised after the receiver ran (vera20k-sim's
+//! `raise_module_command_outcome`):
 //! - `Commanded` on each actor of an applied command: `value` the command's
 //!   appendix 8.3 number, `other` and `cell` its target, `value2` a serial
 //!   the commands of one module order share, and the consecutive commands
 //!   of one house with the same number and target (a player's click) share
-//!   ([`CommandSerial`]);
+//!   (vera20k-sim's `CommandSerial`), and `id` the issuer (`CommandIssuer`:
+//!   0 `Player` for player-stream commands, 2 `SimModule` for house orders;
+//!   the local client tags its own `client_send_order` arrivals as 1
+//!   `ClientModule` on `SimEvent` delivery);
 //! - `OrderRefused` (global) for a refused command: once per actor, or
 //!   once with subject 0 and `id` the type (TechnoType, or superweapon
 //!   index) for a house-wide one; `house` the issuing house, `value` the
@@ -64,23 +83,33 @@
 //!   producers still raises `Commanded` on every producer named.
 //! - A player's `SuspendProduction`, `TakeProduct` and `SellWallAtCell`
 //!   refusals carry `id` −1, as their records name no type.
-//! - A player's MEGAMISSION record that carries NavComAux (a Planning Mode
-//!   waypoint) stays a raw record until the receiver and raises neither
-//!   event, nor do Planning Mode records, Ares' paid two-stage superweapon
-//!   commands and commands without an 8.3 number.
+//! - Planning Mode's waypoint, connect and commit records, the player's
+//!   included, read as `PlanWaypoint`, `PlanConnect` and `PlanCommit`. The
+//!   records a committed path dispatches at its waypoints (planning flag
+//!   2) and node deletes raise neither event, nor do a player's other
+//!   MEGAMISSION records that carry NavComAux, Ares' paid two-stage
+//!   superweapon commands and commands without an 8.3 number. The PlanMgr receiver names no reason: a refused waypoint (a
+//!   path at 16 waypoints, past its loop or a terminal waypoint) or connect
+//!   reads `Other`. A shared-path `PlanWaypoint` appends to all members
+//!   sharing that tail node whenever any member's append passes
+//!   `CommandAllowed`.
 //! - The orders and unit entries per module per frame are provisional
 //!   (open question 7).
 
-use serde::{Deserialize, Serialize};
+use super::client_outbox::SimExtClientOutbox;
+use super::ext_slots_mut;
+use super::triggers::SimExtTriggers;
 use vera20k_wasm_ext::triggers::{EVENT_COMMANDED, EVENT_ORDER_REFUSED};
-use vera20k_wasm_ext::{Invalid, NAME_SUPER_WEAPON, NAME_TECHNO_TYPE, Order, Status};
+use vera20k_wasm_ext::{
+    Invalid, NAME_SUPER_WEAPON, NAME_TECHNO_TYPE, Order, Status, command_issuer,
+};
 
-use super::{Host, ModuleEvent, Reader, Ref, decode_ref};
-use crate::map::resolved_terrain::ResolvedTerrainGrid;
+use super::{Host, ModuleEvent, ModuleSource, Reader, Ref, decode_ref};
 use crate::rules::ruleset::RuleSet;
-use crate::sim::cell_rect::PlayfieldBounds;
 use crate::sim::combat::TargetKind;
-use crate::sim::command::{Command, CommandEnvelope, CommandRefusal};
+use crate::sim::command::{
+    Command, CommandEnvelope, CommandRefusal, CommandSender, MegaMissionTarget,
+};
 use crate::sim::entity_store::EntityStore;
 use crate::sim::ext_modules::ExtModules;
 use crate::sim::houses::Houses;
@@ -90,63 +119,12 @@ use crate::sim::mission::MissionType;
 use crate::sim::production::{ProductionCategory, category_for_object};
 use crate::sim::scenario_session::ScenarioSession;
 use crate::sim::world::entity_object_type;
-use crate::sim::world::house_record_command;
-use crate::sim::world::{FrameEffects, Simulation};
+use crate::sim::world::{
+    FrameEffects, HousePlanningEdit, Simulation, encode_house_planning_record,
+    house_planning_source,
+};
 
-/// Orders one module may issue per frame (RFC 15.4).
-pub const MAX_ORDERS_PER_FRAME: usize = 256;
-/// Unit entries one module's orders may carry per frame.
-pub const MAX_UNITS_PER_FRAME: usize = 4096;
-
-/// An order waiting for the command step (RFC 6g "Timing").
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub(super) struct PendingOrder {
-    /// The house array index.
-    house: usize,
-    /// The frame it was issued in; it executes in the next command step.
-    frame: u32,
-    command: OrderCommand,
-    units: Vec<u64>,
-}
-
-/// An order's command with its checked target and value. New variants are
-/// appended: the queue travels in saves.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
-enum OrderCommand {
-    Move(u16, u16),
-    MoveToObject(u64),
-    Stop,
-    Attack(u64),
-    AttackMove(u16, u16),
-    Guard(Option<u64>),
-    DeployMcv,
-    UndeployBuilding,
-    SetRally(u16, u16),
-    /// A TechnoType, by registry ID.
-    QueueProduction(u32),
-    CancelProductionByType(u32),
-    PlaceReadyBuilding(u32, u16, u16),
-    SellBuilding,
-    ToggleRepair,
-    UnloadPassengers,
-    CaptureBuilding(u64),
-    PlantC4(u64),
-    /// A superweapon type, by `[SuperWeaponTypes]` index.
-    LaunchSuperWeapon(u32, u16, u16),
-    ToggleInfantryDeploy,
-    ForceAttackCell(u16, u16),
-    SellWallAtCell(u16, u16),
-    Scatter,
-    TogglePrimaryFactory,
-    /// `Guard` with a cell: guard that area.
-    GuardArea(u16, u16),
-    /// A TechnoType, by registry ID.
-    SuspendProduction(u32),
-    Enter(u64),
-    Harvest(u16, u16),
-    /// A factory kind, an index of `FACTORY_KINDS` (2..5).
-    TakeProduct(u32),
-}
+pub use crate::sim::ext_state::order_types::*;
 
 /// What a command takes in `target` (appendix 8.3 command table).
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -192,9 +170,31 @@ const fn command_spec(kind: i32) -> Option<(TargetKindSpec, ValueSpec, bool)> {
         19 => (T::Cell, V::SuperWeapon, false),
         22 => (T::Cell, V::None, false),
         27 => (T::None, V::FactoryKind, false),
+        // `PlanWaypoint` takes the target of the command in `value`
+        // (`check_order`); `PlanConnect` a cell or an object.
+        PLAN_WAYPOINT | PLAN_CONNECT => (T::Any, V::None, true),
+        PLAN_COMMIT => (T::None, V::None, false),
         // 15 EjectBunker and unknown commands (module residuals).
         _ => return None,
     })
+}
+
+/// `PlanWaypoint`: a Planning Mode waypoint for the units (appendix 8.3).
+const PLAN_WAYPOINT: i32 = 28;
+/// `PlanConnect`: the units' Planning Mode click on a planned waypoint.
+const PLAN_CONNECT: i32 = 29;
+/// `PlanCommit`: the house leaves Planning Mode; its paths start.
+const PLAN_COMMIT: i32 = 30;
+
+/// The commands a `PlanWaypoint` can give at its waypoint: those whose
+/// click in Planning Mode becomes a waypoint (`Simulation::
+/// encode_planning_order_record`) and that name a place for it.
+const WAYPOINT_COMMANDS: [i32; 10] = [0, 1, 3, 4, 5, 17, 18, 21, 25, 26];
+
+/// Whether `kind` edits Planning Mode paths (`PlanWaypoint`,
+/// `PlanConnect`, `PlanCommit`).
+const fn plans(kind: i32) -> bool {
+    matches!(kind, PLAN_WAYPOINT..=PLAN_COMMIT)
 }
 
 impl Host<'_, '_> {
@@ -203,16 +203,35 @@ impl Host<'_, '_> {
         let Some(owner) = self.reader().house(house)? else {
             return Err(Invalid(format!("{house:#x} names no house")));
         };
-        let Some(state) = self.sim.houses.get(&owner) else {
+        let Some(state) = self.sim.houses().get(&owner) else {
             return Err(Invalid(format!("{house:#x} names no house")));
         };
         // RFC 6g "Houses": only a computer house that is not defeated.
-        // `is_human` covers the local player's house; the local house
-        // itself is per-client and never decides lockstep state.
-        if state.is_human() || state.is_defeated() {
+        // `is_human` and `player_control` cover multiplayer and campaign
+        // player houses; the local house itself is per-client and never
+        // decides lockstep state.
+        if state.is_human() || state.player_control() || state.is_defeated() {
+            return Ok(Status::Refused);
+        }
+        // RFC 0001 6j: a bot orders its own house only, and no other
+        // module orders a bot's house.
+        let target = self.sim.houses().index_of(owner);
+        let allowed = match self.source {
+            ModuleSource::Bot(_) => target.is_some() && target == self.seat_house(),
+            _ => !target.is_some_and(|index| self.sim.ext_modules().claims().is_bot_house(index)),
+        };
+        if !allowed {
             return Ok(Status::Refused);
         }
         if command_spec(order.kind).is_none() {
+            return Ok(Status::Unsupported);
+        }
+        // Planning Mode records carry the house's own command source,
+        // which custom control grants (and shared houses without one for
+        // this house) do not give it.
+        if plans(order.kind)
+            && house_planning_source(self.sim.session(), self.sim.houses(), owner).is_none()
+        {
             return Ok(Status::Unsupported);
         }
         let issued = self.orders.iter().filter(|o| o.frame == self.frame_now());
@@ -220,11 +239,14 @@ impl Host<'_, '_> {
         if count >= MAX_ORDERS_PER_FRAME || units + order.units.len() > MAX_UNITS_PER_FRAME {
             return Ok(Status::Refused);
         }
-        let checked = match check_order(&self.sim.session, self.rules, order)? {
+        let checked = match check_order(self.sim.session(), self.rules, order)? {
             Ok(checked) => checked,
             Err(status) => return Ok(status),
         };
-        let Some(index) = self.sim.houses.index_of(owner) else {
+        if !planning_admits(self.sim, self.rules, owner, &checked) {
+            return Ok(Status::Refused);
+        }
+        let Some(index) = self.sim.houses().index_of(owner) else {
             return Ok(Status::Gone);
         };
         self.orders.push(PendingOrder {
@@ -237,7 +259,7 @@ impl Host<'_, '_> {
     }
 
     fn frame_now(&self) -> u32 {
-        self.sim.session.binary_frame()
+        self.sim.session().binary_frame()
     }
 }
 
@@ -279,12 +301,26 @@ impl CheckedOrder {
         self.units.is_empty()
     }
 
+    /// The target object ID when this order targets an object.
+    pub fn target_object(&self) -> Option<u64> {
+        match self.command {
+            OrderCommand::MoveToObject(id)
+            | OrderCommand::Attack(id)
+            | OrderCommand::Guard(Some(id))
+            | OrderCommand::CaptureBuilding(id)
+            | OrderCommand::PlantC4(id)
+            | OrderCommand::Enter(id)
+            | OrderCommand::PlanConnectObject(id) => Some(id),
+            _ => None,
+        }
+    }
+
     /// The player commands the order becomes, as the order's house's player
     /// would send them; `None` where a type the order names is gone.
     pub fn commands(&self, sim: &Simulation, rules: &RuleSet) -> Option<Vec<Command>> {
         order_commands(
-            &sim.substrate.entities,
-            &sim.interner,
+            sim.entities(),
+            sim.interner(),
             rules,
             &self.command,
             &self.units,
@@ -304,6 +340,9 @@ pub(crate) fn check_order(
     let Some((target_spec, value_spec, takes_units)) = command_spec(order.kind) else {
         return Ok(Err(Status::Unsupported));
     };
+    if order.kind == PLAN_WAYPOINT {
+        return check_waypoint(session, rules, order);
+    }
     if takes_units == order.units.is_empty() {
         return Ok(Err(Status::Refused));
     }
@@ -384,6 +423,96 @@ pub(crate) fn check_order(
     }))
 }
 
+/// The checks Planning Mode's left press makes on the selection before
+/// a waypoint or connect click (PlanMgr `0x0063A5A0`): no building and no
+/// Aircraft without Phobos `ExtendedAircraftMissions` (`0x00639DA0`); and
+/// for a waypoint, LeftUp's homogeneous selection (`0x00639040`): every
+/// unit on no path, or all on one shared last waypoint, within the
+/// planner's unit capacity. Other orders pass.
+/// The selection is the house's units the order lists, as a player selects
+/// only their own; others drop out at execution, as for every order. The
+/// paths are read as they are at issue: this frame's and last frame's
+/// orders have not run yet.
+fn planning_admits(
+    sim: &Simulation,
+    rules: &RuleSet,
+    owner: InternedId,
+    checked: &CheckedOrder,
+) -> bool {
+    use crate::sim::world::PlanningSelectionCheck;
+    let selected = || owned_units(sim.entities(), owner, &checked.units);
+    match checked.command {
+        OrderCommand::PlanWaypoint(_) => {
+            let units = selected();
+            sim.planning_selection_refusal(&units, Some(rules))
+                .is_none()
+                && sim.planning_selection_check(&units) == PlanningSelectionCheck::Admit
+                && sim.planning_house_has_capacity(owner, &units)
+        }
+        OrderCommand::PlanConnectCell(..) | OrderCommand::PlanConnectObject(_) => sim
+            .planning_selection_refusal(&selected(), Some(rules))
+            .is_none(),
+        _ => true,
+    }
+}
+
+/// Whether `(x, y)` fits in a native MegaMission cell token.
+fn valid_plan_cell(x: u16, y: u16) -> bool {
+    i16::try_from(x)
+        .ok()
+        .zip(i16::try_from(y).ok())
+        .is_some_and(|(x, y)| MegaMissionTarget::Cell { x, y }.token().is_ok())
+}
+
+/// Whether `waypoint`'s target fits in a native PlanMgr record token.
+fn valid_waypoint_target(waypoint: WaypointCommand) -> bool {
+    match waypoint {
+        WaypointCommand::Move(x, y)
+        | WaypointCommand::AttackMove(x, y)
+        | WaypointCommand::GuardArea(x, y)
+        | WaypointCommand::ForceAttackCell(x, y)
+        | WaypointCommand::Harvest(x, y) => valid_plan_cell(x, y),
+        WaypointCommand::MoveToObject(id)
+        | WaypointCommand::Attack(id)
+        | WaypointCommand::GuardObject(id)
+        | WaypointCommand::CaptureBuilding(id)
+        | WaypointCommand::PlantC4(id)
+        | WaypointCommand::Enter(id) => i32::try_from(id).is_ok(),
+    }
+}
+
+/// `PlanWaypoint`: `value` names the command the waypoint gives, one of
+/// [`WAYPOINT_COMMANDS`], and the order is checked as that command's
+/// (target, units); `Guard` needs a target, as the waypoint is its place.
+fn check_waypoint(
+    session: &ScenarioSession,
+    rules: &RuleSet,
+    order: &Order,
+) -> Result<Result<CheckedOrder, Status>, Invalid> {
+    let Some(kind) = i32::try_from(order.value)
+        .ok()
+        .filter(|kind| WAYPOINT_COMMANDS.contains(kind))
+    else {
+        return Ok(Err(Status::Refused));
+    };
+    let given = Order {
+        kind,
+        value: 0,
+        ..order.clone()
+    };
+    Ok(check_order(session, rules, &given)?.and_then(|checked| {
+        let Some(waypoint) = WaypointCommand::from_order_command(&checked.command)
+            .filter(|&w| valid_waypoint_target(w))
+        else {
+            return Err(Status::Refused);
+        };
+        Ok(CheckedOrder {
+            command: OrderCommand::PlanWaypoint(waypoint),
+            units: checked.units,
+        })
+    }))
+}
+
 /// `client_send_order`'s check (RFC 10, 6i): [`check_order`], then only the
 /// units `house` (a house reference) owns stay, as a player's input names
 /// only the player's own units. An order that lists units but keeps none is
@@ -403,6 +532,10 @@ pub fn check_client_order(
     let Some(owner) = owner else {
         return Ok(Err(Status::Refused));
     };
+    // The player plans paths in Planning Mode itself.
+    if plans(order.kind) {
+        return Ok(Err(Status::Unsupported));
+    }
     let mut checked = match check_order(session, rules, order)? {
         Ok(checked) => checked,
         Err(status) => return Ok(Err(status)),
@@ -463,6 +596,11 @@ fn order_command(kind: i32, target: Target, value: Option<u32>) -> Option<OrderC
         (25, Target::Object(id), _) => C::Enter(id),
         (26, Target::Cell(x, y), _) => C::Harvest(x, y),
         (27, _, Some(kind)) => C::TakeProduct(kind),
+        (PLAN_CONNECT, Target::Cell(x, y), _) if valid_plan_cell(x, y) => C::PlanConnectCell(x, y),
+        (PLAN_CONNECT, Target::Object(id), _) if i32::try_from(id).is_ok() => {
+            C::PlanConnectObject(id)
+        }
+        (PLAN_COMMIT, ..) => C::PlanCommit,
         _ => return None,
     })
 }
@@ -471,25 +609,29 @@ fn order_command(kind: i32, target: Target, value: Option<u32>) -> Option<OrderC
 /// its house's player would send. Units that are gone or no longer belong
 /// to the house drop out (RFC 6g "Validation"); a defeated house's orders
 /// are dropped.
-pub(crate) fn take_due_orders(
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the narrow owners of ExtDriverVTable::take_due_orders"
+)]
+pub fn take_due_orders(
     entities: &EntityStore,
     interner: &StringInterner,
+    session: &ScenarioSession,
     houses: &mut Houses,
     ext_modules: &mut ExtModules,
     binary_frame: u32,
-    u64: u64,
+    tick: u64,
     rules: &RuleSet,
 ) -> Vec<Vec<CommandEnvelope>> {
     let now = binary_frame;
     let mut due = Vec::new();
-    for slot in &mut ext_modules.slots {
+    for slot in ext_slots_mut(ext_modules) {
         let (ready, waiting) = std::mem::take(&mut slot.orders)
             .into_iter()
             .partition(|order| order.frame != now);
         slot.orders = waiting;
         due.extend(ready);
     }
-    let tick = u64;
     due.into_iter()
         .filter_map(|order| {
             let owner = *houses.order().get(order.house)?;
@@ -497,7 +639,17 @@ pub(crate) fn take_due_orders(
                 return None;
             }
             let units = owned_units(entities, owner, &order.units);
-            let commands = order_commands(entities, interner, rules, &order.command, &units)?;
+            let commands = match plan_edits(entities, interner, rules, &order.command, &units) {
+                Some(edits) => edits?
+                    .iter()
+                    .filter_map(|edit| {
+                        let record =
+                            encode_house_planning_record(entities, session, houses, owner, edit)?;
+                        Some(Command::PlanningRecord { record })
+                    })
+                    .collect(),
+                None => order_commands(entities, interner, rules, &order.command, &units)?,
+            };
             Some(
                 commands
                     .into_iter()
@@ -506,6 +658,50 @@ pub(crate) fn take_due_orders(
             )
         })
         .collect()
+}
+
+/// The Planning Mode edits of a `PlanWaypoint`, `PlanConnect` or
+/// `PlanCommit` order: one per unit, as the house's player's click sends
+/// one record per selected unit, or the house's commit. `None` for any
+/// other order; `Some(None)` where a type the waypoint's command names is
+/// gone.
+fn plan_edits(
+    entities: &EntityStore,
+    interner: &StringInterner,
+    rules: &RuleSet,
+    command: &OrderCommand,
+    units: &[u64],
+) -> Option<Option<Vec<HousePlanningEdit>>> {
+    use OrderCommand as C;
+    let connect = |target| {
+        units
+            .iter()
+            .map(|&actor| HousePlanningEdit::Connect { actor, target })
+            .collect()
+    };
+    Some(Some(match *command {
+        C::PlanWaypoint(given) => {
+            let inner = given.into_order_command();
+            let Some(commands) = order_commands(entities, interner, rules, &inner, units) else {
+                return Some(None);
+            };
+            commands
+                .into_iter()
+                .map(HousePlanningEdit::Waypoint)
+                .collect()
+        }
+        // Cell words go bit for bit, as `encode_megamission_record` writes them.
+        C::PlanConnectCell(x, y) => connect(MegaMissionTarget::Cell {
+            x: x as i16,
+            y: y as i16,
+        }),
+        C::PlanConnectObject(id) => match i32::try_from(id) {
+            Ok(id) => connect(MegaMissionTarget::Object { id }),
+            Err(_) => return Some(None),
+        },
+        C::PlanCommit => vec![HousePlanningEdit::Commit],
+        _ => return None,
+    }))
 }
 
 /// The player commands of one order.
@@ -622,6 +818,11 @@ fn order_commands(
         C::Harvest(x, y) => each(&|entity_id| {
             Command::clicked_mission(entity_id, MissionType::Harvest, TargetKind::Cell(x, y))
         }),
+        // Planning Mode records need the house's command source:
+        // `plan_edits`, which `client_send_order` never reaches.
+        C::PlanWaypoint(_) | C::PlanConnectCell(..) | C::PlanConnectObject(_) | C::PlanCommit => {
+            return None;
+        }
         C::TakeProduct(kind) => vec![Command::PlaceProducedMobile {
             category: match kind {
                 2 => ProductionCategory::Infantry,
@@ -634,242 +835,26 @@ fn order_commands(
     })
 }
 
-/// One command as module events describe it (appendix 4.3 `Commanded` and
-/// `OrderRefused`, 4.5 `CommandAllowed`): its appendix 8.3 number, its
-/// actors (none for a house-wide command), the target object and cell,
-/// and for a house-wide command the type it names (−1 for none).
-pub(super) struct CommandRequest {
-    pub(super) number: i32,
-    pub(super) actors: Vec<u64>,
-    pub(super) other: u64,
-    pub(super) cell: Option<(u16, u16)>,
-    pub(super) id: i32,
-}
-
-/// The request of a command the receiver executes; `None` for one without
-/// an 8.3 number. A player's production, placement and superweapon records
-/// read as the semantic commands they stand for
-/// (`Simulation::house_record_command`).
-pub(super) fn command_request(
-    playfield_bounds: Option<PlayfieldBounds>,
-    playfield_size_height: Option<i32>,
-    interner: &StringInterner,
-    session: &ScenarioSession,
-    houses: &Houses,
-    terrain: Option<&ResolvedTerrainGrid>,
-    rules: &RuleSet,
-    command: &Command,
-) -> Option<CommandRequest> {
-    let request = |number, actor, other, cell| {
-        Some(CommandRequest {
-            number,
-            actors: vec![actor],
-            other,
-            cell,
-            id: -1,
-        })
-    };
-    let house = |number, cell, id| {
-        Some(CommandRequest {
-            number,
-            actors: Vec::new(),
-            other: 0,
-            cell,
-            id,
-        })
-    };
-    // A MegaMission token: an object goes to `other`, a cell to `cell`.
-    let token = |kind: &Option<TargetKind>| match *kind {
-        Some(TargetKind::Entity(id)) => (id, None),
-        Some(TargetKind::Cell(x, y)) => (0, Some((x, y))),
-        None => (0, None),
-    };
-    let techno = |type_id: InternedId| {
-        rules
-            .type_handle(interner.resolve(type_id))
-            .and_then(|handle| i32::try_from(handle.0).ok())
-            .unwrap_or(-1)
-    };
-    match *command {
-        Command::Move {
-            entity_id,
-            target_rx,
-            target_ry,
-        } => request(0, entity_id, 0, Some((target_rx, target_ry))),
-        Command::MoveToObject {
-            entity_id,
-            target_id,
-        } => request(1, entity_id, target_id, None),
-        Command::Stop { entity_id } => request(2, entity_id, 0, None),
-        Command::Attack {
-            attacker_id,
-            target_id,
-        } => request(3, attacker_id, target_id, None),
-        Command::AttackMove {
-            entity_id,
-            ref target,
-            ref destination,
-        } => {
-            // The object attacked, else the destination's object; the
-            // destination's cell, else the attacked cell.
-            let (target_object, target_cell) = token(target);
-            let (destination_object, destination_cell) = token(destination);
-            let other = if target_object != 0 {
-                target_object
-            } else {
-                destination_object
-            };
-            request(4, entity_id, other, destination_cell.or(target_cell))
-        }
-        Command::Guard {
-            entity_id,
-            ref target,
-        } => {
-            let (other, cell) = token(target);
-            request(5, entity_id, other, cell)
-        }
-        Command::DeployMcv { entity_id } => request(6, entity_id, 0, None),
-        Command::UndeployBuilding { entity_id } => request(7, entity_id, 0, None),
-        Command::SetRally {
-            rx,
-            ry,
-            ref producer_ids,
-        } => Some(CommandRequest {
-            number: 8,
-            actors: producer_ids.clone(),
-            other: 0,
-            cell: Some((rx, ry)),
-            id: -1,
-        }),
-        Command::QueueProduction { type_id } => house(9, None, techno(type_id)),
-        Command::SuspendProduction { .. } => house(10, None, -1),
-        Command::CancelProductionByType { type_id, .. } => house(11, None, techno(type_id)),
-        Command::PlaceReadyBuilding { type_id, rx, ry } => {
-            house(12, Some((rx, ry)), techno(type_id))
-        }
-        Command::SellBuilding { entity_id } => request(13, entity_id, 0, None),
-        Command::ToggleRepair { entity_id } => request(14, entity_id, 0, None),
-        Command::EjectBunker { bunker_id } => request(15, bunker_id, 0, None),
-        Command::UnloadPassengers { transport_id } => request(16, transport_id, 0, None),
-        Command::CaptureBuilding {
-            engineer_id,
-            target_building_id,
-        } => request(17, engineer_id, target_building_id, None),
-        Command::PlantC4 {
-            attacker_id,
-            target_building_id,
-        } => request(18, attacker_id, target_building_id, None),
-        Command::LaunchSuperWeapon {
-            sw_type_id,
-            target_rx,
-            target_ry,
-        } => {
-            let id = rules
-                .super_weapon_index(interner.resolve(sw_type_id))
-                .and_then(|index| i32::try_from(index).ok())
-                .unwrap_or(-1);
-            house(19, Some((target_rx, target_ry)), id)
-        }
-        Command::ToggleInfantryDeploy { entity_id } => request(20, entity_id, 0, None),
-        Command::ForceAttackCell {
-            attacker_id,
-            target_rx,
-            target_ry,
-        } => request(21, attacker_id, 0, Some((target_rx, target_ry))),
-        Command::SellWallAtCell { x, y } => {
-            let cell = u16::try_from(x).ok().zip(u16::try_from(y).ok());
-            house(22, cell, -1)
-        }
-        Command::Scatter { entity_id } => request(23, entity_id, 0, None),
-        Command::TogglePrimaryFactory { entity_id } => request(24, entity_id, 0, None),
-        // The Enter click (`Command::clicked_mission`): a transport, bunker,
-        // depot, refinery or Grinder as the destination.
-        Command::MegaMission {
-            entity_id,
-            mission: MissionType::Enter | MissionType::Eaten,
-            ref destination,
-            ..
-        } => {
-            let (other, cell) = token(destination);
-            request(25, entity_id, other, cell)
-        }
-        // The harvest click: the cell as the destination.
-        Command::MegaMission {
-            entity_id,
-            mission: MissionType::Harvest,
-            ref destination,
-            ..
-        } => {
-            let (other, cell) = token(destination);
-            request(26, entity_id, other, cell)
-        }
-        Command::PlaceProducedMobile { .. } => house(27, None, -1),
-        Command::SynchronizedRecord { ref record } => {
-            let command = house_record_command(
-                playfield_bounds,
-                playfield_size_height,
-                interner,
-                session,
-                houses,
-                terrain,
-                record,
-                rules,
-            )?;
-            command_request(
-                playfield_bounds,
-                playfield_size_height,
-                interner,
-                session,
-                houses,
-                terrain,
-                rules,
-                &command,
-            )
-        }
-        _ => None,
-    }
-}
-
-/// The `Commanded` serials of one frame (appendix 4.3 `value2`): the frame
-/// in the high bits, then a count of command groups. A group is one module
-/// order ([`ExtModules::begin_command_group`](super::ExtModules::begin_command_group)),
-/// or the consecutive commands of one house with the same number and target,
-/// as a player's click sends them. Not saved: it starts again each frame.
-#[derive(Default)]
-pub(super) struct CommandSerial {
-    frame: u32,
-    groups: u32,
-    last: Option<(InternedId, i32, u64, Option<(u16, u16)>)>,
-}
-
-impl CommandSerial {
-    pub(super) fn begin_group(&mut self) {
-        self.last = None;
-    }
-
-    fn serial(&mut self, frame: u32, key: (InternedId, i32, u64, Option<(u16, u16)>)) -> i64 {
-        if self.frame != frame {
-            *self = Self {
-                frame,
-                ..Self::default()
-            };
-        }
-        if self.last != Some(key) {
-            self.groups = self.groups.wrapping_add(1);
-            self.last = Some(key);
-        }
-        (i64::from(frame) << 24) | i64::from(self.groups & 0x00FF_FFFF)
-    }
-}
-
-impl Simulation {
-    /// `Commanded` and `OrderRefused` (RFC 0001 6i, module docs) for one
-    /// command the receiver ran, applied or refused with `outcome`. Nothing
-    /// is read unless a module trigger listens.
-    pub(crate) fn raise_module_command_outcome(
+pub(crate) trait SimExtOrders {
+    fn raise_module_command_outcome_impl(
         &mut self,
         rules: &RuleSet,
         frame_effects: &mut FrameEffects<'_>,
+        sender: CommandSender,
+        command: &CommandEnvelope,
+        outcome: Result<(), CommandRefusal>,
+    );
+}
+
+impl SimExtOrders for Simulation {
+    /// `Commanded` and `OrderRefused` (RFC 0001 6i, module docs) for one
+    /// command the receiver ran, applied or refused with `outcome`. Nothing
+    /// is read unless a module trigger listens.
+    fn raise_module_command_outcome_impl(
+        &mut self,
+        rules: &RuleSet,
+        frame_effects: &mut FrameEffects<'_>,
+        sender: CommandSender,
         command: &CommandEnvelope,
         outcome: Result<(), CommandRefusal>,
     ) {
@@ -877,16 +862,16 @@ impl Simulation {
             Ok(()) => EVENT_COMMANDED,
             Err(_) => EVENT_ORDER_REFUSED,
         };
-        if !self.trigger_runtime.module_listens(kind) {
+        if !self.trigger_runtime().module_listens(kind) {
             return;
         }
         let Some(request) = command_request(
             self.playfield_bounds(),
             self.playfield_size_height(),
-            &self.interner,
-            &self.session,
-            &self.houses,
-            self.map.resolved_terrain.as_ref(),
+            self.interner(),
+            self.session(),
+            self.houses(),
+            self.resolved_terrain(),
             rules,
             &command.payload,
         ) else {
@@ -894,23 +879,28 @@ impl Simulation {
         };
         let Err(refusal) = outcome else {
             let key = (command.owner, request.number, request.other, request.cell);
-            let frame = self.session.binary_frame();
-            let serial = self.ext_modules.command_serial.serial(frame, key);
+            let frame = self.session().binary_frame();
+            let serial = self.ext_modules_mut().command_serial(frame, key);
+            let issuer = match sender {
+                CommandSender::Player(_) => command_issuer::PLAYER,
+                CommandSender::HouseOrder => command_issuer::SIM_MODULE,
+            };
             for &actor in &request.actors {
                 let event = ModuleEvent {
                     other: request.other,
                     cell: request.cell,
                     value: i64::from(request.number),
                     value2: serial,
+                    id: issuer,
                     ..ModuleEvent::new(EVENT_COMMANDED, actor)
                 };
-                self.raise_module_event(rules, frame_effects, event);
+                self.raise_module_event_impl(rules, frame_effects, event);
             }
             return;
         };
         // The house that issued the order.
         let house = self
-            .houses
+            .houses()
             .index_of(command.owner)
             .and_then(|index| u32::try_from(index).ok());
         let subjects = if request.actors.is_empty() {
@@ -921,11 +911,7 @@ impl Simulation {
         for subject in subjects {
             // The receiver names what it checked; an actor that is no
             // longer alive explains an unnamed refusal.
-            let gone = subject != 0
-                && self
-                    .entities()
-                    .get(subject)
-                    .is_none_or(|entity| !entity.is_active());
+            let gone = subject != 0 && !self.entities().is_active(subject);
             let reason = match refusal {
                 CommandRefusal::Other if gone => CommandRefusal::Gone,
                 reason => reason,
@@ -942,7 +928,7 @@ impl Simulation {
             // Client modules' `SimEvent` ([`super::client_outbox`]).
             self.forward_client_event(rules, &event);
             for handle in self
-                .trigger_runtime
+                .trigger_runtime()
                 .module_triggers()
                 .global(EVENT_ORDER_REFUSED)
             {
@@ -951,3 +937,7 @@ impl Simulation {
         }
     }
 }
+
+#[cfg(all(test, tests_sim_ext))]
+#[path = "orders_plan_tests.rs"]
+mod plan_tests;

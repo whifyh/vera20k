@@ -74,6 +74,7 @@ fn irradiate_bound(
     spread: i32,
     rad_type: Option<&str>,
 ) {
+    let mut light_deltas = Vec::new();
     sim.radiation.apply_detonation(
         crate::sim::radiation::RadDetonation {
             rx,
@@ -89,8 +90,9 @@ fn irradiate_bound(
         sim.session.theater(),
         rules,
         sim.map.resolved_terrain.as_ref(),
-        &mut sim.lighting_sources,
+        &mut light_deltas,
     );
+    sim.lighting_sources.apply_radiation_deltas(light_deltas);
 }
 
 /// Radiation damage applies only on `frame % RadApplicationDelay == 0`
@@ -141,11 +143,11 @@ fn rad_damage_fires_on_application_delay_boundary_only() {
     assert_eq!(native_row(15, 5)["admitted"], false);
     rad_frame(&mut sim, &rules, 15);
     assert_eq!(
-        i64::from(sim.substrate.entities.get(inf).unwrap().health.current()),
+        i64::from(sim.substrate.entities.health(inf).unwrap().current()),
         native_row(15, 0)["final_health"].as_i64().unwrap()
     );
     assert_eq!(
-        i64::from(sim.substrate.entities.get(tank).unwrap().health.current()),
+        i64::from(sim.substrate.entities.health(tank).unwrap().current()),
         native_row(15, 5)["final_health"].as_i64().unwrap()
     );
 
@@ -156,8 +158,8 @@ fn rad_damage_fires_on_application_delay_boundary_only() {
     assert_eq!(native_row(16, 0)["admitted"], true);
     assert_eq!(native_row(16, 5)["admitted"], true);
     rad_frame(&mut sim, &rules, 16);
-    let inf_hp = sim.substrate.entities.get(inf).unwrap().health.current();
-    let tank_hp = sim.substrate.entities.get(tank).unwrap().health.current();
+    let inf_hp = sim.substrate.entities.health(inf).unwrap().current();
+    let tank_hp = sim.substrate.entities.health(tank).unwrap().current();
     assert_eq!(
         i64::from(inf_hp),
         native_row(16, 0)["final_health"].as_i64().unwrap()
@@ -167,26 +169,18 @@ fn rad_damage_fires_on_application_delay_boundary_only() {
         native_row(16, 5)["final_health"].as_i64().unwrap()
     );
     // Sourceless damage must not arm retaliation.
-    assert!(
-        sim.substrate
-            .entities
-            .get(inf)
-            .unwrap()
-            .attack_target
-            .target()
-            .is_none()
-    );
+    assert!(sim.substrate.entities.attack_target_of(inf).is_none());
 
     // Frame 17: off-boundary again.
     assert_eq!(native_row(17, 0)["admitted"], false);
     assert_eq!(native_row(17, 5)["admitted"], false);
     rad_frame(&mut sim, &rules, 17);
     assert_eq!(
-        sim.substrate.entities.get(inf).unwrap().health.current(),
+        sim.substrate.entities.health(inf).unwrap().current(),
         inf_hp
     );
     assert_eq!(
-        sim.substrate.entities.get(tank).unwrap().health.current(),
+        sim.substrate.entities.health(tank).unwrap().current(),
         tank_hp
     );
 }
@@ -207,14 +201,14 @@ fn gsi_04_07_damage_periodic_radiation_enters_direct_receiver_once() {
     irradiate(&mut sim, &rules, (5, 5), 500, 2);
 
     rad_frame(&mut sim, &rules, 16);
-    let target = sim.substrate.entities.get(tank).unwrap();
+    let target_health = sim.substrate.entities.health(tank).unwrap();
     assert_eq!(
-        target.health.current(),
+        target_health.current(),
         294,
         "raw 100 / VeteranArmor 1.5 = 66; ftol(66 x heavy 10%) = 6 once"
     );
     assert!(
-        target.attack_target.target().is_none(),
+        sim.substrate.entities.attack_target_of(tank).is_none(),
         "periodic radiation cannot arm retaliation"
     );
     assert!(
@@ -277,7 +271,7 @@ fn radiation_skips_only_objects_in_the_air() {
             "Object AI descends before the radiation query"
         );
     }
-    let health = |id| sim.substrate.entities.get(id).unwrap().health.current();
+    let health = |id| sim.substrate.entities.health(id).unwrap().current();
     assert_eq!(health(high), 300, "in the air at 208");
     assert!(health(low) < 300, "not in the air below 208");
     assert!(
@@ -289,7 +283,6 @@ fn radiation_skips_only_objects_in_the_air() {
 
 /// Phobos custom radiation: the stock scene plus a `[RadiationTypes]` entry
 /// with its own level cap, factor and warhead, bound by `RadType=`.
-#[cfg(feature = "phobos")]
 fn phobos_radiation_rules() -> RuleSet {
     let ini = crate::sim::arena_fixture::clear_ground_ini(
         "\
@@ -305,15 +298,17 @@ fn phobos_radiation_rules() -> RuleSet {
 [RADBLDG]\nStrength=750\nArmor=none\n\n\
 [IRONBLDG]\nStrength=750\nArmor=none\nImmuneToRadiation=yes\n\n\
 [Radiation]\nRadDurationMultiple=1\nRadApplicationDelay=16\nRadApplicationDelay.Building=16\nRadLevelMax=500\nRadLevelDelay=90\nRadLevelFactor=.2\nRadSiteWarhead=RadSite\n\n\
-[Warheads]\n0=RadSite\n1=RadSiteToxic\n2=RadSiteBlast\n\n\
-[RadiationTypes]\n0=ToxicField\n1=OtherField\n2=VioletField\n3=DemoPurple\n4=OwnerRad\n5=BlastRad\n\n\
-[ToxicField]\nRadLevelFactor=1.0\nRadLevelMax=250\nRadSiteWarhead=RadSiteToxic\n\n\
-[OtherField]\nRadLevelFactor=0.1\n\n\
+[Warheads]\n0=RadSite\n1=RadSiteToxic\n2=RadSiteBlast\n3=RadSiteZero\n\n\
+[RadiationTypes]\n0=ToxicField\n1=OtherField\n2=VioletField\n3=DemoPurple\n4=OwnerRad\n5=BlastRad\n6=ZeroBlast\n\n\
+[ToxicField]\nRadLevelFactor=1.0\nRadLevelMax=250\nRadApplicationDelay=1\nRadSiteWarhead=RadSiteToxic\n\n\
+[OtherField]\nRadLevelFactor=0.1\nRadLevelMax=250\n\n\
 [VioletField]\nRadColor=255,0,255\nRadLightFactor=1.0\nRadTintFactor=1.0\n\n\
 [DemoPurple]\nRadColor=255,0,255\nRadLightFactor=0.6\nRadTintFactor=2.0\nRadDurationMultiple=6\nRadLevelMax=400\n\n\
 [OwnerRad]\nRadLevelFactor=1.0\nRadLevelMax=250\nRadHasOwner=yes\nRadHasInvoker=yes\n\n\
 [BlastRad]\nRadLevelFactor=1.0\nRadLevelMax=250\nRadSiteWarhead=RadSiteBlast\nRadSiteWarhead.Detonate=yes\nRadSiteWarhead.Detonate.Full=no\n\n\
+[ZeroBlast]\nRadLevelFactor=1.0\nRadLevelMax=250\nRadSiteWarhead=RadSiteZero\nRadSiteWarhead.Detonate=yes\nRadSiteWarhead.Detonate.Full=no\n\n\
 [RadSiteBlast]\nVerses=100%,100%,100%,100%,100%,100%,100%,100%,100%,100%,100%\nCellSpread=3\n\n\
+[RadSiteZero]\nVerses=100%,100%,100%,100%,100%,100%,100%,100%,100%,100%,100%\nCellSpread=0\n\n\
 [RadSiteToxic]\nVerses=100%,100%,100%,50%,10%,10%,0%,0%,0%,100%,100%\nInfDeath=7\nRadiation=yes\n",
     );
     RuleSet::from_ini(&ini).expect("phobos radiation rules should parse")
@@ -322,7 +317,6 @@ fn phobos_radiation_rules() -> RuleSet {
 /// A bound radiation type drives the site's level clamp, its damage factor
 /// and its own warhead; the default-type path on the same scene keeps the
 /// globals.
-#[cfg(feature = "phobos")]
 #[test]
 fn phobos_custom_radiation_type_damage_uses_the_bound_types_parameters() {
     let rules = phobos_radiation_rules();
@@ -333,7 +327,7 @@ fn phobos_custom_radiation_type_damage_uses_the_bound_types_parameters() {
     irradiate_bound(&mut sim, &rules, (5, 5), 500, 2, Some("ToxicField"));
     rad_frame(&mut sim, &rules, 16);
     assert_eq!(
-        i64::from(sim.substrate.entities.get(bound).unwrap().health.current()),
+        i64::from(sim.substrate.entities.health(bound).unwrap().current()),
         50,
         "RadLevelMax=250 clamps the site level and RadLevelFactor=1.0 applies it"
     );
@@ -345,24 +339,182 @@ fn phobos_custom_radiation_type_damage_uses_the_bound_types_parameters() {
     irradiate(&mut stock, &rules, (5, 5), 500, 2);
     rad_frame(&mut stock, &rules, 16);
     assert_eq!(
-        i64::from(
-            stock
-                .substrate
-                .entities
-                .get(default)
-                .unwrap()
-                .health
-                .current()
-        ),
+        i64::from(stock.substrate.entities.health(default).unwrap().current()),
         200,
         "the default Radiation entry keeps the global 500 level and 0.2 factor"
     );
 }
 
-/// A deployed Desolator force-fires its deploy weapon at its own cell when no
-/// site exists there, arming a full-level site; while the site's effective
-/// level stays at or above a third of the weapon's RadLevel the gate is
-/// closed and it does not fire again.
+#[test]
+fn phobos_independent_sites_at_one_center_damage_from_each_type() {
+    let rules = phobos_radiation_rules();
+    let mut sim = radiation_scene(&rules);
+    let victim = sim
+        .spawn_object("MTNK", "Americans", 5, 5, 0, &rules)
+        .expect("victim spawns");
+    irradiate_bound(&mut sim, &rules, (5, 5), 500, 2, Some("ToxicField"));
+    irradiate_bound(&mut sim, &rules, (5, 5), 500, 2, Some("OtherField"));
+    assert_eq!(
+        sim.radiation.sites_at((5, 5)).count(),
+        2,
+        "different RadType sites do not merge"
+    );
+
+    rad_frame(&mut sim, &rules, 16);
+    assert!(
+        sim.substrate.entities.health(victim).unwrap().current() < 300,
+        "both type groups commit damage at the shared cell"
+    );
+}
+
+#[test]
+fn phobos_building_radiation_uses_its_own_delay_and_immunity() {
+    let rules = phobos_radiation_rules();
+    let mut sim = radiation_scene(&rules);
+    let building = sim
+        .spawn_object("RADBLDG", "Americans", 5, 5, 0, &rules)
+        .expect("building spawns");
+    let immune = sim
+        .spawn_object("IRONBLDG", "Americans", 8, 5, 0, &rules)
+        .expect("immune building spawns");
+    irradiate(&mut sim, &rules, (5, 5), 500, 2);
+    irradiate(&mut sim, &rules, (8, 5), 500, 2);
+
+    rad_frame(&mut sim, &rules, 16);
+    assert!(
+        sim.substrate.entities.health(building).unwrap().current() < 750,
+        "RadApplicationDelay.Building=16 applies on the frame boundary"
+    );
+    assert_eq!(
+        sim.substrate.entities.health(immune).unwrap().current(),
+        750,
+        "ImmuneToRadiation still skips the Phobos building path"
+    );
+}
+
+#[test]
+fn phobos_type_application_delay_replaces_the_shared_foot_gate() {
+    let mut rules = phobos_radiation_rules();
+    rules.radiation.use_global_rad_application_delay = false;
+    let mut sim = radiation_scene(&rules);
+    let victim = sim
+        .spawn_object("E2", "Americans", 5, 5, 0, &rules)
+        .expect("victim spawns");
+    irradiate_bound(&mut sim, &rules, (5, 5), 500, 2, Some("ToxicField"));
+
+    // The global gate is 16; this bound type asks for every frame.
+    rad_frame(&mut sim, &rules, 5);
+    assert_eq!(
+        i64::from(sim.substrate.entities.health(victim).unwrap().current()),
+        50,
+        "ToxicField RadApplicationDelay=1 admits frame 5"
+    );
+}
+
+#[test]
+fn phobos_zero_building_delay_keeps_buildings_immune() {
+    let mut rules = phobos_radiation_rules();
+    rules.radiation.application_delay_building = 0;
+    let mut sim = radiation_scene(&rules);
+    let building = sim
+        .spawn_object("RADBLDG", "Americans", 5, 5, 0, &rules)
+        .expect("building spawns");
+    irradiate(&mut sim, &rules, (5, 5), 500, 2);
+
+    rad_frame(&mut sim, &rules, 16);
+    assert_eq!(
+        sim.substrate.entities.health(building).unwrap().current(),
+        750,
+        "RadApplicationDelay.Building=0 leaves the building untouched"
+    );
+}
+
+#[test]
+fn phobos_radiation_skips_temporally_targeted_foot() {
+    let rules = phobos_radiation_rules();
+    let mut sim = radiation_scene(&rules);
+    let victim = sim
+        .spawn_object("E2", "Americans", 5, 5, 0, &rules)
+        .expect("victim spawns");
+    let (entity, status) = sim
+        .substrate
+        .entities
+        .get_mut_with_status_for_test(victim)
+        .unwrap();
+    entity.set_temporal_for_test(
+        status,
+        crate::sim::temporal::TemporalState::warped_by_for_test(99),
+    );
+    irradiate_bound(&mut sim, &rules, (5, 5), 500, 2, Some("ToxicField"));
+
+    rad_frame(&mut sim, &rules, 16);
+    assert_eq!(
+        i64::from(sim.substrate.entities.health(victim).unwrap().current()),
+        300,
+        "TemporalTargetingMe skips the Foot radiation block"
+    );
+}
+
+#[test]
+fn phobos_building_radiation_skips_temporally_targeted_structures() {
+    let rules = phobos_radiation_rules();
+    let mut sim = radiation_scene(&rules);
+    let building = sim
+        .spawn_object("RADBLDG", "Americans", 5, 5, 0, &rules)
+        .expect("building spawns");
+    let (entity, status) = sim
+        .substrate
+        .entities
+        .get_mut_with_status_for_test(building)
+        .unwrap();
+    entity.set_temporal_for_test(
+        status,
+        crate::sim::temporal::TemporalState::warped_by_for_test(99),
+    );
+    irradiate(&mut sim, &rules, (5, 5), 500, 2);
+
+    rad_frame(&mut sim, &rules, 16);
+    assert_eq!(
+        sim.substrate.entities.health(building).unwrap().current(),
+        750,
+        "TemporalTargetingMe skips the Phobos building radiation branch"
+    );
+}
+
+#[test]
+fn phobos_detonate_warhead_no_full_still_applies_area_damage() {
+    let rules = phobos_radiation_rules();
+    let mut sim = radiation_scene(&rules);
+    let victim = sim
+        .spawn_object("E2", "Americans", 5, 5, 0, &rules)
+        .expect("victim spawns");
+    irradiate_bound(&mut sim, &rules, (5, 5), 500, 2, Some("BlastRad"));
+
+    rad_frame(&mut sim, &rules, 16);
+    assert_eq!(
+        i64::from(sim.substrate.entities.health(victim).unwrap().current()),
+        50,
+        "Detonate=yes / Full=no commits the bare 250-point area call"
+    );
+}
+
+#[test]
+fn phobos_detonate_warhead_with_zero_cell_spread_still_hits_the_target() {
+    let rules = phobos_radiation_rules();
+    let mut sim = radiation_scene(&rules);
+    let victim = sim
+        .spawn_object("E2", "Americans", 5, 5, 0, &rules)
+        .expect("victim spawns");
+    irradiate_bound(&mut sim, &rules, (5, 5), 500, 2, Some("ZeroBlast"));
+
+    rad_frame(&mut sim, &rules, 16);
+    assert_eq!(
+        i64::from(sim.substrate.entities.health(victim).unwrap().current()),
+        50,
+        "DamageAreaWithTarget keeps the intended target when CellSpread=0"
+    );
+}
+
 #[test]
 fn deployed_desolator_self_irradiates_and_refires_below_third() {
     let art = IniFile::from_str(
@@ -392,7 +544,7 @@ fn deployed_desolator_self_irradiates_and_refires_below_third() {
     // global target synthesizer. Its new Bullet takes the ordinary tail.
     let guard_visit = |sim: &mut crate::sim::world::Simulation, frame| {
         sim.session.set_binary_frame_for_test(frame);
-        let mission = &mut sim.substrate.entities.get_mut(deso).unwrap().mission;
+        let mission = sim.substrate.entities.mission_mut_for_test(deso).unwrap();
         mission.apply_test_fixture(MissionTestFixture {
             current: MissionId::from_known(MissionType::Guard),
             suspended: mission.suspended(),
@@ -439,21 +591,17 @@ fn deployed_desolator_self_irradiates_and_refires_below_third() {
     let events = guard_visit(&mut sim, 2);
     assert_eq!(events.len(), 0, "gate closed after re-arm");
     assert!(
-        sim.substrate
-            .entities
-            .get(deso)
-            .unwrap()
-            .attack_target
-            .target()
-            .is_none(),
+        sim.substrate.entities.attack_target_of(deso).is_none(),
         "synthesized self-target is cleared once the gate closes"
     );
 
     // Decay the site below RadLevel/3 (= 166): effective = remaining×500/500
     // drops below 166 once remaining < 167.
     for frame in 3..=340 {
+        let mut light_deltas = Vec::new();
         sim.radiation
-            .tick_decay(frame, &rules, None, &mut sim.lighting_sources);
+            .tick_decay(frame, &rules, None, &mut light_deltas);
+        sim.lighting_sources.apply_radiation_deltas(light_deltas);
     }
     let site = sim.radiation.site_at((10, 10)).expect("site still alive");
     assert!(crate::sim::radiation::RadiationState::current_site_level(site) < 500 / 3);
@@ -463,4 +611,269 @@ fn deployed_desolator_self_irradiates_and_refires_below_third() {
     assert_eq!(events.len(), 1, "gate reopens below one third");
     let site = sim.radiation.site_at((10, 10)).expect("merged site");
     assert!(site.level() > 500, "re-detonation merged effective + added");
+}
+
+/// A field from a save written before the Phobos radiation types keeps
+/// hurting and fading when a game with the Phobos switch on loads it: the
+/// load moves it into the per-site levels the Phobos damage and decay read.
+/// An ordinary player load restarts the level clocks; a custom session's
+/// load keeps its continuation instead.
+#[test]
+fn a_phobos_load_keeps_a_stock_field_hurting_and_fading() {
+    use crate::rules::rule_policy::AllowWinTagsPolicy;
+
+    let stock_rules = radiation_rules();
+    let rules = phobos_radiation_rules();
+    for custom_session in [false, true] {
+        let mut old = radiation_scene(&stock_rules);
+        if custom_session {
+            let stock = old.session.rule_policy();
+            let mut policy = stock.with_allow_win_tags(AllowWinTagsPolicy::RequireClear);
+            if policy == stock {
+                policy = stock.with_allow_win_tags(AllowWinTagsPolicy::Ignore);
+            }
+            old.install_session_admission(
+                old.session.game_mode(),
+                old.session.multiplayer_mode_class(),
+                policy,
+            );
+        }
+        assert_eq!(old.retains_snapshot_continuation(), custom_session);
+        let victim = old
+            .spawn_object("MTNK", "Americans", 5, 5, 0, &stock_rules)
+            .expect("victim spawns");
+        irradiate(&mut old, &stock_rules, (5, 5), 500, 2);
+        assert!(old.radiation.sites().all(|site| site.rad_type().is_none()));
+        let terrain = old.map.resolved_terrain.as_ref().expect("terrain").clone();
+        *old.overlay_grid_mut_for_test() = Some(crate::sim::overlay_grid::OverlayGrid::new(
+            terrain.width(),
+            terrain.height(),
+        ));
+        let bytes = crate::sim::snapshot::GameSnapshot::save(&old, 0, 0, "stock field", 0);
+
+        let (mut sim, _) = crate::sim::snapshot::GameSnapshot::load(&bytes)
+            .expect("the save loads")
+            .restore_player_world(
+                crate::sim::world::SnapshotProcessState::Live(&old),
+                &rules,
+                terrain,
+                Default::default(),
+                crate::sim::snapshot::PlayerSaveCells::FixtureBaseline,
+            )
+            .expect("the player world restores");
+        let site = sim.radiation.site_at((5, 5)).expect("the field survives");
+        assert_eq!(site.rad_type(), Some("Radiation"));
+        assert_eq!(
+            sim.radiation.cell_site_levels((5, 5)).collect::<Vec<_>>(),
+            [(site.id(), 500)],
+            "custom session: {custom_session}"
+        );
+
+        let mut levels = Vec::new();
+        for frame in 1..=500u32 {
+            rad_frame(&mut sim, &rules, frame);
+            if frame == 16 {
+                let health = sim
+                    .substrate
+                    .entities
+                    .health(victim)
+                    .map(|health| i64::from(health.current()));
+                assert_eq!(
+                    health,
+                    Some(200),
+                    "custom session {custom_session}: the first application hurts, \
+                     level 500 x RadLevelFactor 0.2 through RadSite"
+                );
+            }
+            if [2, 92, 182, 272, 362, 452].contains(&frame) {
+                levels.push(sim.radiation.cell_level((5, 5)));
+            }
+        }
+        assert_eq!(
+            levels,
+            [500.0, 400.0, 300.0, 200.0, 100.0, 0.0],
+            "custom session {custom_session}: one level step per RadLevelDelay"
+        );
+        assert_eq!(
+            sim.radiation.sites().count(),
+            0,
+            "custom session {custom_session}: the field expires on time"
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Phobos WarheadTypeExt::DetonateAt -> BulletExt::Detonate tail through a
+// RadSiteWarhead.Detonate.Full radiation site.
+// ---------------------------------------------------------------------------
+
+fn phobos_radiation_tail_rules(extra_warhead_keys: &str) -> RuleSet {
+    phobos_radiation_tail_rules_with_art(
+        extra_warhead_keys,
+        "[A]\nRate=100000\n[B]\nRate=100000\n[C]\nRate=100000\n[D]\nRate=100000\n",
+    )
+}
+
+fn phobos_radiation_tail_rules_with_art(extra_warhead_keys: &str, art_text: &str) -> RuleSet {
+    let ini = crate::sim::arena_fixture::clear_ground_ini(&format!(
+        "\
+[General]\nPhobos=yes\n\n\
+[InfantryTypes]\n0=E2\n\n\
+[VehicleTypes]\n0=DEST\n\n\
+[E2]\nStrength=2000\nArmor=none\nSpeed=4\n\n\
+[DEST]\nStrength=300\nArmor=heavy\nSpeed=6\nSpeedType=Float\nNaval=yes\n\n\
+[Warheads]\n0=RadSite\n1=BlastWH\n\n\
+[RadSite]\nVerses=100%,100%,100%,50%,10%,10%,0%,0%,0%,100%,100%\nRadiation=yes\n\n\
+[BlastWH]\nVerses=100%,100%,100%,100%,100%,100%,100%,100%,100%,100%,100%\n\
+CellSpread=2\nPercentAtMax=1\nConventional=yes\nAnimList=A,B\nAnimList.CreateAll=yes\n\
+SplashList=C,D\nSplashList.CreateAll=yes\n{extra_warhead_keys}\n\n\
+[Radiation]\nRadDurationMultiple=1\nRadApplicationDelay=16\nRadLevelMax=500\n\
+RadLevelDelay=90\nRadLevelFactor=.2\nRadSiteWarhead=RadSite\n\n\
+[RadiationTypes]\n0=BlastFull\n\n\
+[BlastFull]\nRadLevelFactor=1.0\nRadLevelMax=250\nRadSiteWarhead=BlastWH\n\
+RadSiteWarhead.Detonate=yes\nRadSiteWarhead.Detonate.Full=yes\nRadHasOwner=yes\n\n\
+[Animations]\n0=A\n1=B\n2=C\n3=D\n"
+    ));
+    let art = IniFile::from_str(art_text);
+    let mut rules = RuleSet::from_ini_with_fixed_art_for_test(&ini, &art)
+        .expect("radiation tail rules should parse");
+    let mut art_registry = crate::rules::art_data::ArtRegistry::from_ini(&art);
+    for name in ["A", "B", "C", "D"] {
+        art_registry.bind_anim_frame_count_for_test(name, 1);
+    }
+    rules.install_art_data(art_registry);
+    rules
+}
+
+fn anim_names(sim: &crate::sim::world::Simulation) -> Vec<String> {
+    let mut names: Vec<String> = sim
+        .anims()
+        .map(|(_, anim)| sim.interner.resolve(anim.type_id()).to_owned())
+        .collect();
+    names.sort();
+    names
+}
+
+#[test]
+fn phobos_radiation_full_detonation_runs_the_phobos_animation_tail() {
+    let rules = phobos_radiation_tail_rules(
+        "AnimList.CreationInterval=2\nAnimList.ScatterMin=1\nAnimList.ScatterMax=1\n",
+    );
+    let mut sim = radiation_scene(&rules);
+    sim.spawn_object("E2", "Americans", 5, 5, 0, &rules)
+        .expect("victim spawns");
+    irradiate_bound(&mut sim, &rules, (5, 5), 500, 2, Some("BlastFull"));
+    let rng_before = sim.scenario_rng.native_state_hex();
+    rad_frame(&mut sim, &rules, 16);
+    assert_eq!(
+        anim_names(&sim),
+        ["A", "B"],
+        "CreateAll runs in the radiation detonation's Phobos bullet tail"
+    );
+    let positions: Vec<_> = sim
+        .anims()
+        .map(|(_, anim)| (anim.world_coord().x, anim.world_coord().y))
+        .collect();
+    assert_eq!(positions.len(), 2);
+    assert_ne!(
+        sim.scenario_rng.native_state_hex(),
+        rng_before,
+        "AnimList.ScatterMin/Max draws scatter RNG through the radiation tail"
+    );
+    rad_frame(&mut sim, &rules, 32);
+    assert_eq!(
+        anim_names(&sim),
+        ["A", "B"],
+        "AnimList.CreationInterval gates the next radiation detonation"
+    );
+    rad_frame(&mut sim, &rules, 48);
+    assert_eq!(
+        anim_names(&sim),
+        ["A", "B"],
+        "the second skipped detonation decrements the interval without creating"
+    );
+}
+
+#[test]
+fn phobos_radiation_full_detonation_selects_splash_list_and_ignores_units() {
+    for (ignore, expected) in [(false, ["A", "B"]), (true, ["C", "D"])] {
+        let key = if ignore {
+            "Conventional.IgnoreUnits=yes\n"
+        } else {
+            "Conventional.IgnoreUnits=no\n"
+        };
+        let rules = phobos_radiation_tail_rules(key);
+        let mut sim = radiation_scene(&rules);
+        let cell = sim
+            .map
+            .resolved_terrain
+            .as_mut()
+            .expect("terrain")
+            .cell_mut_for_test(5, 5)
+            .expect("cell");
+        cell.land_type = 2;
+        cell.speed_costs.float = Some(crate::util::native_x87::NativeF32Bits::ONE);
+        cell.base_speed_costs.float = Some(crate::util::native_x87::NativeF32Bits::ONE);
+        sim.spawn_object("DEST", "Americans", 5, 5, 0, &rules)
+            .expect("victim ship spawns");
+        irradiate_bound(&mut sim, &rules, (5, 5), 500, 2, Some("BlastFull"));
+        rad_frame(&mut sim, &rules, 16);
+        assert_eq!(
+            anim_names(&sim),
+            expected,
+            "Conventional.IgnoreUnits={ignore} on a water cell picks the matching list"
+        );
+    }
+}
+
+#[test]
+fn phobos_radiation_full_detonation_passes_invoker_and_victim_houses() {
+    let art = "\
+[A]\nRate=100000\nMakeInfantry=0\nMakeInfantryOwner=Victim\n\
+[B]\nRate=100000\nMakeInfantry=0\nMakeInfantryOwner=Invoker\n\
+[C]\nRate=100000\n[D]\nRate=100000\n";
+    let rules = phobos_radiation_tail_rules_with_art("", art);
+    let mut sim = radiation_scene(&rules);
+    sim.spawn_object("E2", "Americans", 5, 5, 0, &rules)
+        .expect("victim spawns");
+    let firing_house = sim.interner.intern("Russians");
+    let victim_house = sim.interner.intern("Americans");
+    let mut light_deltas = Vec::new();
+    sim.radiation.apply_detonation(
+        crate::sim::radiation::RadDetonation {
+            superweapon_house: None,
+            rx: 5,
+            ry: 5,
+            rad_level: 500,
+            spread: 2,
+            rad_type: Some("BlastFull".to_owned()),
+            firing_house: Some(firing_house),
+            invoker: None,
+        },
+        0,
+        sim.session.theater(),
+        &rules,
+        sim.map.resolved_terrain.as_ref(),
+        &mut light_deltas,
+    );
+    sim.lighting_sources.apply_radiation_deltas(light_deltas);
+    rad_frame(&mut sim, &rules, 16);
+    let mut owners: Vec<_> = sim
+        .anims()
+        .map(|(_, anim)| {
+            (
+                sim.interner.resolve(anim.type_id()).to_owned(),
+                anim.owner_house(),
+            )
+        })
+        .collect();
+    owners.sort_by(|a, b| a.0.cmp(&b.0));
+    assert_eq!(
+        owners,
+        vec![
+            ("A".to_owned(), Some(victim_house)),
+            ("B".to_owned(), Some(firing_house)),
+        ],
+        "the full radiation detonation passes the victim and the firing House"
+    );
 }

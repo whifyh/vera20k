@@ -3,7 +3,7 @@
 [English](ts-sdk.md) | [简体中文](../../zh-CN/wasm-modules/ts-sdk.md)
 
 Every namespace, class and function of the TypeScript SDK for Wasm modules,
-`@vera20k/sdk` (`sdk/typescript` in the VERA20K source), and its `vera20k` command. The
+`@vera20k/sdk` (`typescript` in the [wasm-sdk](https://github.com/YuriPlanet/wasm-sdk) repository), and its `vera20k` command. The
 first part covers simulation modules (`rules.wasm`), the second client modules
 (`ui.wasm`). The [guide](guide.md) says where modules go and what the limits are;
 the tutorials walk through a [simulation module](ts-tutorial.md) and a
@@ -29,7 +29,8 @@ and `later` (not in version 1; the engine answers `hasKind` 0 and use returns
   [variables](#variables), [searches](#searches), [actions](#actions),
   [missions and house orders](#missions-and-house-orders), [rules](#rules),
   [triggers](#triggers), [events](#events), [decisions](#decisions),
-  [INI registration](#ini-registration), [notifications and messages](#notifications-and-messages)
+  [INI registration](#ini-registration), [notifications and messages](#notifications-and-messages),
+  [bots](#bots)
 - Client modules: [overview](#client-modules), [client callbacks](#client-callbacks),
   [client calls](#client-calls), [reading the game](#reading-the-game),
   [nodes](#nodes), [the player, camera and cursor](#the-player-camera-and-cursor),
@@ -39,9 +40,9 @@ and `later` (not in version 1; the engine answers `hasKind` 0 and use returns
 ## Setup
 
 Node.js 20 or later. Until the package is published, use the SDK from a copy of the
-VERA20K source: `npm install` once in `sdk/typescript`, then make projects with
-`node sdk/typescript/bin/vera20k.js init <dir>`. A project made this way depends on that
-copy (`"@vera20k/sdk": "file:…/sdk/typescript"` in its `package.json`).
+wasm-sdk repository: `npm install` once in `typescript`, then make projects with
+`node typescript/bin/vera20k.js init <dir>`. A project made this way depends on that
+copy (`"@vera20k/sdk": "file:…/wasm-sdk/typescript"` in its `package.json`).
 
 | Import | For |
 | --- | --- |
@@ -497,7 +498,7 @@ these actions". `Trigger` builds one in module memory; `done()` creates it.
 | `.value(v)`, `.id(id)` | The latest event's arguments (a stock event's house index or amount, a type ID) |
 | `.where(prop, op, value)`, `.whereOther(...)`, `.whereHouse(...)` | Filter clauses on the latest event: on the subject, the other object, the trigger's house |
 | `.whereVar(target: VarTarget, v: Var, op, value)` | A clause on a variable of `VarTarget.Global`, `Subject`, `Other` or `House` |
-| `.bind(reference)` | An object, a TechnoType (every object of the type, including later ones), a weapon, warhead or projectile type (for `Fire`), or a cell (stock events 25 and 26) |
+| `.bind(reference)` | An object, a TechnoType (every object of the type, including later ones), a weapon, warhead or projectile type (for `Fire`), or a cell (stock events 25, 26 and 31) |
 | `.house(house)` | The trigger's house, instead of the subject's owner |
 | `.difficulty(mask)` | Only on these difficulties: bit 0 easy, 1 normal, 2 hard |
 | `.once()` | Fires once per instance |
@@ -571,7 +572,7 @@ the object or cell whose tag holds the trigger), `subject`, `other`, `house`,
 | `Promoted` | `PromotedEvent`: `object`, `rank` (1 veteran, 2 elite) | v1 |
 | `ExperienceGained` | `ExperienceGainedEvent`: `object`, `victim`, `gain` | v1 |
 | `Cloaked`, `Decloaked` | `CloakEvent`: `object` | v1 |
-| `Commanded` | `EventRecord`: `value` the `Command`, `other` and `cell` the target, `value2` a serial per order | v1 |
+| `Commanded` | `EventRecord`: `value` the `Command`, `other` and `cell` the target, `value2` a serial per order, `id` the `CommandIssuer` (0 `Player`, 1 `ClientModule` on local `SimEvent`, 2 `SimModule`) | v1 |
 | `OrderRefused` | `EventRecord`: `subject` (0 for a house-wide order), `house`, `value` the `Command`, `value2` the reason (appendix 8.3 `RefuseReason`) | v1 |
 | `ModuleEvent` | `ModuleEventRecord` ([INI registration](#ini-registration)) | v1 |
 | `PropertyPoll`, `HousePowerPoll`, `ModifierCountPoll`, `DistancePoll`, `VariablePoll` | `PollEvent`: `subject`, `reading` | v1 |
@@ -690,7 +691,7 @@ Parsing (each returns `otherwise` for a malformed value, with `lastStatus()` `No
 | `Ini.ints(text, out: StaticArray<i64>, otherwise = 0): i32` | The first `out.length` integers into `out`; returns a mask with bit `i` set when part `i` was good |
 
 See the [guide](guide.md#ini-names-a-module-registers) for the INI side and
-`sdk/typescript/examples/ini-counter` for a complete mod.
+`wasm-sdk/examples/typescript/ini-counter` for a complete mod.
 
 ## Notifications and messages
 
@@ -718,6 +719,78 @@ the game, so every machine stays in step:
 | `MAX_NOTIFY_BYTES` | 256: the largest notification; 256 a frame per module |
 
 ---
+
+## Bots
+
+A bot is a simulation module that a player seats on a computer seat
+([RFC 0001 section 6j](../rfcs/0001-wasm-extension-modules.md#6j-bot-seats); the
+[bot tutorial](bot-tutorial.md) walks through one in Rust). It is built like any
+`rules.wasm` and plays its seat's house as a player would. When the match starts, the
+house's four `ControlDomains` bits belong to the bot, so the game's AI does not run for
+it.
+
+**Its house.** The global property `SeatHouse` (240) is the house the bot plays, and 0 in
+a mod's or a map's module: `get(Global.REF, propNamed("SeatHouse"))`.
+
+A sketch that deploys its MCV and then keeps the barracks busy:
+
+```ts
+import {
+  Every, Find, Global, House, Order, Rules, Techno, get, log, onFrame,
+  onScenarioStart, propNamed,
+} from "@vera20k/sdk";
+
+// The house this bot plays; 0 for a mod's or a map's module.
+let me: House = 0;
+
+onScenarioStart(() => {
+  me = get(Global.REF, propNamed("SeatHouse"));
+  if (me == 0) log("no seat: this module is not a bot here");
+});
+
+// Once a second: deploy the MCV, then keep the barracks training.
+onFrame(new Every(15), () => {
+  if (me == 0) return;
+  const mcv = Find.objects().ownedBy(me).ofType(Rules.technoType("SMCV")).first();
+  if (mcv != 0) {
+    const units: StaticArray<Techno> = [mcv];
+    House.order(me, Order.deployMcv(units));
+    return;
+  }
+  House.order(me, Order.queueProduction(Rules.technoType("E2")));
+});
+```
+
+**What a bot may do.** Everything else returns `Refused` (the engine's names; the
+TypeScript functions are `get`, `set`, `Find`, `House.order`, `Trigger`, `Action`,
+`Modifier`, `Var`, `Rules`, `Ini` and `Notify`):
+
+| Call | Allowed | `Refused` |
+| --- | --- | --- |
+| Reads: `get`, `get_many`, `find`, `var_get`, `rules_get`, names, `has_kind`, `random`, `log` | Always | |
+| `order` | Its own house | Any other house |
+| `set` | `ControlDomains`, `IgnorePrerequisites` and `InstantProduction` on its own house, `Mission` on its own units, `Enabled` on its own triggers | Every other property and object |
+| `trigger_create` | Triggers whose actions are all `Module` deliveries, with no decision | Any other action, or a decision (`decide_key`) |
+| `trigger_remove`, `trigger_bind`, `trigger_unbind` | Its own triggers | Another module's triggers |
+| `action` | `AddMoney` on its own house; `AttachRoutine` and `DetachRoutine` on its own units (up to 512 per seat) | Every other action |
+| `modify`, `unmodify`, `var_set`, `rules_set`, `ini_register`, `send_notify` | | Always |
+
+The mod's and the map's modules cannot order, set missions on or claim a bot's house.
+A bot may write `ControlDomains` on its own house to give a domain back to the game's
+AI.
+
+**Budget and memory.** Every bot gets 500,000 operations per frame, which no
+`[VeraWasm]` key or `WasmBudget` changes, and 32 MiB of memory. Top-level code
+(`vera_init`) and `onScenarioStart` get the one-time budget of 5,000,000. A bot that uses
+`onRules` or declares `vars` in `vera.json` is not seated, and the match does not start.
+
+**When a bot stops.** A trap, a call over budget or an invalid call stops that bot alone,
+on every machine at the same frame. Every player is told the bot's file, its seat and the
+reason. Its queued production is cancelled and refunded, then the game's AI takes over
+its house and plays it to the end of the match; the house stays the bot's seat, so no
+other module can claim it.
+
+**Logs.** A bot's lines in the chat list name it: `ts-bot.wasm (seat 3): ...`.
 
 # Client modules
 
@@ -789,6 +862,7 @@ catching up) they don't run.
 | `Client.findFirst(query: Find): i64` | The first match this player sees, or `NO_HANDLE` |
 | `new ClientVar(name)` | A simulation module's declared variable, looked up on first use: `id`, `name`, `get(scope = NO_HANDLE)` with `NO_HANDLE` for a global variable, a house (a private one only for this player's house) or an object; 0 on failure |
 | `Client.varGet(scope, id): i64` | The raw read; scope `NO_HANDLE` for a global variable |
+| `Client.rulesGet(section, key): string` | Raw INI value of `[section] key=` from the match's merged rules (RFC 0.6.6, follow-up wrapper in `YuriPlanet/wasm-sdk`); `""` with `NotFound`, `Refused` (hidden map-scenario, script, house-plan or pack sections/keys), or `Unsupported` |
 
 Allies' objects show their `seen` properties only; a spy shows its disguise as the
 screen does; spectators read according to the room.

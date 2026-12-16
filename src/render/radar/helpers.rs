@@ -17,8 +17,8 @@ use std::collections::HashMap;
 use super::geometry::{RADAR_APERTURE_HEIGHT, RADAR_APERTURE_WIDTH};
 use super::minimap::{MinimapCellRadarSource, MinimapOverlayDatum};
 
-pub(super) const MINIMAP_WIDTH: u32 = RADAR_APERTURE_WIDTH;
-pub(super) const MINIMAP_HEIGHT: u32 = RADAR_APERTURE_HEIGHT;
+pub const MINIMAP_WIDTH: u32 = RADAR_APERTURE_WIDTH;
+pub const MINIMAP_HEIGHT: u32 = RADAR_APERTURE_HEIGHT;
 
 /// Margin from the screen edges in pixels.
 pub(super) const MINIMAP_MARGIN: f32 = 10.0;
@@ -27,7 +27,7 @@ pub(super) const MINIMAP_MARGIN: f32 = 10.0;
 pub(super) const MINIMAP_DEPTH: f32 = 0.0;
 
 /// Shrouded / unexplored area color (pure black, matches original PutPixel(0)).
-pub(super) const COLOR_SHROUD: [u8; 4] = [0, 0, 0, 255];
+pub const COLOR_SHROUD: [u8; 4] = [0, 0, 0, 255];
 
 /// Classification of an overlay for minimap coloring.
 ///
@@ -47,7 +47,7 @@ pub enum OverlayClassification {
 
 /// An overlay pixel to stamp on the minimap (pre-computed at init time).
 #[derive(Clone, Copy)]
-pub(super) struct OverlayPixel {
+pub struct OverlayPixel {
     pub rx: u16,
     pub ry: u16,
     pub px: u32,
@@ -58,7 +58,7 @@ pub(super) struct OverlayPixel {
 
 /// A terrain pixel with pre-computed minimap position and color.
 #[derive(Clone, Copy)]
-pub(super) struct TerrainPixel {
+pub struct TerrainPixel {
     pub rx: u16,
     pub ry: u16,
     pub px: u32,
@@ -100,7 +100,7 @@ impl RadarCellIndex {
 /// Immutable projection pixels and their derived cell lookup. Replacing a
 /// playfield projection replaces both together; dirty radar updates never
 /// mutate these source pixels.
-pub(super) struct TerrainPixels {
+pub struct TerrainPixels {
     pixels: Vec<TerrainPixel>,
     by_cell: RadarCellIndex,
 }
@@ -127,8 +127,8 @@ impl TerrainPixels {
 /// The kind of overlay `overlay_id` is, for the minimap and for VERA's map
 /// pictures' ore and gem marks (`app::map_picture`). Only Ore against Gem
 /// reads the stock three-character name family.
-pub(crate) fn overlay_classification(
-    overlay_id: u8,
+pub fn overlay_classification(
+    overlay_id: crate::rules::overlay_types::OverlayId,
     overlay_registry: Option<&crate::rules::overlay_types::OverlayTypeRegistry>,
 ) -> OverlayClassification {
     let flags = overlay_registry.and_then(|registry| registry.flags(overlay_id));
@@ -153,10 +153,10 @@ pub(crate) fn overlay_classification(
     }
 }
 
-pub(crate) fn minimap_overlay_datum(
+pub fn minimap_overlay_datum(
     rx: u16,
     ry: u16,
-    overlay_id: u8,
+    overlay_id: crate::rules::overlay_types::OverlayId,
     frame: u8,
     overlay_registry: Option<&crate::rules::overlay_types::OverlayTypeRegistry>,
     rules: Option<&RuleSet>,
@@ -243,7 +243,9 @@ pub(super) fn radar_colors_for_tmp_metadata(
     (color, color)
 }
 
-pub(super) fn structural_bridge_radar_color(colors: &HashMap<(u8, u8), [u8; 3]>) -> [u8; 3] {
+pub(super) fn structural_bridge_radar_color(
+    colors: &HashMap<(crate::rules::overlay_types::OverlayId, u8), [u8; 3]>,
+) -> [u8; 3] {
     colors.get(&(24, 0)).copied().unwrap_or([0, 0, 0])
 }
 
@@ -251,7 +253,7 @@ pub(super) fn structural_bridge_radar_color(colors: &HashMap<(u8, u8), [u8; 3]>)
 /// `CellClass::GetRadarColor @ 0x0047C060`.
 pub(super) fn overlay_radar_color(
     datum: MinimapOverlayDatum,
-    colors: &HashMap<(u8, u8), [u8; 3]>,
+    colors: &HashMap<(crate::rules::overlay_types::OverlayId, u8), [u8; 3]>,
 ) -> Option<[u8; 3]> {
     let MinimapCellRadarSource::Overlay {
         overlay_id,
@@ -303,13 +305,14 @@ pub(super) fn overlay_radar_color(
 
 pub(super) fn current_cell_radar_source(
     terrain_object_present: bool,
+    terrain_object_color: [u8; 3],
     structural_bridge_present: bool,
     overlay: Option<MinimapOverlayDatum>,
     structural_bridge_color: [u8; 3],
-    colors: &HashMap<(u8, u8), [u8; 3]>,
+    colors: &HashMap<(crate::rules::overlay_types::OverlayId, u8), [u8; 3]>,
 ) -> Option<([u8; 3], OverlayClassification)> {
     if terrain_object_present {
-        Some(([200, 200, 160], OverlayClassification::TerrainObject))
+        Some((terrain_object_color, OverlayClassification::TerrainObject))
     } else if structural_bridge_present {
         Some((structural_bridge_color, OverlayClassification::Bridge))
     } else {
@@ -339,7 +342,7 @@ pub(super) fn compute_aspect_fit(world_w: f32, world_h: f32) -> (f32, f32, f32, 
 ///
 /// Uses the aspect-fit sub-region `(map_off_x, map_off_y, map_w, map_h)` so
 /// the fallback map is centered within the native aperture.
-pub(super) fn world_to_minimap_pixel(
+pub fn world_to_minimap_pixel(
     world_x: f32,
     world_y: f32,
     origin_x: f32,
@@ -361,7 +364,7 @@ pub(super) fn world_to_minimap_pixel(
 }
 
 /// Set a pixel in an RGBA buffer. Bounds-checked; out-of-range writes are ignored.
-pub(super) fn set_pixel(rgba: &mut [u8], width: u32, x: u32, y: u32, color: [u8; 4]) {
+pub fn set_pixel(rgba: &mut [u8], width: u32, x: u32, y: u32, color: [u8; 4]) {
     let height = (rgba.len() / 4) as u32 / width.max(1);
     if x >= width || y >= height {
         return;
@@ -381,7 +384,7 @@ pub(super) fn set_pixel(rgba: &mut [u8], width: u32, x: u32, y: u32, color: [u8;
 /// House+56F9's converted palette entry16. Radar655C50 reads this RGB at
 /// 655F86/655F96/655FB8; active updates reach it at657D77/6574C3/657520.
 /// Falls back to the default scheme for unknown owners.
-pub(super) fn owner_dot_color(
+pub fn owner_dot_color(
     owner: &str,
     house_colors: &HouseColorMap,
     ramps: &HouseColorRamps,
@@ -398,7 +401,7 @@ pub(super) fn owner_dot_color(
 ///
 /// Visible cells show at full brightness, revealed (previously seen) cells
 /// Standard YR (FogOfWar=false): explored cells at full brightness, shrouded = None.
-pub(super) fn cell_visibility_color(
+pub fn cell_visibility_color(
     local_owner: InternedId,
     fog: &FogState,
     pixel: &TerrainPixel,
@@ -436,8 +439,8 @@ pub(super) fn parse_foundation_size(
 }
 
 /// Check if an entity should be visible on the minimap (test helper).
-#[cfg(test)]
-pub(super) fn minimap_entity_visible(
+#[cfg(any(test, feature = "test-support"))]
+pub fn minimap_entity_visible(
     local_owner: InternedId,
     fog: &FogState,
     alliances: &crate::map::houses::HouseAllianceMap,
@@ -453,8 +456,8 @@ pub(super) fn minimap_entity_visible(
 }
 
 /// The live ally table of a world whose graph is `graph` (test helper).
-#[cfg(test)]
-pub(super) fn test_alliances(
+#[cfg(any(test, feature = "test-support"))]
+pub fn test_alliances(
     graph: crate::map::houses::HouseAllianceMap,
 ) -> crate::sim::house_diplomacy::HouseAlliances {
     let mut sim = crate::sim::world::Simulation::new();
@@ -527,7 +530,7 @@ mod radar_color_tests {
     }
 
     fn overlay(
-        overlay_id: u8,
+        overlay_id: crate::rules::overlay_types::OverlayId,
         frame: u8,
         is_tiberium: bool,
         has_cell_anim: bool,
@@ -643,20 +646,46 @@ mod radar_color_tests {
 
         let live_overlay = overlay(127, 4, false, false, false);
         assert_eq!(
-            current_cell_radar_source(true, true, Some(live_overlay), [4, 5, 6], &colors),
+            current_cell_radar_source(
+                true,
+                [200, 200, 160],
+                true,
+                Some(live_overlay),
+                [4, 5, 6],
+                &colors
+            ),
             Some(([200, 200, 160], OverlayClassification::TerrainObject)),
         );
         assert_eq!(
-            current_cell_radar_source(false, true, Some(live_overlay), [4, 5, 6], &colors),
+            current_cell_radar_source(true, [12, 34, 56], false, None, [4, 5, 6], &colors),
+            Some(([12, 34, 56], OverlayClassification::TerrainObject)),
+            "Phobos MinimapColor replaces the stock terrain-object color",
+        );
+        assert_eq!(
+            current_cell_radar_source(
+                false,
+                [200, 200, 160],
+                true,
+                Some(live_overlay),
+                [4, 5, 6],
+                &colors
+            ),
             Some(([4, 5, 6], OverlayClassification::Bridge)),
         );
         assert_eq!(
-            current_cell_radar_source(false, false, Some(live_overlay), [4, 5, 6], &colors),
+            current_cell_radar_source(
+                false,
+                [200, 200, 160],
+                false,
+                Some(live_overlay),
+                [4, 5, 6],
+                &colors
+            ),
             Some(([10, 30, 20], OverlayClassification::Other)),
             "a dirty visit must use the current OverlayData/header source",
         );
         assert_eq!(
-            current_cell_radar_source(false, false, None, [4, 5, 6], &colors),
+            current_cell_radar_source(false, [200, 200, 160], false, None, [4, 5, 6], &colors),
             None,
             "clearing an overlay restores the selected TMP source",
         );
@@ -680,8 +709,8 @@ mod radar_color_tests {
     }
 }
 
-#[cfg(test)]
-pub(super) fn test_radar_session(
+#[cfg(any(test, feature = "test-support"))]
+pub fn test_radar_session(
     mode: crate::sim::scenario_session::ScenarioGameMode,
 ) -> crate::sim::scenario_session::ScenarioSession {
     use crate::sim::scenario_session::{ScenarioDescriptor, ScenarioSession};

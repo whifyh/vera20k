@@ -91,7 +91,7 @@ impl Simulation {
                 self.substrate
                     .entities
                     .get(target)
-                    .is_some_and(live_assist_subject)
+                    .is_some_and(|e| live_assist_subject(&self.substrate.entities, e))
             });
         }
         self.session.battlefield_assist.air_support = air;
@@ -277,10 +277,12 @@ impl Simulation {
         aircraft: Option<&ObjectType>,
         rules: &RuleSet,
     ) -> bool {
-        let Some(target) = self.substrate.entities.get(id) else {
+        let Some((target, status)) = self.substrate.entities.get_with_status(id) else {
             return false;
         };
-        if !live_assist_subject(target) || target.in_limbo() {
+        if !live_assist_subject(&self.substrate.entities, target)
+            || self.substrate.entities.in_limbo(target.stable_id())
+        {
             return false;
         }
         let Some(aircraft) = aircraft else {
@@ -288,7 +290,12 @@ impl Simulation {
         };
         let terrain = self.map.resolved_terrain.as_ref();
         if aircraft.locomotor == LocomotorKind::Rocket || is_osprey(aircraft) {
-            return !air_movement::is_high_flying(target, terrain, Some((rules, &self.interner)));
+            return !air_movement::is_high_flying(
+                target,
+                status,
+                terrain,
+                Some((rules, &self.interner)),
+            );
         }
         if aircraft.land_targeting != 1 {
             return true;
@@ -299,6 +306,7 @@ impl Simulation {
         };
         let facts = combat_weapon::techno_target_facts(
             target,
+            status,
             target_type,
             terrain,
             false,
@@ -308,7 +316,7 @@ impl Simulation {
         );
         matches!(facts, combat_weapon::TargetFacts::Techno { cell_land_type, on_bridge: false, .. }
             if cell_land_type == LandType::Water.as_index() || cell_land_type == LandType::Beach.as_index())
-            && !air_movement::is_high_flying(target, terrain, Some((rules, &self.interner)))
+            && !air_movement::is_high_flying(target, status, terrain, Some((rules, &self.interner)))
             && combat_weapon::select_naval_targeting_weapon(aircraft, Some(&facts)) >= 0
     }
 
@@ -401,7 +409,7 @@ impl Simulation {
                 .substrate
                 .entities
                 .get(target)
-                .is_some_and(live_assist_subject)
+                .is_some_and(|e| live_assist_subject(&self.substrate.entities, e))
             {
                 self.withdraw_battlefield_strike_planes(
                     std::mem::take(&mut strike.aircraft),
@@ -426,9 +434,10 @@ impl Simulation {
             }
             strike.aircraft.retain(|&id| {
                 self.substrate.entities.get(id).is_some_and(|entity| {
-                    live_assist_subject(entity)
+                    live_assist_subject(&self.substrate.entities, entity)
                         && (is_rocket_in_flight(entity)
-                            || entity.attack_target.target() == Some(TargetKind::Entity(target)))
+                            || self.substrate.entities.attack_target_of(id)
+                                == Some(TargetKind::Entity(target)))
                 })
             });
             if was_attacking && strike.aircraft.is_empty() {
@@ -474,7 +483,11 @@ impl Simulation {
     ) -> Option<u64> {
         let target = self.substrate.entities.get(target)?;
         let terrain = self.map.resolved_terrain.as_ref();
-        let impact = ground_pose::object_get_coords(target, terrain);
+        let impact = ground_pose::object_get_coords(
+            target,
+            self.substrate.entities.on_bridge(target.stable_id()),
+            terrain,
+        );
         let (rx, ry) = self.airstrike_edge_seed(house)?;
         if !self.map_cell_in_bounds((rx as i16, ry as i16)) {
             return None;
@@ -546,12 +559,10 @@ impl Simulation {
         effects: &mut FrameEffects<'_>,
     ) {
         for id in aircraft {
-            if !self
-                .substrate
-                .entities
-                .get(id)
-                .is_some_and(|entity| live_assist_subject(entity) && !is_rocket_in_flight(entity))
-            {
+            if !self.substrate.entities.get(id).is_some_and(|entity| {
+                live_assist_subject(&self.substrate.entities, entity)
+                    && !is_rocket_in_flight(entity)
+            }) {
                 continue;
             }
             let _ = self.assign_target_represented(id, None, rules, effects);

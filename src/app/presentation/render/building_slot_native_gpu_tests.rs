@@ -146,6 +146,7 @@ impl SlotGpu {
                 &gpu.queue,
                 &batch,
                 sim.entities(),
+                false,
                 &assets,
                 &theater.unit_palette,
                 theater.extension,
@@ -506,7 +507,7 @@ fn retail_building_slot_matches_original_temporal_translucency() {
             .entities()
             .get(attacker)
             .unwrap()
-            .temporal
+            .temporal()
             .warp_target()
             == Some(fixture.plant)
     });
@@ -546,7 +547,7 @@ fn retail_building_slot_matches_original_temporal_translucency() {
                 .entities()
                 .get(attacker)
                 .unwrap()
-                .temporal
+                .temporal()
                 .warp_target()
                 .is_none()
         },

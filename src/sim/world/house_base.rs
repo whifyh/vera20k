@@ -8,7 +8,6 @@
 //! it is read as a filtered view ([`Simulation::house_absorbers`]).
 use super::*;
 use crate::map::resolved_terrain::ResolvedTerrainGrid;
-use crate::rules::ruleset::HouseCostFactors;
 use crate::sim::components::{DriveCoord, NavTargetRef};
 use crate::sim::dirty_cells::DirtyCells;
 use crate::sim::entity_store::EntityStore;
@@ -24,7 +23,7 @@ use crate::sim::power_system::PowerStates;
 use crate::sim::production::ProductionState;
 use crate::sim::projectile::ProjectileStore;
 use crate::sim::scenario_session::ScenarioSession;
-use crate::sim::team_script_vm::TeamScriptVm;
+use crate::sim::teams::TeamRoster;
 use crate::sim::terrain_object::TerrainObjectStore;
 use crate::sim::trigger_runtime::TriggerRuntime;
 use crate::sim::vision::FogState;
@@ -41,6 +40,23 @@ use crate::util::native_x87::NativeF32Bits;
 type CostFactors = [NativeF32Bits; 5];
 const UNIT_FACTORS: CostFactors = [NativeF32Bits::ONE; 5];
 
+#[derive(Debug, Clone, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+struct PlantRestrictions {
+    /// The registered building's type ID, the key Phobos' max-count map uses
+    /// (`pType->ArrayIndex`).
+    plant_type_id: String,
+    /// `FactoryPlant.AllowTypes=`; empty admits every type.
+    allow_types: Vec<String>,
+    /// `FactoryPlant.DisallowTypes=`; empty excludes nothing.
+    disallow_types: Vec<String>,
+    /// `FactoryPlant.MaxCount=`; negative is no limit.
+    max_count: i32,
+    /// The type's five cost bonuses, applied by `GetRestrictedFactoryPlantMult`
+    /// regardless of `FactoryPlant=`, as Phobos reads `pType->*CostBonus`
+    /// directly.
+    cost_bonuses: CostFactors,
+}
+
 /// Immutable rule projections retained beside the House registration. This
 /// lets Unlimbo, ChangeOwner and pointer expiry use the same inputs without a
 /// borrowed RuleSet or per-tick string lookup. Registration order is not list
@@ -50,12 +66,16 @@ struct RegisteredBuilding {
     id: u64,
     /// The type's cost bonuses when it is a `FactoryPlant=` type.
     plant: Option<CostFactors>,
+    /// Phobos restricted-plant metadata; `Some` keeps this building out of the
+    /// stock House+140 product and in the target-type-dependent list.
+    #[serde(default)]
+    plant_restrictions: Option<PlantRestrictions>,
     /// Immutable BuildingType+16B0 projection for lifecycle list callbacks.
     secret_lab: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub(crate) struct HouseBaseState {
+pub struct HouseBaseState {
     registrations: Vec<RegisteredBuilding>,
     /// Native House+68 (DynamicVectorClass, Items `+0x6C`, Count `+0x78`):
     /// Unlimbo appends (`0x00441553..0x00441594`), pointer expiry and
@@ -65,6 +85,10 @@ pub(crate) struct HouseBaseState {
     buildings: Vec<u64>,
     /// Native House+140, whose order determines each f32 multiplication/store.
     plants: Vec<u64>,
+    /// Phobos `HouseExt::RestrictedFactoryPlants`, in the same Unlimbo and
+    /// ChangeOwner order as House+140. Restricted plants never join `plants`.
+    #[serde(default)]
+    restricted_plants: Vec<u64>,
     /// House+110, appended441443/44908B, stable-removed448983/4FBB8E.
     secret_labs: Vec<u64>,
     /// Historical House+5498. Constructor4F5A53 stores zero; `4FD150`
@@ -76,6 +100,10 @@ impl std::hash::Hash for RegisteredBuilding {
     fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
         self.id.hash(state);
         self.plant.hash(state);
+        if let Some(restrictions) = &self.plant_restrictions {
+            b"phobos-factory-plant-restrictions-v1".hash(state);
+            restrictions.hash(state);
+        }
         if self.secret_lab {
             b"secret-lab-type-v382".hash(state);
         }
@@ -87,6 +115,10 @@ impl std::hash::Hash for HouseBaseState {
         self.registrations.hash(state);
         self.buildings.hash(state);
         self.plants.hash(state);
+        if !self.restricted_plants.is_empty() {
+            b"phobos-restricted-factory-plants-v1".hash(state);
+            self.restricted_plants.hash(state);
+        }
         self.radius.hash(state);
         if !self.secret_labs.is_empty() {
             b"house-secret-labs-v382".hash(state);
@@ -222,10 +254,24 @@ fn project_geometry(
 }
 
 impl RegisteredBuilding {
-    fn new(id: u64, object: &ObjectType) -> Self {
+    fn new(id: u64, object: &ObjectType, phobos: bool) -> Self {
+        let allow_types = object.factory_plant_allow_types();
+        let disallow_types = object.factory_plant_disallow_types();
+        // Phobos' Unlimbo hook (`0x441501`) tests only the two lists, not
+        // `FactoryPlant=`. With Phobos off the lists are not active.
+        let plant_restrictions = (phobos
+            && (!allow_types.is_empty() || !disallow_types.is_empty()))
+        .then(|| PlantRestrictions {
+            plant_type_id: object.id.clone(),
+            allow_types: allow_types.to_vec(),
+            disallow_types: disallow_types.to_vec(),
+            max_count: object.factory_plant_max_count(),
+            cost_bonuses: object.cost_bonuses,
+        });
         Self {
             id,
             plant: object.factory_plant.then_some(object.cost_bonuses),
+            plant_restrictions,
             secret_lab: object.secret_lab().enabled(),
         }
     }
@@ -259,9 +305,72 @@ impl HouseBaseState {
         factors
     }
 
+    /// Phobos `HouseExt::GetRestrictedFactoryPlantMult` for `object`: fold the
+    /// restricted plants that admit its type, cap each plant type at
+    /// `FactoryPlant.MaxCount`, then apply the target type's Ares
+    /// `FactoryPlant.Multiplier`. Native hook `0x711F39` multiplies the stock
+    /// FactoryPlant factor by this result.
+    pub(crate) fn restricted_factory_plant_factor(&self, object: &ObjectType) -> NativeF32Bits {
+        if self.restricted_plants.is_empty() {
+            return NativeF32Bits::ONE;
+        }
+        use crate::util::native_x87::MaskedX87Chop53 as X87;
+        let mut mult = NativeF32Bits::ONE;
+        let mut counts: std::collections::BTreeMap<&str, i32> = std::collections::BTreeMap::new();
+        for &id in &self.restricted_plants {
+            let Some(entry) = self.registration(id) else {
+                continue;
+            };
+            let Some(restrictions) = &entry.plant_restrictions else {
+                continue;
+            };
+            let count = counts
+                .get(restrictions.plant_type_id.as_str())
+                .copied()
+                .unwrap_or(0);
+            if restrictions.max_count > -1 && count >= restrictions.max_count {
+                continue;
+            }
+            if !restrictions.allow_types.is_empty()
+                && !restrictions
+                    .allow_types
+                    .iter()
+                    .any(|allowed| allowed.eq_ignore_ascii_case(&object.id))
+            {
+                continue;
+            }
+            if restrictions
+                .disallow_types
+                .iter()
+                .any(|denied| denied.eq_ignore_ascii_case(&object.id))
+            {
+                continue;
+            }
+            *counts
+                .entry(restrictions.plant_type_id.as_str())
+                .or_insert(0) += 1;
+            mult = multiply_factor(mult, restrictions.cost_bonuses[object.factor_slot()]);
+        }
+        let one = X87::load_f64(crate::util::native_x87::NativeF64Bits::ONE);
+        let discount = X87::sub(one, X87::load_f32(mult));
+        let factor = X87::store_f64_masked_chop(X87::sub(
+            one,
+            X87::mul(
+                discount,
+                X87::load_f64(object.ares_production().factory_plant_multiplier()),
+            ),
+        ));
+        X87::store_f32_masked_chop(X87::load_f64(factor))
+    }
+
     /// House+140 in vector order.
-    pub(crate) fn factory_plants(&self) -> &[u64] {
+    pub fn factory_plants(&self) -> &[u64] {
         &self.plants
+    }
+
+    /// Phobos `HouseExt::RestrictedFactoryPlants` in vector order.
+    pub fn restricted_factory_plants(&self) -> &[u64] {
+        &self.restricted_plants
     }
 
     /// House+110 in native vector order; no health/power filter at CanBuild.
@@ -270,7 +379,7 @@ impl HouseBaseState {
     }
 
     /// House+68 in vector order.
-    pub(crate) fn buildings(&self) -> &[u64] {
+    pub fn buildings(&self) -> &[u64] {
         &self.buildings
     }
 
@@ -310,22 +419,31 @@ impl HouseBaseState {
         //4FB9B0 stable-removes one matching pointer, then50BF60 recomputes.
         remove_first(&mut self.secret_labs, id);
         remove_first(&mut self.plants, id);
+        remove_first(&mut self.restricted_plants, id);
         remove_first(&mut self.buildings, id);
     }
 
     /// The appends Unlimbo (`0x004414F1..0x00441594`) and ChangeOwner's new
     /// House (`0x00449139..0x004491D2`) make: a `FactoryPlant=` type joins
     /// House+140 and the factors are recomputed (`0x0050BF60`), then the
-    /// building joins the House+68 tail. The two vectors have independent
-    /// lives.
+    /// building joins the House+68 tail. Phobos' Unlimbo hook `0x441501` keeps
+    /// a restricted plant out of House+140 and in its own list instead.
     fn append_membership(&mut self, id: u64) {
-        if self.registration(id).is_some_and(|entry| entry.secret_lab) {
+        let (secret_lab, restricted, plant) =
+            self.registration(id)
+                .map_or((false, false, false), |entry| {
+                    (
+                        entry.secret_lab,
+                        entry.plant_restrictions.is_some(),
+                        entry.plant.is_some(),
+                    )
+                });
+        if secret_lab {
             self.secret_labs.push(id);
         }
-        if self
-            .registration(id)
-            .is_some_and(|entry| entry.plant.is_some())
-        {
+        if restricted {
+            self.restricted_plants.push(id);
+        } else if plant {
             self.plants.push(id);
         }
         self.buildings.push(id);
@@ -374,7 +492,7 @@ impl Simulation {
             &mut self.house_alliances,
             &mut self.sound_events,
             &self.projectiles,
-            &self.team_script_vm,
+            &*self.team_script_vm,
             &mut self.houses,
             &mut self.reveal_viewers,
             &self.map,
@@ -408,7 +526,7 @@ pub(crate) fn trigger_auto_base_building(
     alliances: &mut HouseAlliances,
     sounds: &mut FrameChannel<SimSoundEvent>,
     projectiles: &ProjectileStore,
-    teams: &TeamScriptVm,
+    teams: &dyn TeamRoster,
     houses: &mut Houses,
     reveal_viewers: &mut RevealViewers,
     map: &WorldMap,
@@ -482,7 +600,7 @@ fn initialize_house_base_from_build_const(
     alliances: &mut HouseAlliances,
     sounds: &mut FrameChannel<SimSoundEvent>,
     projectiles: &ProjectileStore,
-    teams: &TeamScriptVm,
+    teams: &dyn TeamRoster,
     houses: &mut Houses,
     reveal_viewers: &mut RevealViewers,
     map: &WorldMap,
@@ -500,9 +618,8 @@ fn initialize_house_base_from_build_const(
         .iter()
         .rev()
         .find_map(|&id| {
-            let building = substrate.entities.get(id)?;
-            (!building.lifecycle.in_limbo() && building.seldom.type_facts.build_const_eligible())
-                .then_some(id)
+            let (building, status) = substrate.entities.get_with_status(id)?;
+            (!status.in_limbo() && building.seldom.type_facts.build_const_eligible()).then_some(id)
         });
     let Some(cell) = candidate.and_then(|id| raw_building_base_cell(&substrate.entities, id))
     else {
@@ -726,7 +843,7 @@ pub(super) fn move_ground_forces_to_base(
 /// Original RA2 (`ra2`) reads its centre coordinate itself, at height 0
 /// ([`HouseState::ra2_center_coord`]; Which_Zone `0x004EAD40`,
 /// PickRandomCellInZone `0x004ECA50`).
-pub(crate) fn house_base_coordinate(
+pub fn house_base_coordinate(
     houses: &Houses,
     owner: InternedId,
     cells: Option<&crate::map::resolved_terrain::NativeCellQuery<'_>>,
@@ -1025,10 +1142,11 @@ pub(crate) fn recalculate_house_base_geometry(
     let mut buildings = Vec::with_capacity(house.base_projection().buildings.len());
     if house.tracking().buildings() > 0 {
         for &id in house.base_projection().buildings() {
-            let Some(entity) = entities.get(id) else {
+            let Some((entity, core)) = entities.get_with_core(id) else {
                 continue;
             };
-            if entity.lifecycle.in_limbo() || entity.health.current() <= 0 {
+            let status = core.status();
+            if status.in_limbo() || !core.is_alive() {
                 continue;
             }
             let Some(object) = interner.object_type(entity.type_ref(), rules) else {
@@ -1036,7 +1154,11 @@ pub(crate) fn recalculate_house_base_geometry(
             };
             buildings.push(ProjectionBuilding {
                 cost: cost_of(interner, &*houses, owner, object, rules),
-                coord: crate::sim::movement::ground_pose::object_get_coords(entity, terrain),
+                coord: crate::sim::movement::ground_pose::object_get_coords(
+                    entity,
+                    status.on_bridge(),
+                    terrain,
+                ),
             });
         }
     }
@@ -1122,10 +1244,10 @@ pub(crate) fn determine_house_edge(
         let mut other = None;
         if house.tracking().buildings() != 0 {
             for &id in house.base_projection().buildings() {
-                let Some(entity) = entities.get(id) else {
+                let Some((entity, status)) = entities.get_with_status(id) else {
                     continue;
                 };
-                if entity.lifecycle.in_limbo() {
+                if status.in_limbo() {
                     continue;
                 }
                 if interner
@@ -1156,15 +1278,6 @@ pub(crate) fn determine_house_edge(
 }
 
 impl Simulation {
-    /// [`HouseState::cost_factors`] for `owner`. `None` without a House, which
-    /// takes Cost_Of's null-House arm (`0x00711F4E`, the raw cost).
-    pub(crate) fn house_cost_factors(
-        houses: &Houses,
-        owner: InternedId,
-    ) -> Option<HouseCostFactors> {
-        Some(houses.get(&owner)?.cost_factors())
-    }
-
     /// TechnoType virtual `+0x84` for `owner`'s House ([`RuleSet::cost_of`]).
     pub fn cost_of(&self, owner: InternedId, object: &ObjectType, rules: &RuleSet) -> i32 {
         cost_of(&self.interner, &self.houses, owner, object, rules)
@@ -1186,10 +1299,10 @@ pub fn cost_of(
         }),
         "a House's `Cost*Mult=` copy differs from its type's: project it at creation"
     );
-    rules.cost_of(
-        object,
-        crate::sim::world::Simulation::house_cost_factors(houses, owner).as_ref(),
-    )
+    let house = houses
+        .get(&owner)
+        .map(|house| house as &dyn crate::rules::ruleset::HouseCostFactorSource);
+    rules.cost_of_with(object, house)
 }
 
 /// House+0x98, the grinders, in registration order. Grinding+16AD
@@ -1391,7 +1504,7 @@ impl Simulation {
         else {
             return;
         };
-        let entry = RegisteredBuilding::new(id, object);
+        let entry = RegisteredBuilding::new(id, object, rules.phobos());
         let owner = entity.owner();
         if let Some(house) = houses.get_mut(&owner) {
             house.base_projection_mut().register(entry);
@@ -1584,14 +1697,14 @@ mod tests {
             &mut sim.map.ice_cracks,
             crate::map::resolved_terrain::test_flat_ground_grid(17),
         );
-        *sim.playfield_bounds = Some(crate::sim::cell_rect::PlayfieldBounds {
+        sim.playfield_bounds = Some(crate::sim::cell_rect::PlayfieldBounds {
             base: 8,
             off_fc: 0,
             off_100: 0,
             off_104: 8,
             off_108: 8,
         });
-        *sim.playfield_size_height = Some(8);
+        sim.playfield_size_height = Some(8);
         sim.session.set_map_width_for_test(17);
         sim.session.set_map_height_for_test(17);
         sim.session.set_binary_frame_for_test(100);
@@ -1762,14 +1875,14 @@ mod tests {
     fn native_home_fixture(input: &serde_json::Value) -> (Simulation, u64, InternedId) {
         let mut sim = native_map_fixture();
         if let Some(bounds) = input["bounds"].as_array() {
-            *sim.playfield_bounds = Some(crate::sim::cell_rect::PlayfieldBounds {
+            sim.playfield_bounds = Some(crate::sim::cell_rect::PlayfieldBounds {
                 base: bounds[0].as_i64().unwrap() as i32,
                 off_fc: bounds[2].as_i64().unwrap() as i32,
                 off_100: bounds[3].as_i64().unwrap() as i32,
                 off_104: bounds[4].as_i64().unwrap() as i32,
                 off_108: bounds[5].as_i64().unwrap() as i32,
             });
-            *sim.playfield_size_height = Some(bounds[1].as_i64().unwrap() as i32);
+            sim.playfield_size_height = Some(bounds[1].as_i64().unwrap() as i32);
         }
         let mut terrain = sim.map.resolved_terrain.take().unwrap();
         if let Some(cells) = input["cells"].as_array() {
@@ -1809,7 +1922,7 @@ mod tests {
             terrain,
             &[],
             map_size_diamond(sim.playfield_bounds(), sim.playfield_size_height()),
-            *sim.playfield_bounds,
+            sim.playfield_bounds,
         );
         let overrides = input["zone_overrides"].as_array();
         let base = zones.base_topology_mut_for_test();
@@ -1836,7 +1949,7 @@ mod tests {
                     zone["group"].as_u64().unwrap() as crate::sim::pathfinding::zone_map::ZoneId;
             }
         }
-        *sim.map.zone_grid = Some(zones.into());
+        sim.map.zone_grid = Some(zones.into());
         // Zone construction can stamp the same Dummy. Native replay starts
         // its ordinary-return chain AFTER that constructor, with these fields.
         terrain.stamp_dummy_cell_requested_coord(-7, 1);
@@ -1878,7 +1991,7 @@ mod tests {
         let id = 1;
         let rx = (current[0] / 256).max(0) as u16;
         let ry = (current[1] / 256).max(0) as u16;
-        let mut actor = GameEntity::new_at_frame_zero_for_test(
+        let (mut actor, mut hot) = GameEntity::new_at_frame_zero_for_test(
             id,
             rx,
             ry,
@@ -1904,9 +2017,10 @@ mod tests {
         actor
             .position
             .set_exact_z_leptons_for_test(Some(current[2]));
-        actor.set_on_bridge(input["on_bridge"].as_bool().unwrap_or(false));
-        sim.substrate.entities.insert(actor);
-        *sim.scenario_rng = crate::sim::rng::SimRng::new(input["seed"].as_u64().unwrap());
+        hot.status_mut_for_test()
+            .set_on_bridge_for_test(input["on_bridge"].as_bool().unwrap_or(false));
+        sim.substrate.entities.insert_pair((actor, hot));
+        sim.scenario_rng = crate::sim::rng::SimRng::new(input["seed"].as_u64().unwrap());
         (sim, id, owner)
     }
 
@@ -2077,6 +2191,7 @@ mod tests {
                 house.base_projection_mut().register(RegisteredBuilding {
                     id: u64::MAX,
                     plant: Some(factors),
+                    plant_restrictions: None,
                     secret_lab: false,
                 });
                 house.base_projection_mut().plants.push(u64::MAX);
@@ -2115,7 +2230,7 @@ mod tests {
                 }
                 let id = index as u64 + 1;
                 let type_ref = sim.interner.intern(&name);
-                let mut entity = GameEntity::new_at_frame_zero_for_test(
+                let (mut entity, mut hot) = GameEntity::new_at_frame_zero_for_test(
                     id,
                     (xyz[0] / 256) as u16,
                     (xyz[1] / 256) as u16,
@@ -2129,7 +2244,6 @@ mod tests {
                     0,
                     false,
                 );
-                entity.lifecycle.set_in_limbo_for_test(limbo);
                 entity
                     .position
                     .set_sub_x_for_test(SimFixed::from_num(xyz[0] % 256));
@@ -2137,7 +2251,10 @@ mod tests {
                     .position
                     .set_sub_y_for_test(SimFixed::from_num(xyz[1] % 256));
                 entity.position.set_exact_z_leptons_for_test(Some(xyz[2]));
-                sim.substrate.entities.insert(entity);
+                hot.status_mut_for_test()
+                    .lifecycle_mut_for_test()
+                    .set_in_limbo_for_test(limbo);
+                sim.substrate.entities.insert_pair((entity, hot));
                 ids.push(id);
             }
             let cell = (
@@ -2352,9 +2469,13 @@ mod tests {
                 &rules,
             )
             .unwrap();
-            let entity = sim.substrate.entities.get_mut(id).unwrap();
             if index == 1 {
-                entity.lifecycle.set_object_alive_for_test(false);
+                sim.substrate
+                    .entities
+                    .status_mut_for_test(id)
+                    .unwrap()
+                    .lifecycle_mut_for_test()
+                    .set_object_alive_for_test(false);
             }
             let result = sim.try_reveal_entity_with_context(
                 id,
@@ -2440,14 +2561,14 @@ mod tests {
         // that owner through the production map seam, which finishes the
         // deliberately pending post-deserialization hierarchy.
         let terrain = sim.map.resolved_terrain.as_ref().unwrap().clone();
-        *sim.map.overlay_grid = Some(crate::sim::overlay_grid::OverlayGrid::new(
+        sim.map.overlay_grid = Some(crate::sim::overlay_grid::OverlayGrid::new(
             terrain.width(),
             terrain.height(),
         ));
         let overlays = crate::rules::overlay_types::OverlayTypeRegistry::empty();
         sim.restore_map_authority_after_snapshot_load(&rules, &overlays, None)
             .expect("publish fixture map authority");
-        *sim.scenario_rng = crate::sim::rng::SimRng::new(0);
+        sim.scenario_rng = crate::sim::rng::SimRng::new(0);
         // Player load clears planning tokens (6370B0 / 70BF79), including the
         // empty tokens registered by these fixture buildings.
         crate::sim::world::planning::reset_planning_after_player_load(&mut sim.planning);
@@ -2526,6 +2647,7 @@ mod tests {
                 state.register(RegisteredBuilding {
                     id,
                     plant: Some(bonus),
+                    plant_restrictions: None,
                     secret_lab: false,
                 });
                 state.append_membership(id);
@@ -2548,6 +2670,77 @@ mod tests {
                 "native FactoryPlant count{count}"
             );
         }
+    }
+
+    /// Phobos `GetRestrictedFactoryPlantMult`: allow/disallow lists filter by
+    /// target type, `MaxCount` caps each plant type, and the result folds the
+    /// target's Ares multiplier (1.0 here, so the stock product remains).
+    #[test]
+    fn phobos_restricted_factory_plant_filters_targets_and_caps_count() {
+        let rules = RuleSet::from_ini(&crate::rules::ini_parser::IniFile::from_str(
+            "[BuildingTypes]\n0=PLANT\n1=TARGET\n2=OTHER\n\
+             [PLANT]\nFactoryPlant=yes\nBuildingsCostBonus=0.5\n\
+             FactoryPlant.AllowTypes=TARGET\n\
+             FactoryPlant.DisallowTypes=OTHER\n\
+             FactoryPlant.MaxCount=1\n\
+             [TARGET]\nCost=100\n\
+             [OTHER]\nCost=100\n",
+        ))
+        .unwrap();
+        let plant = rules.object("PLANT").unwrap();
+        let target = rules.object("TARGET").unwrap();
+        let other = rules.object("OTHER").unwrap();
+        let mut base = HouseBaseState::default();
+        for id in [1, 2] {
+            base.register(RegisteredBuilding::new(id, plant, true));
+            base.append_membership(id);
+        }
+        assert!(
+            base.factory_plants().is_empty(),
+            "a list-bearing plant stays out of House+140"
+        );
+        assert_eq!(base.restricted_factory_plants(), &[1_u64, 2]);
+        assert_eq!(
+            base.restricted_factory_plant_factor(target).bits(),
+            0.5_f32.to_bits(),
+            "one plant counts; the second hits MaxCount=1"
+        );
+        assert_eq!(
+            base.restricted_factory_plant_factor(other).bits(),
+            NativeF32Bits::ONE.bits(),
+            "DisallowTypes removes the plant for OTHER"
+        );
+        for entry in &mut base.registrations {
+            entry.plant_restrictions.as_mut().unwrap().max_count = -1;
+        }
+        assert_eq!(
+            base.restricted_factory_plant_factor(target).bits(),
+            0.25_f32.to_bits(),
+            "a negative MaxCount admits both plants"
+        );
+    }
+
+    /// Phobos off: the list keys are inert, so the plant stays a stock
+    /// FactoryPlant and no restricted factor reaches prices.
+    #[test]
+    fn phobos_off_keeps_factory_plant_lists_out_of_the_base() {
+        let rules = RuleSet::from_ini(&crate::rules::ini_parser::IniFile::from_str(
+            "[General]\nPhobos=no\n[BuildingTypes]\n0=PLANT\n\
+             [PLANT]\nFactoryPlant=yes\nBuildingsCostBonus=0.5\n\
+             FactoryPlant.AllowTypes=TARGET\n",
+        ))
+        .unwrap();
+        assert!(!rules.phobos());
+        let plant = rules.object("PLANT").unwrap();
+        let mut base = HouseBaseState::default();
+        base.register(RegisteredBuilding::new(1, plant, rules.phobos()));
+        base.append_membership(1);
+        assert!(base.restricted_factory_plants().is_empty());
+        assert_eq!(base.factory_plants(), &[1]);
+        assert_eq!(
+            base.restricted_factory_plant_factor(plant).bits(),
+            NativeF32Bits::ONE.bits()
+        );
     }
 }
 

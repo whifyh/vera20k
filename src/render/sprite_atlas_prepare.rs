@@ -51,9 +51,10 @@ mod chunk_tests {
     }
 }
 
-pub(crate) fn prepare_sprite_atlas(
+pub fn prepare_sprite_atlas(
     max_texture_dimension_2d: u32,
     entities: &crate::sim::entity_store::EntityStore,
+    has_miners: bool,
     asset_manager: &AssetManager,
     palette: &Palette,
     theater_ext: &str,
@@ -80,8 +81,14 @@ pub(crate) fn prepare_sprite_atlas(
     let collected = |type_id: &str, color| {
         previous_atlas.is_some_and(|atlas| atlas.covers_object(type_id, color))
     };
+    let drop_pod_images = drop_pod_object_pairs(entities, house_colors, rules, interner);
     let new_objects: HashSet<(String, HouseColorIndex)> =
         object_pairs(entities, house_colors, extra_building_types, interner)
+            .chain(
+                drop_pod_images
+                    .iter()
+                    .map(|(type_id, color)| (type_id.as_str(), *color)),
+            )
             .filter(|&(type_id, color)| !collected(type_id, color))
             .map(|(type_id, color)| (type_id.to_string(), color))
             .collect();
@@ -105,6 +112,7 @@ pub(crate) fn prepare_sprite_atlas(
     let mut object_sources = insert_new_object_keys(
         &mut needed,
         &new_objects,
+        &drop_pod_images,
         entities,
         interner,
         asset_manager,
@@ -834,7 +842,6 @@ pub(crate) fn prepare_sprite_atlas(
 
     // Rules and theater bindings are fixed for this atlas's lifetime; a
     // refresh retains its registered files and resident custom gather frames.
-    #[cfg(feature = "phobos")]
     if previous_atlas.is_none()
         && let Some(rules) = rules
     {
@@ -1161,6 +1168,8 @@ pub(crate) fn prepare_sprite_atlas(
             // VERA-only, experimental (docs/en/zoom-one-pass.md): what streams each
             // new frame's file at its own resolution, for a camera zoomed in.
             let mut hd_by_file = HashMap::new();
+            #[cfg(picture_budget)]
+            let mut redraw_by_file = HashMap::new();
             for range in &chunks {
                 let files = &file_order[range.clone()];
                 let mut indices: Vec<usize> = files
@@ -1191,6 +1200,10 @@ pub(crate) fn prepare_sprite_atlas(
                     if let Some(hd) = pictures.hd_source(new_frames[first].1) {
                         hd_by_file.insert(file.clone(), hd);
                     }
+                    #[cfg(picture_budget)]
+                    if let Some(redraw) = pictures.redraw_source(new_frames[first].1) {
+                        redraw_by_file.insert(file.clone(), redraw);
+                    }
                 }
                 if chunks.len() > 1 {
                     pictures.release(
@@ -1202,9 +1215,16 @@ pub(crate) fn prepare_sprite_atlas(
             let mut hd_files = HashSet::new();
             for (frame, _) in &new_frames {
                 let file = (frame.file.clone(), frame.size);
-                if hd_files.insert(file.clone())
-                    && let Some(hd) = hd_by_file.remove(&file)
-                {
+                if !hd_files.insert(file.clone()) {
+                    continue;
+                }
+                // The picture budget draws a frame again from its file once
+                // it emptied the frame's page (`sprite_atlas_budget.rs`).
+                #[cfg(picture_budget)]
+                if let Some((bytes, canvas)) = redraw_by_file.remove(&file) {
+                    prepared_pictures.redraw.push((file.clone(), bytes, canvas));
+                }
+                if let Some(hd) = hd_by_file.remove(&file) {
                     prepared_pictures.hd_sources.push((file, hd));
                 }
             }
@@ -1348,8 +1368,8 @@ pub(crate) fn prepare_sprite_atlas(
 
     // Step 2b: Render the harvest overlay frames once harvesters exist. Uses
     // anim.pal (effect palette) — no house color remap.
-    let load_harvest_overlay = !previous_atlas.is_some_and(|atlas| atlas.harvest_overlay_loaded)
-        && entities.values().any(|e| e.miner().is_some());
+    let load_harvest_overlay =
+        !previous_atlas.is_some_and(|atlas| atlas.harvest_overlay_loaded) && has_miners;
     if load_harvest_overlay {
         raster.harvest_overlay = harvest_overlay_source(asset_manager);
     }

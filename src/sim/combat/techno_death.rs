@@ -303,12 +303,15 @@ pub(crate) fn death_weapon_detonation(
     rules: &RuleSet,
     weapon_override: Option<&WeaponType>,
 ) -> Option<ProjectileDetonation> {
-    let entity = substrate.entities.get(id)?;
+    let (entity, status) = substrate.entities.get_with_status(id)?;
     let object = interner.object_type(entity.type_ref(), rules)?;
     let current_weapon =
         combat_weapon::current_weapon(entity, object, &substrate.entities, rules, interner);
-    let impact =
-        crate::sim::movement::ground_pose::object_get_coords(entity, resolved_terrain.as_ref());
+    let impact = crate::sim::movement::ground_pose::object_get_coords(
+        entity,
+        status.on_bridge(),
+        resolved_terrain.as_ref(),
+    );
     let DeathWeaponPayload {
         damage,
         warhead,
@@ -408,6 +411,10 @@ pub(super) fn throw_debris_for_death(
     origin: glam::IVec3,
     voxel_debris: &mut Vec<crate::sim::voxel_anim::VoxelDebrisSpawn>,
     explosion_effects: &mut Vec<ExplosionEffect>,
+    // `pThis->Transporter != nullptr`: Phobos' `0x702299` replacement returns
+    // `SkipGameCode` at its first line, so a techno still inside a transport
+    // throws no debris and costs no draw.
+    transported: bool,
 ) {
     use crate::sim::voxel_anim::{DebrisTypeData, throw_death_debris};
 
@@ -420,8 +427,13 @@ pub(super) fn throw_debris_for_death(
         min_debris: object_type.min_debris,
         debris_types: &debris_types,
         debris_maximums: &object_type.debris_maximums,
+        debris_minimums: &object_type.debris_minimums,
+        debris_types_limit: object_type.debris_types_limit,
+        phobos: rules.phobos(),
+        transported,
         debris_anim_count: object_type.debris_anims.len(),
         metallic_debris_count: rules.general.metallic_debris.len(),
+        kratos: rules.kratos_debris.voxel_debris_enabled(rules.kratos()),
     };
     // Native702443/70254B lifts SHP debris by20 leptons. Voxel74950C
     // applies its own10-lepton lift through the existing numeric owner.
@@ -510,6 +522,8 @@ impl<'r> DeathDebrisWorldHost<'_, 'r> {
         match source {
             ShpDebrisSource::TypeDebrisAnims => self.object_type.debris_anims.get(index),
             ShpDebrisSource::RulesMetallicDebris => self.rules.general.metallic_debris.get(index),
+            // Only the warhead debris host resolves this source.
+            ShpDebrisSource::WarheadDebrisAnims => None,
         }
         .map(String::as_str)
     }
@@ -552,7 +566,58 @@ impl crate::sim::voxel_anim::ShpDebrisHost for DeathDebrisWorldHost<'_, '_> {
             self.rules,
             name,
             self.anim_coord,
+            None,
             self.explosion_effects,
+            None,
+            None,
+        )
+    }
+
+    fn construct_kratos_metallic(
+        &mut self,
+        index: usize,
+        owner_house: Option<InternedId>,
+    ) -> Result<(), crate::util::native_x87::NativeX87Error> {
+        let name = self.debris_name(
+            crate::sim::voxel_anim::ShpDebrisSource::RulesMetallicDebris,
+            index,
+        );
+        let origin = self.voxel_origin;
+        let coord = crate::sim::anim_class::AnimWorldCoord {
+            x: origin.x,
+            y: origin.y,
+            z: origin.z,
+        };
+        emit_debris_anim(
+            self.object_placement_scope_depth,
+            &mut *self.substrate,
+            &mut *self.interner,
+            &mut *self.terrain_objects,
+            self.ore_growth_config,
+            &mut *self.ore_growth_state,
+            self.session,
+            &mut *self.rng,
+            &mut *self.native_unique_ids_slot,
+            &mut *self.lifecycle_test_events,
+            self.receiver_fixture,
+            &mut *self.sounds,
+            &mut *self.projectiles,
+            &mut *self.waves,
+            &mut *self.houses,
+            self.effect_anims,
+            &mut *self.resolved_terrain,
+            self.shared_cell_dummy,
+            &mut *self.overlay_grid,
+            &mut *self.smudge_grid_slot,
+            &mut *self.dirty_cells,
+            &mut *self.alpha_shapes,
+            self.rules,
+            name,
+            coord,
+            owner_house.map(crate::sim::combat::destruction_effects::DeathAnimFollowUp::Owner),
+            self.explosion_effects,
+            owner_house,
+            None,
         )
     }
 }
@@ -619,6 +684,7 @@ pub(super) enum ConcreteDeathSmudgePlan {
 /// or none) with a radar event, and a building only an `EVA.Lost` it sets,
 /// without one.
 #[cfg(test)]
+#[cfg(tests_sim_combat_d_z)]
 #[test]
 fn ares_unit_lost_lines_follow_eva_lost_and_the_score_gate() {
     use crate::rules::ini_parser::IniFile;

@@ -62,7 +62,7 @@ Optionale Kataloge behalten ihr bestehendes Verhalten bei fehlenden Dateien bei.
 
 ## Klassische Red Alert 2-Ordner-Mods
 
-Für einen ausgewählten Mod ohne Ladedeklarationen oder einen CnCNet-Client-Katalog sucht VERA im Mod selbst nach `rules.ini`, `art.ini`, `ai.ini` oder `mpmodes.ini`, einschließlich standardmäßig nummerierter `expandNN.mix`-Archive. Die RA2-Familie wird nur dann ausgewählt, wenn das Paket keine entsprechenden Yuri’s Revenge-Wurzeln oder nummerierten YR-Erweiterungsarchive enthält. Ein explizites benutzerdefiniertes INI-Profil hat Vorrang.
+Für einen ausgewählten Mod ohne Ladedeklarationen oder einen externen Client-Katalog sucht VERA im Mod selbst nach `rules.ini`, `art.ini`, `ai.ini` oder `mpmodes.ini`, einschließlich standardmäßig nummerierter `expandNN.mix`-Archive. Die RA2-Familie wird nur dann ausgewählt, wenn das Paket keine entsprechenden Yuri’s Revenge-Wurzeln oder nummerierten YR-Erweiterungsarchive enthält. Ein explizites benutzerdefiniertes INI-Profil hat Vorrang.
 
 In dieser Familie werden `rules.ini`, `art.ini` und `ai.ini` durch die normale Mod- und Installationssuche aufgelöst. `mpmodes.ini` benennt die eigentlichen Modus-INIs und Skirmish verwendet `missions.pkt` und `multi.mix` für den klassischen Kartenkatalog. Wenn Sie **Kein Mod** auswählen, kehren Sie zu den konfigurierten Installationsstandardwerten zurück.
 
@@ -82,32 +82,32 @@ Präfixe akzeptieren ASCII-Buchstaben, Ziffern, `_` und `-`. Die beiden Dateinam
 
 Die Mount-Befehl und die Fallback-Regeln ändern sich nicht. Erweiterungen werden weiterhin in absteigender numerischer Befehl bereitgestellt. Die Native-Language-, Master-, Cache-, Local-, Audio-, Conquer- und Cameo-Slots behalten ihre Namen. Ares behält seine eigenen Archivordnungsregeln bei. Nummerierte Karten- und Filmmedien behalten ihre Basis-Fallbacks `mapsNN.mix` und `moviesNN.mix` und VERA fügt nach dem ausgewählten Erweiterungsthemenarchiv weiterhin `theme.mix` hinzu. Es wird kein verzeichnisweiter Archivscan hinzugefügt.
 
-`[Extensions] Ares=yes` deklariert eine Anforderung, bevor der Start eine Spiel-INI liest. Wenn die Ares-Einstellung des Spielers auf „Auto“ eingestellt ist, wird für diesen Start der Ares-Wert verwendet. Off lehnt den Mod ab und erklärt, wie man ihn aktiviert. Die gespeicherte Player-Einstellung bleibt unverändert. Siehe [Ares](ares.md#the-ares-setting). Eine Deklaration lädt keine DLL und stellt keine fehlenden Dateien bereit. Ares ist derzeit die unterstützte Deklaration. Jede andere als erforderlich markierte Erweiterung wird abgelehnt, anstatt stillschweigend ignoriert zu werden.
+`[Extensions]` deklariert Erweiterungsanforderungen, bevor der Start eine Spiel-INI liest (`Ares=yes`, `Kratos=yes` oder `Phobos=yes`). Wenn die Einstellung des Spielers auf „Auto“ steht, wird die jeweilige Erweiterung für diesen Start aktiviert. „Aus“ lehnt den Mod ab und erklärt, wie man sie aktiviert. Die gespeicherte Einstellung bleibt unverändert. Siehe [Ares](ares.md#the-ares-setting), [Kratos](kratos.md) und [Phobos](phobos.md#the-phobos-switch). Eine Deklaration lädt keine DLL und stellt keine fehlenden Dateien bereit. Jede andere als erforderlich markierte Erweiterung wird abgelehnt, anstatt stillschweigend ignoriert zu werden.
 
 Der Prozess-Asset-Eigentümer friert die ausgewählten Dateien und Archivnamen ein. Die Wiederherstellung nutzt dieselbe Auswahl, anstatt ein geändertes Manifest erneut zu lesen oder anhand neu verfügbarer Dateien zu raten. Starten Sie neu, nachdem Sie die Definition eines Mods geändert haben.
 
 ## Host-Konfiguration
 
-Ohne die `[Files]`-Deklaration eines Mods kann `config.toml` INI-Roots auswählen:
+Ohne die `[Files]`-Deklaration eines Mods kann `VERA.INI` INI-Roots auswählen:
 
-```toml
-[ini]
-profile = "custom"
-rules = "example-rules.ini"
-art = "example-art.ini"
-ai = "example-ai.ini"
-sound = "example-sound.ini"
-eva = "example-eva.ini"
-theater_suffix = "example"
-theme = "example-theme.ini"
-battle = "example-battle.ini"
-mission = "example-mission.ini"
-mapsel = "example-mapselect.ini"
-modes = "example-modes.ini"
-map_catalog = "example-maps.pkt"
+```ini
+[INI]
+Profile=custom
+Rules=example-rules.ini
+Art=example-art.ini
+AI=example-ai.ini
+Sound=example-sound.ini
+EVA=example-eva.ini
+TheaterSuffix=example
+Theme=example-theme.ini
+Battle=example-battle.ini
+Mission=example-mission.ini
+MapSel=example-mapselect.ini
+Modes=example-modes.ini
+MapCatalog=example-maps.pkt
 ```
 
-`yr` ist das Standardprofil und verwendet das Standard-Triplett. `custom` erfordert alle drei Regel-/Art-/KI-Namen. `auto` validiert das Stammtriplett; es wird kein Mod entdeckt. Die optionalen Einträge verwenden dieselben Standardeinstellungen und dieselben Validierungen wie `[Files]`. Host-`[ini]`-Einstellungen wählen keine Archivnamen aus.
+`yr` ist das Standardprofil und verwendet das Standard-Triplett. `custom` erfordert alle drei Regel-/Art-/KI-Namen. `auto` validiert das Stammtriplett; es wird kein Mod entdeckt. Die optionalen Einträge verwenden dieselben Standardeinstellungen und dieselben Validierungen wie `[Files]`. Host-`[INI]`-Einstellungen wählen keine Archivnamen aus.
 
 ## Inspektion
 
@@ -118,7 +118,7 @@ asset ini-roots --ra2-dir <game directory> --mod-dir <mod directory>
 asset ini-get TEST Voxel --domain art --reader bool --default false --ra2-dir <game directory> --mod-dir <mod directory>
 ```
 
-`--mod-dir` liest das `mod.ini` dieses Ordners, überlagert seine Dateien und wendet seine Erweiterungsanforderung an. Der ausgewählte Mod des Desktops wird nicht verwendet. Ohne sie verwenden INI-Befehle die `[ini]`-Einstellungen des Hosts, es sei denn, `--ini-profile yr|auto|custom` ersetzt sie als Einheit. Ein benutzerdefiniertes CLI-Profil muss `--rules-ini`, `--art-ini` und `--ai-ini` zusammen bereitstellen.
+`--mod-dir` liest das `mod.ini` dieses Ordners, überlagert seine Dateien und wendet seine Erweiterungsanforderung an. Der ausgewählte Mod des Desktops wird nicht verwendet. Ohne sie verwenden INI-Befehle die `[INI]`-Einstellungen des Hosts, es sei denn, `--ini-profile yr|auto|custom` ersetzt sie als Einheit. Ein benutzerdefiniertes CLI-Profil muss `--rules-ini`, `--art-ini` und `--ai-ini` zusammen bereitstellen.
 
 `ini-roots --all-mixes` bleibt eine explizite, nur auf Tools beschränkte, umfassendere Suche, nicht die Bereitstellungsrichtlinie des Spiels. Quellnamen und Hashes beschreiben verbrauchte Eingaben; Sie stellen keine Kompatibilität mit einem ganzen Mod her.
 

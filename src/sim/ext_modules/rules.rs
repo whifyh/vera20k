@@ -37,7 +37,10 @@ use vera20k_wasm_ext::{
 };
 
 use super::vars::VarStore;
-use super::{FRAME_BUDGET, MAP_FRAME_BUDGET, MIN_BUDGET, ModuleSource, ONCE_BUDGET, SEAT_BUDGET};
+use super::{
+    BOT_FRAME_BUDGET, FRAME_BUDGET, MAP_FRAME_BUDGET, MIN_BUDGET, ModuleSource, ONCE_BUDGET,
+    SEAT_BUDGET,
+};
 
 /// A budget key's value: at most `ceiling`; below [`MIN_BUDGET`] it is an
 /// error naming the key.
@@ -52,6 +55,7 @@ fn checked_budget(key: &str, value: i64, ceiling: u64) -> Result<u64, String> {
 use crate::rules::ini_parser::{IniFile, IniSection};
 use crate::rules::native_processing::{ExtRulesHook, ExtRulesLayer};
 use crate::rules::ruleset::RuleSet;
+use crate::sim::headless_scenario::ScenarioModules;
 
 /// How a mod lets map modules show interface (`[VeraWasm] MapUI=`).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -156,18 +160,33 @@ impl WasmPolicy {
         })
     }
 
+    /// A bot's budget is the same for every bot and no key sets it (RFC
+    /// 0001 6j).
     pub const fn budget_of(&self, source: ModuleSource) -> u64 {
         match source {
             ModuleSource::Mod => self.budget,
             ModuleSource::Map => self.map_budget,
+            ModuleSource::Bot(_) => BOT_FRAME_BUDGET,
+        }
+    }
+
+    /// What each claimed seat adds to `source`'s budget: `SeatBudget=`,
+    /// nothing for a bot, whose one seat its own budget covers.
+    pub const fn seat_budget_of(&self, source: ModuleSource) -> u64 {
+        match source {
+            ModuleSource::Bot(_) => 0,
+            _ => self.seat_budget,
         }
     }
 
     /// The render-frame budget of the `ui.wasm` from `source`.
+    /// Player co-pilots always use the standard client frame budget,
+    /// independent of mod/map `[VeraWasm]` overrides.
     pub const fn ui_budget_of(&self, source: Source) -> u64 {
         match source {
             Source::Mod => self.ui_budget,
             Source::Map => self.map_ui_budget,
+            Source::Player => CLIENT_FRAME_BUDGET,
         }
     }
 }
@@ -175,6 +194,8 @@ impl WasmPolicy {
 /// A module loaded for a scenario, initialized during rules processing.
 pub(super) struct PreparedModule {
     pub(super) source: ModuleSource,
+    /// A bot's file name (`Slot::name`).
+    pub(super) name: Option<String>,
     pub(super) module: SimModule,
     pub(super) initialized: bool,
     /// The "mod AI" seats its memory limit counts ([`vera20k_wasm_ext::Limits::with_seats`]).
@@ -240,6 +261,7 @@ impl PreparedExtModules {
             let seats = if policy.controller { mod_ai_seats } else { 0 };
             modules.push(PreparedModule {
                 source: ModuleSource::Mod,
+                name: None,
                 module: SimModule::load(bytes, ModuleSource::Mod.limits().with_seats(seats))
                     .map_err(|e| format!("the mod's rules.wasm: {e}"))?,
                 initialized: false,
@@ -256,6 +278,7 @@ impl PreparedExtModules {
             }
             modules.push(PreparedModule {
                 source: ModuleSource::Map,
+                name: None,
                 module: SimModule::load(&bytes, ModuleSource::Map.limits())
                     .map_err(|e| format!("the map's rules module: {e}"))?,
                 initialized: false,
@@ -279,6 +302,53 @@ impl PreparedExtModules {
 
     pub fn policy(&self) -> &WasmPolicy {
         &self.policy
+    }
+
+    /// Reads the bots of `launch`'s seats (`bot_files::read_verified`) into
+    /// these modules ([`Self::add_bot`]), in seat order: only seats whose
+    /// computer the launch still seats, the ones its houses will be given to.
+    pub fn add_launch_bots(
+        &mut self,
+        launch: &crate::skirmish_launch::SkirmishLaunchSession,
+    ) -> Result<(), String> {
+        for (seat, _) in launch.bot_houses() {
+            let bytes = crate::bot_files::read_verified(seat)?;
+            self.add_bot(seat.raw_slot_index, &seat.file, &bytes)?;
+        }
+        Ok(())
+    }
+
+    /// Adds the bot module `bytes` for computer seat `seat` (its
+    /// `raw_slot_index`), from the file `name` (RFC 0001 6j). A bot never
+    /// runs at the rules stage and declares no variables, so one that
+    /// exports `on_rules` or has `vera.vars` entries cannot be seated. An
+    /// error is what the player is told; the match must not start.
+    pub fn add_bot(&mut self, seat: u8, name: &str, bytes: &[u8]) -> Result<(), String> {
+        let source = ModuleSource::Bot(seat);
+        let label = super::module_label(source, Some(name));
+        if self.modules.iter().any(|m| m.source == source) {
+            return Err(format!("{label}: the seat already has a bot"));
+        }
+        let module =
+            SimModule::load(bytes, source.limits()).map_err(|e| format!("{label}: {e}"))?;
+        if module.has_export(Export::Rules) {
+            return Err(format!(
+                "{label} exports on_rules; a bot does not run at the rules stage"
+            ));
+        }
+        if !module.vars().is_empty() {
+            return Err(format!(
+                "{label} declares variables (vera.vars); a bot declares none"
+            ));
+        }
+        self.modules.push(PreparedModule {
+            source,
+            name: Some(name.to_owned()),
+            module,
+            initialized: false,
+            memory_seats: 0,
+        });
+        Ok(())
     }
 
     /// The room switch "Allow automation" (`PersonalRules::automation_allowed`;
@@ -348,6 +418,52 @@ const fn source_of(layer: ExtRulesLayer) -> ModuleSource {
     }
 }
 
+/// The modules of a scenario load (`ScenarioPlugins::prepare_modules`):
+/// `mod_module`, else the selected mod's `rules.wasm` in `assets`, then the
+/// map's, under the rules root `mod_rules` the load selected.
+pub fn prepare_scenario_modules(
+    assets: &crate::assets::asset_manager::AssetManager,
+    mod_module: Option<&[u8]>,
+    mod_rules: &IniFile,
+    map: &IniFile,
+    player_budget: u32,
+    mod_ai_seats: usize,
+    automation_allowed: bool,
+) -> Result<Box<dyn ScenarioModules>, String> {
+    let mod_file;
+    let mod_module = match mod_module {
+        Some(bytes) => Some(bytes),
+        None => {
+            mod_file = PreparedExtModules::read_mod_file(assets)?;
+            mod_file.as_deref()
+        }
+    };
+    let mut prepared =
+        PreparedExtModules::load(mod_rules, mod_module, map, player_budget, mod_ai_seats)
+            .map_err(|error| format!("Wasm extension module: {error}"))?;
+    prepared.set_automation_allowed(automation_allowed);
+    Ok(Box::new(prepared))
+}
+
+impl ScenarioModules for PreparedExtModules {
+    fn add_launch_bots(
+        &mut self,
+        launch: &crate::skirmish_launch::SkirmishLaunchSession,
+    ) -> Result<(), String> {
+        PreparedExtModules::add_launch_bots(self, launch)
+    }
+
+    fn install(
+        self: Box<Self>,
+        sim: &mut crate::sim::world::Simulation,
+        rules: &RuleSet,
+        rules_ini: IniFile,
+    ) -> Result<(), String> {
+        use super::SimExtModulesExt;
+        sim.install_scenario_ext_modules(rules, *self, rules_ini)
+    }
+}
+
 impl ExtRulesHook for PreparedExtModules {
     fn runs_at(&self, layer: ExtRulesLayer) -> bool {
         let source = source_of(layer);
@@ -380,16 +496,28 @@ impl ExtRulesHook for PreparedExtModules {
                 in_rules: false,
                 ini: &mut self.ini,
             };
+            let start = host.log.len();
             prepared
                 .module
                 .call(Export::Init, ONCE_BUDGET, &mut host)
-                .map_err(|fault| format!("{source:?} module stopped in vera_init: {fault}"))?;
+                .map_err(|fault| {
+                    super::stop_reason(
+                        format!("{source:?} module stopped in vera_init: {fault}"),
+                        host.log[start..].last().map(String::as_str),
+                    )
+                })?;
             host.in_rules = true;
+            // Only this call's lines: `self.log` keeps every line of the
+            // rules stage, and nothing drops any before the match starts.
+            let start = host.log.len();
             prepared
                 .module
                 .call(Export::Rules, ONCE_BUDGET, &mut host)
                 .map_err(|fault| {
-                    format!("{source:?} module stopped in on_rules; its rules writes are incomplete: {fault}")
+                    super::stop_reason(
+                        format!("{source:?} module stopped in on_rules; its rules writes are incomplete: {fault}"),
+                        host.log[start..].last().map(String::as_str),
+                    )
                 })?;
             prepared.initialized = true;
         }
@@ -582,7 +710,7 @@ impl SimHost for RulesHost<'_> {
     }
 }
 
-#[cfg(all(test, tests_sim_c_g))]
+#[cfg(all(test, tests_sim_ext))]
 mod tests {
     use super::*;
 
@@ -602,5 +730,85 @@ mod tests {
         );
         let low = policy("[VeraWasm]\nMapUIBudget=19999\n").expect_err("refused");
         assert!(low.contains("MapUIBudget=19999"), "{low}");
+    }
+
+    /// The TypeScript SDK's line before its trap.
+    const ABORT: &str = "abort: Index out of range at assembly/index.ts:42:7";
+    /// Lines with characters the stop reason escapes.
+    const ESCAPED: &str = "第一行\n\"第二行\"";
+
+    /// Why a mod module whose `vera_init` and `on_rules` run `init` and
+    /// `rules` stops the rules load. `(log N)` logs line N: `init ran`,
+    /// [`ABORT`], 200 `x`, [`ESCAPED`] or 100 U+0001.
+    fn rules_stop(init: &str, rules: &str) -> String {
+        let (x, ctrl) = ("x".repeat(200), "\u{1}".repeat(100));
+        let lines = ["init ran", ABORT, &x, ESCAPED, &ctrl];
+        let (mut data, mut init, mut rules) = (String::new(), init.to_owned(), rules.to_owned());
+        for (index, line) in lines.into_iter().enumerate() {
+            let offset = index * 256;
+            let bytes: String = line.bytes().map(|b| format!("\\{b:02x}")).collect();
+            data += &format!("(data (i32.const {offset}) \"{bytes}\")\n");
+            let call = format!(
+                "(call $log (i32.const {offset}) (i32.const {}))",
+                line.len()
+            );
+            init = init.replace(&format!("(log {index})"), &call);
+            rules = rules.replace(&format!("(log {index})"), &call);
+        }
+        let module = wat::parse_str(format!(
+            r#"(module
+  (import "vera:sim@1.0" "log" (func $log (param i32 i32)))
+  (memory (export "memory") 1)
+  {data}
+  (func (export "vera_init") {init})
+  (func (export "on_rules") {rules}))"#
+        ))
+        .expect("test module parses");
+        let empty = IniFile::empty();
+        let mut modules = PreparedExtModules::load(&empty, Some(&module), &empty, 0, 0)
+            .expect("the module loads");
+        let rule_set = RuleSet::from_ini(&empty).expect("empty rules read");
+        match modules.on_rules(ExtRulesLayer::Mod, &empty, &rule_set) {
+            Err(reason) => reason,
+            Ok(_) => panic!("the module ran to the end"),
+        }
+    }
+
+    #[test]
+    fn a_rules_stop_quotes_the_last_line_the_module_logged_in_that_call() {
+        let in_rules = "Mod module stopped in on_rules; its rules writes are incomplete: \
+                        trapped: wasm `unreachable` instruction executed";
+        assert_eq!(
+            rules_stop("(log 0)", "(log 0) (log 1) unreachable"),
+            format!("{in_rules}; its last log line: {ABORT:?}")
+        );
+        // A line `vera_init` logged is not why `on_rules` stopped.
+        assert_eq!(rules_stop("(log 0)", "unreachable"), in_rules);
+        assert_eq!(
+            rules_stop("(log 1) unreachable", ""),
+            format!(
+                "Mod module stopped in vera_init: trapped: wasm `unreachable` instruction \
+                 executed; its last log line: {ABORT:?}"
+            )
+        );
+        // Line breaks and quotes are escaped; other characters stay.
+        assert_eq!(
+            rules_stop("", "(log 3) unreachable"),
+            format!("{in_rules}; its last log line: {ESCAPED:?}")
+        );
+        // At most SHOWN_LOG_CHARS characters once escaped: 160 `x`, or 32
+        // U+0001, each escaped as the 5 characters `\u{1}`.
+        let limit = super::super::SHOWN_LOG_CHARS;
+        assert_eq!(
+            rules_stop("", "(log 2) unreachable"),
+            format!("{in_rules}; its last log line: {:?}", "x".repeat(limit))
+        );
+        assert_eq!(
+            rules_stop("", "(log 4) unreachable"),
+            format!(
+                "{in_rules}; its last log line: {:?}",
+                "\u{1}".repeat(limit / 5)
+            )
+        );
     }
 }

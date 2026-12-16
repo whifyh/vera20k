@@ -82,11 +82,11 @@ fn retail_rules(native: &Value) -> Option<(RuleSet, OverlayTypeRegistry)> {
         .iter()
         .enumerate()
     {
-        assert_eq!(overlays.name(index as u8), name.as_str());
+        assert_eq!(overlays.name(index as u16), name.as_str());
     }
     for layer in initial["overlay_types"]["read_layers"].as_array().unwrap() {
         let flags = overlays
-            .flags(layer["index"].as_u64().unwrap() as u8)
+            .flags(layer["index"].as_u64().unwrap() as u16)
             .unwrap();
         assert_eq!(json!(flags.wall), layer["wall"]);
         assert_eq!(json!(flags.land.as_index()), layer["land"]);
@@ -145,6 +145,7 @@ fn assert_cells(world: &Simulation, rows: &Value, label: &str) {
     }
 }
 
+#[cfg(tests_sim_world_a_b)]
 #[test]
 fn native_ifv_bridge_impact_orders_live_selection_debris_ids_and_rng() {
     let native: Value = serde_json::from_str(crate::test_fixture::text(
@@ -164,7 +165,7 @@ fn native_ifv_bridge_impact_orders_live_selection_debris_ids_and_rng() {
             &mut world.metallic_debris,
             &rules,
         );
-        *world.map.bridge_state = Some(BridgeRuntimeState::from_resolved_terrain_with_map_size(
+        world.map.bridge_state = Some(BridgeRuntimeState::from_resolved_terrain_with_map_size(
             world.map.resolved_terrain.as_ref().unwrap(),
             true,
             rules.bridge_rules.strength,
@@ -194,8 +195,8 @@ fn native_ifv_bridge_impact_orders_live_selection_debris_ids_and_rng() {
         }
         assert_cells(&world, &row["initial"]["bridge_before"], name);
         let seed = row["supplied"]["scenario_rng_seed"].as_u64().unwrap();
-        *world.scenario_rng = SimRng::new(seed);
-        *world.native_unique_ids = Some(NativeUniqueIdCursor::test_at_current_value(
+        world.scenario_rng = SimRng::new(seed);
+        world.native_unique_ids = Some(NativeUniqueIdCursor::test_at_current_value(
             row["launch"]["unique_id"].as_u64().unwrap() as u32,
         ));
         world.session.set_binary_frame_for_test(

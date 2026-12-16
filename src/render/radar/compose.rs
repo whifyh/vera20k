@@ -28,7 +28,7 @@ pub(super) const PICTURE_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba
 /// One store over the composed terrain: an aperture pixel and its bytes.
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Pod, Zeroable)]
-pub(super) struct RadarStore {
+pub struct RadarStore {
     pixel: u32,
     color: u32,
 }
@@ -47,7 +47,7 @@ impl RadarStore {
         (self.pixel & 0xffff, self.pixel >> 16)
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     pub fn color(self) -> [u8; 4] {
         self.color.to_le_bytes()
     }
@@ -89,7 +89,7 @@ struct Params {
     pad: u32,
 }
 
-pub(crate) fn shader_source() -> String {
+pub fn shader_source() -> String {
     format!(
         "const APERTURE = vec2f({MINIMAP_WIDTH}.0, {MINIMAP_HEIGHT}.0);\n{}\n{}",
         crate::render::webgl::srgb_wgsl(),
@@ -183,6 +183,7 @@ pub(super) fn input_texture(
     format: wgpu::TextureFormat,
 ) -> wgpu::Texture {
     device.create_texture(&wgpu::TextureDescriptor {
+        texture_binding_view_dimension: None,
         label: Some(label),
         size: wgpu::Extent3d {
             width,
@@ -393,6 +394,7 @@ impl RadarCompositor {
     pub fn new(device: &wgpu::Device, queue: &wgpu::Queue, batch: &BatchRenderer) -> Self {
         let pipelines = Pipelines::new(device);
         let composite = device.create_texture(&wgpu::TextureDescriptor {
+            texture_binding_view_dimension: None,
             label: Some("Radar composite"),
             size: wgpu::Extent3d {
                 width: MINIMAP_WIDTH,

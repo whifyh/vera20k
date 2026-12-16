@@ -417,18 +417,15 @@ impl ConcreteMissionEffects for RepresentedConcreteMissionEffects<'_> {
                 self.rules,
             )
         });
-        let entity = sim
-            .substrate
-            .entities
-            .get(prepared.receiver)
-            .expect("preflight guaranteed receiver");
-        let changes = entity.attack_target.target() != requested;
+        let changes = sim.substrate.entities.attack_target_of(prepared.receiver) != requested;
         // Infantry51B20E..51B24F clears its firing latch and requests an
         // unforced idle action BEFORE Techno6FCDB0 reads/writes TarCom. The
         // current Doing must survive until Do_Action tests interruptibility.
         // What a Do_Action it ran left is applied when it returns, with
         // effects of its own as before; a receiver it refuses leaves the
-        // queue to the caller's own drain.
+        // queue to the caller's own drain. The Phobos FireOnce hook inside
+        // that path is reached only after Infantry51B1FB sees a changed
+        // target, so an unchanged null target leaves its flag untouched.
         if changes
             && infantry_target_change_action(
                 sim.playfield_bounds(),
@@ -444,13 +441,14 @@ impl ConcreteMissionEffects for RepresentedConcreteMissionEffects<'_> {
                 &sim.house_alliances,
                 &mut sim.lifecycle_test_events,
                 &mut sim.sound_events,
-                &sim.team_script_vm,
+                &*sim.team_script_vm,
                 &sim.houses,
                 &sim.map,
                 &sim.ares_firestorm,
                 &sim.trigger_runtime,
                 prepared.receiver,
                 self.rules,
+                requested.is_none(),
             )
         {
             sim.apply_call_follow_ups(self.rules, &mut crate::sim::world::FrameEffects::default());
@@ -496,10 +494,15 @@ impl ConcreteMissionEffects for RepresentedConcreteMissionEffects<'_> {
             requested,
             Some((self.rules, &sim.interner)),
         );
-        let entity = sim
+        let mission = sim
             .substrate
             .entities
-            .get_mut(prepared.receiver)
+            .mission(prepared.receiver)
+            .expect("preflight guaranteed receiver");
+        let (entity, attack_target, passive_scan) = sim
+            .substrate
+            .entities
+            .get_mut_with_target_and_passive_scan(prepared.receiver)
             .expect("preflight guaranteed receiver");
         if infantry {
             //51B2A2: a same-target assignment still invalidates Foot+5E0.
@@ -507,10 +510,13 @@ impl ConcreteMissionEffects for RepresentedConcreteMissionEffects<'_> {
         }
         if represented_assign_target_admitted(
             entity,
+            mission,
+            attack_target,
+            passive_scan,
             requested,
             stored,
             self.rules.ares_form(),
-            self.rules.npatch_fixes(),
+            self.rules.keeps_interrupted_burst(),
         ) {
             // `0x006FCF38..0x006FCF4E`: a stored NULL target reaches
             // SpawnManagerClass::SetTarget (`0x006B7B90`), dropping only its
@@ -518,8 +524,8 @@ impl ConcreteMissionEffects for RepresentedConcreteMissionEffects<'_> {
             if sim
                 .substrate
                 .entities
-                .get(prepared.receiver)
-                .is_some_and(|entity| entity.attack_target.target().is_none())
+                .attack_target_of(prepared.receiver)
+                .is_none()
             {
                 sim.substrate.clear_spawn_manager_target(prepared.receiver);
             }
@@ -653,7 +659,7 @@ impl ConcreteMissionEffects for RepresentedConcreteMissionEffects<'_> {
                 &sim.house_alliances,
                 &mut sim.lifecycle_test_events,
                 &mut sim.sound_events,
-                &sim.team_script_vm,
+                &*sim.team_script_vm,
                 &sim.houses,
                 sim.map.zone_grid.as_ref(),
                 &sim.map.path_grid,
@@ -796,7 +802,7 @@ impl Simulation {
             actor.category(),
             crate::map::entities::EntityCategory::Structure
         );
-        if actor.mission.current().known() == Some(super::MissionType::Selling) {
+        if substrate.entities.current_mission(receiver) == Some(super::MissionType::Selling) {
             return;
         }
         // Production callers carry rules. A bare-storage fixture without the
@@ -825,17 +831,17 @@ impl Simulation {
 /// surface-ship producer is Unit ReceiveDamage737E51, owned by world::sinking.
 /// Both borrowed stores are authoritative; the split permits synchronous wall
 /// expiry to use this same admission while other World fields are borrowed.
-pub(crate) fn assign_target_commits(
+pub fn assign_target_commits(
     entities: &EntityStore,
     terrain_objects: &BTreeMap<u64, TerrainObjectState>,
     requested: Option<TargetKind>,
 ) -> bool {
     match requested {
         Some(TargetKind::Entity(id)) => {
-            if let Some(target) = entities.get(id) {
-                target.lifecycle.object_alive()
-                    && target.health.current() != 0
-                    && !target.sinking.is_active()
+            if let Some((target, core)) = entities.get_with_core(id) {
+                core.status().is_object_alive()
+                    && core.health().current() != 0
+                    && !target.sinking().is_active()
                     && !(target.category() == crate::map::entities::EntityCategory::Infantry
                         && target.mission_leaf.as_infantry().is_some_and(|leaf| {
                             crate::sim::movement::infantry_action::in_death_sequence(leaf.doing())
@@ -880,7 +886,7 @@ pub(crate) fn assign_target_stored(
         && object.category() != crate::map::entities::EntityCategory::Structure
         && let Some(bunker) = object.bunker.link().installed_in()
         && let Some(actor) = entities.get(receiver)
-        && (actor.temporal.has_link()
+        && (actor.temporal().has_link()
             || types.is_some_and(|(rules, interner)| {
                 interner
                     .object_type_in_category(actor.type_ref(), actor.category().into(), rules)
@@ -912,6 +918,9 @@ pub(crate) fn assign_target_stored(
 /// use [`represented_assign_target_admitted`] for those.
 pub(crate) fn represented_assign_target(
     entity: &mut crate::sim::game_entity::GameEntity,
+    mission: crate::sim::mission::MissionCom,
+    attack_target: &mut crate::sim::combat::TarCom,
+    passive_scan: &mut crate::sim::world::PassiveScan,
     requested: Option<TargetKind>,
     ares: bool,
     npatch: bool,
@@ -920,7 +929,16 @@ pub(crate) fn represented_assign_target(
         !matches!(requested, Some(TargetKind::Entity(_))),
         "an object target needs assign_target_stored"
     );
-    represented_assign_target_admitted(entity, requested, requested, ares, npatch);
+    represented_assign_target_admitted(
+        entity,
+        mission,
+        attack_target,
+        passive_scan,
+        requested,
+        requested,
+        ares,
+        npatch,
+    );
 }
 
 /// The represented `Assign_Target` write set, entity-local; `stored` is
@@ -943,10 +961,14 @@ pub(crate) fn represented_assign_target(
 /// with the world to run [`crate::sim::world::Simulation::assign_target_fire_teardown`].
 ///
 /// `ares` is the game's `RuleSet::ares_form`: Ares keeps the burst index on a
-/// NULL target. `npatch` is `RuleSet::npatch`: NPatch keeps a MID-burst index
-/// (issue #2945) and still resets a completed one.
+/// NULL target. `npatch` is `RuleSet::keeps_interrupted_burst` (NPatch's
+/// fixes or VERA's Fix Original Gameplay Bugs): it keeps a MID-burst index
+/// (NPatch issue #2945) and still resets a completed one; Ares's wins.
 pub(crate) fn represented_assign_target_admitted(
     entity: &mut crate::sim::game_entity::GameEntity,
+    mission: crate::sim::mission::MissionCom,
+    attack_target: &mut crate::sim::combat::TarCom,
+    passive_scan: &mut crate::sim::world::PassiveScan,
     requested: Option<TargetKind>,
     stored: Option<TargetKind>,
     ares: bool,
@@ -957,10 +979,10 @@ pub(crate) fn represented_assign_target_admitted(
     // target assigned by an order or retaliation cannot inherit the provenance
     // of one the scanner picked. The scanner
     // re-sets the flag itself after calling this.
-    entity.passive_scan.clear_acquired();
+    passive_scan.clear_acquired();
     // The same-target early-out (`0x006FCDCC`, Infantry `0x0051B201`) compares
     // the requested pointer, before the liveness refusal.
-    if entity.attack_target.target() == requested {
+    if attack_target.target() == requested {
         return false;
     }
     // `0x006FCDEB..0x006FCE46`, the aircraft arm: a spawned aircraft with
@@ -971,7 +993,10 @@ pub(crate) fn represented_assign_target_admitted(
     // store) and keeps the ammo.
     let requested = if requested.is_some()
         && entity.seldom.type_facts.spawned_non_missile_aircraft()
-        && matches!(crate::sim::aircraft::attack_state(entity), Some(5..=9))
+        && matches!(
+            crate::sim::aircraft::attack_state(entity, mission),
+            Some(5..=9)
+        )
         && let Some(ammo) = entity.ammo_mut()
         && ammo.current() != 0
     {
@@ -989,13 +1014,14 @@ pub(crate) fn represented_assign_target_admitted(
         // reset let the next attack start a fresh burst inside the old
         // per-shot rearm, cycling Burst weapons past their full reload. The
         // interrupted burst resumes instead, so the full ROF still separates
-        // bursts; a completed index still resets.
+        // bursts; a completed index still resets. VERA's Fix Original
+        // Gameplay Bugs plays NPatch's form.
         if !ares && !(npatch && entity.seldom.weapon_burst.index() != 0) {
             entity.seldom.weapon_burst.reset();
         }
     }
     // The store (`0x006FCF3E`).
-    entity.attack_target.set(requested, note);
+    attack_target.set(requested, note);
     // `0x006FCF61..0x006FCF86`: InRange refuses a NULL target (`0x006F7237`).
     if requested.is_none() {
         entity.release_fire_particle_system();
@@ -1128,21 +1154,24 @@ impl ConcreteMissionEffects for RecordingConcreteMissionEffects {
             } => requested_target == requested,
             ConcreteSetterRequest::Destination { .. } => false,
         });
-        let entity = sim
+        let (entity, mut hot) = sim
             .substrate
             .entities
-            .get_mut(prepared.receiver)
+            .hot_slot_mut(prepared.receiver)
             .expect("preflight guaranteed receiver");
+        let mission = hot.mission();
         self.events.push(ConcreteEffectEvent::Target {
             receiver: prepared.receiver,
             requested,
-            mission_current: entity.mission.current(),
-            suspended_mission: entity.mission.suspended(),
+            mission_current: mission.current(),
+            suspended_mission: mission.suspended(),
             archived_target: entity.seldom.suspended_attack_target.target(),
             archived_destination: entity.navigation.suspended_nav_com(),
         });
-        if entity.attack_target.target() != requested {
-            entity.attack_target.set_for_test(requested);
+        let attack_target = hot.attack_target_mut();
+        if attack_target.target() != requested {
+            let note = entity.note_names();
+            attack_target.set(requested, note);
         }
     }
 
@@ -1162,16 +1191,17 @@ impl ConcreteMissionEffects for RecordingConcreteMissionEffects {
             } => destination == requested,
             ConcreteSetterRequest::Target { .. } => false,
         });
-        let entity = sim
+        let installed_target = sim.substrate.entities.attack_target_of(prepared.receiver);
+        let (entity, mission) = sim
             .substrate
             .entities
-            .get_mut(prepared.receiver)
+            .get_mut_with_mission(prepared.receiver)
             .expect("preflight guaranteed receiver");
         self.events.push(ConcreteEffectEvent::Destination {
             receiver: prepared.receiver,
             requested,
-            mission_current: entity.mission.current(),
-            installed_target: entity.attack_target.target(),
+            mission_current: mission.current(),
+            installed_target,
         });
         entity.navigation.set_nav_com_aux_for_test(None);
         entity.navigation.set_nav_com_for_test(requested);

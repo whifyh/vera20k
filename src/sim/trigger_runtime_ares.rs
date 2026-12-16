@@ -284,27 +284,13 @@ impl Simulation {
             context,
         )
     }
-
-    /// RaiseOwnerTagEvent (inlined in SWTypeExt::Activate 10032020 and
-    /// Deactivate 100325D0): `kind` with no object and the empty Cell on each
-    /// of `owner`'s House Tags, first to last, rereading the list. Each raise
-    /// ends its native caller's work on the Super: left for the world caller
-    /// ([`TagNote::AresSuper`], [`Self::raise_ares_owner_tags`]).
-    pub(crate) fn raise_ares_super_event(
-        &mut self,
-        owner: InternedId,
-        kind: i32,
-        source: AresEventSource,
-    ) {
-        raise_ares_super_event(&mut self.substrate.call_follow_ups, owner, kind, source)
-    }
 }
 
 /// RaiseOwnerTagEvent (inlined in SWTypeExt::Activate 10032020 and
 /// Deactivate 100325D0): `kind` with no object and the empty Cell on each
 /// of `owner`'s House Tags, first to last, rereading the list. Each raise
 /// ends its native caller's work on the Super: left for the world caller
-/// ([`TagNote::AresSuper`], [`Self::raise_ares_owner_tags`]).
+/// ([`TagNote::AresSuper`], [`Simulation::raise_ares_owner_tags`]).
 pub(crate) fn raise_ares_super_event(
     call_follow_ups: &mut CallFollowUps,
     owner: InternedId,
@@ -319,7 +305,7 @@ pub(crate) fn raise_ares_super_event(
 }
 
 impl Simulation {
-    /// The raise [`Self::raise_ares_super_event`] left, which the world
+    /// The raise [`raise_ares_super_event`] left, which the world
     /// caller makes.
     pub(super) fn raise_ares_owner_tags(
         &mut self,
@@ -442,11 +428,10 @@ pub(super) fn ares_execute_action(
             let Some(value) = value else {
                 return Some(false);
             };
-            if let Some(entity) = context
+            if let Some((entity, _)) = context
                 .input
                 .actor
-                .and_then(|id| entities.get_mut(id))
-                .filter(|entity| entity.lifecycle.object_alive())
+                .and_then(|id| entities.get_mut_if_with_status(id, |_, status| status.is_object_alive()))
             {
                 entity.assign_object_group(value);
             }
@@ -621,11 +606,12 @@ fn kill_driver_eligible(
     id: u64,
     rules: &RuleSet,
 ) -> bool {
-    entities.get(id).is_some_and(|foot| {
-        foot.health.current() > 0
-            && foot.lifecycle.object_alive()
-            && foot.lifecycle.cell_marked()
-            && !foot.lifecycle.in_limbo()
+    entities.get_with_core(id).is_some_and(|(foot, core)| {
+        let status = core.status();
+        core.is_alive()
+            && status.is_object_alive()
+            && status.cell_marked()
+            && !status.in_limbo()
             && !foot.driver_killed()
     }) && tag_contains_live_trigger(trigger_runtime, super::TagAttachment::Object(id), live)
         && ares_can_kill_driver(

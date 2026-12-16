@@ -32,9 +32,11 @@ impl GameEntity {
     /// Miner's hold, or, without one, the SlaveLink's. Native keeps one
     /// Storage per Techno, which both the Harvest missions fill (Unit and
     /// Infantry `Mission_Harvest`) and the pips read.
-    pub fn storage_bales(&self) -> &[crate::sim::miner::CargoBale] {
-        self.miner()
-            .map_or_else(|| self.seldom.slave.cargo(), |miner| miner.cargo())
+    pub fn storage_bales<'a>(
+        &'a self,
+        miner: Option<&'a crate::sim::miner::Miner>,
+    ) -> &'a [crate::sim::miner::CargoBale] {
+        miner.map_or_else(|| self.seldom.slave.cargo(), |miner| miner.cargo())
     }
 
     /// Base GetPipFillLevel708C30, virtual+2B8. This reads the existing
@@ -49,6 +51,7 @@ impl GameEntity {
     /// `MindControl.IgnoreSize=` is false. `None` reads the node count.
     pub fn techno_pip_fill_level(
         &self,
+        miner: Option<&crate::sim::miner::Miner>,
         object: &ObjectType,
         rules: &RuleSet,
         controlled_count: Option<i32>,
@@ -75,15 +78,9 @@ impl GameEntity {
                 // bales. Slave harvest pushes a level and deposit takes the
                 // hold; losing its master does not empty it. Raw fractional
                 // or negative slots and Weeder cargo production remain
-                // unavailable state. Custom simultaneous Miner/SlaveLink
-                // storage is not represented as one native hold: an infantry
-                // type with Harvester= or Enslaves= and Storage>0 gets a Miner
-                // (construction has no category gate), so a Full team fills
-                // that hold while Infantry Mission_Harvest (0x00522E70) here
-                // reads and fills the SlaveLink one. Its pips show full and it
-                // still digs up to Storage more levels, where native sees the
-                // load at 1.0 and goes to Guard. Retail has no such infantry.
-                (self.storage_bales().len() as i32, object.storage)
+                // unavailable state. A modded infantry harvester uses the
+                // same hold for reinforcement, harvest, deposit and pips.
+                (self.storage_bales(miner).len() as i32, object.storage)
             }
             PipScale::None | PipScale::Power => return 0,
         };
@@ -119,7 +116,7 @@ impl crate::sim::world::ObjectSubstrate {
         if self.has_miner(id) {
             self.update_miner(id, |miner| miner.add_bales(bale, amount));
         } else if let Some(entity) = self.entities.get_mut(id) {
-            entity.seldom.slave.add_bales(bale, amount);
+            entity.add_slave_bales(bale, amount);
         }
     }
 }

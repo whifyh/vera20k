@@ -15,6 +15,7 @@ use crate::rules::ruleset::RuleSet;
 use crate::sim::anim_class::AnimFollowUp;
 use crate::sim::anim_class::AnimStore;
 use crate::sim::anim_class::flaming_guy::anim_flaming_guy_ai;
+use crate::sim::anim_class::kratos_damage::kratos_anim_damage_pre_update;
 use crate::sim::anim_class::lifecycle::anim_absolute_coord;
 use crate::sim::anim_class::lifecycle::destroy_anim;
 use crate::sim::anim_class::spawn::anim_cell_overlay_fields;
@@ -88,6 +89,9 @@ struct AnimGates {
     paused: bool,
     rate_reload: u16,
     frame_timer: CdTimer,
+    /// Phobos `FiringAnim_Weapon` non-null: the anim is tracked by the
+    /// `0x423B95` firing-anim update.
+    firing_anim_tracked: bool,
 }
 
 impl AnimGates {
@@ -101,6 +105,7 @@ impl AnimGates {
             paused: anim.runtime.paused || anim.runtime.temporal_paused,
             rate_reload: anim.runtime.rate_reload,
             frame_timer: anim.runtime.frame_timer,
+            firing_anim_tracked: anim.firing_anim.is_some(),
         }
     }
 }
@@ -119,12 +124,13 @@ impl Simulation {
         let Some(anim) = self.anim(id) else {
             return Ok(false);
         };
-        let type_id = anim.type_id;
+        let mut type_id = anim.type_id;
+        let is_presentation = anim.is_presentation();
         let mut gates = AnimGates::of(anim);
         // Borrowed from the rules, not the world: the visit below mutates the
         // world while it reads the type. Found by the type id's handle, not
         // its name (VERA-only, same config).
-        let Some(config_handle) = self.interner.anim_type_config_handle(type_id, rules) else {
+        let Some(mut config_handle) = self.interner.anim_type_config_handle(type_id, rules) else {
             destroy_anim(
                 self.object_placement_scope_depth(),
                 &mut self.substrate,
@@ -154,13 +160,207 @@ impl Simulation {
             );
             return Ok(false);
         };
-        let config = rules.art().anim_config(config_handle);
+        let mut config = rules.art().anim_config(config_handle);
+
+        // Kratos `AnimClass_Update` hook (0x423AC0) runs `AnimStatus::OnUpdate`
+        // at the very entry of Anim AI, before every gate below. Only types
+        // whose frame/landing hook can act need its timers and creator latch.
+        let kratos_takeover =
+            rules.kratos() && rules.combat_damage.allow_anim_damage_take_over_by_kratos;
+        let kratos_damage_candidate = kratos_takeover && config.kratos_anim_damage_candidate();
+        if kratos_damage_candidate {
+            kratos_anim_damage_pre_update(
+                &self.substrate.entities,
+                &mut self.substrate.anims,
+                &self.session,
+                id,
+                config,
+            );
+        }
+
+        // Fast path for plain presentation local animations (muzzle flashes,
+        // impact puffs, trails) that have no world-affecting hooks.
+        if is_presentation
+            && super::store::is_local_anim_id(id)
+            && !(rules.ares() && !config.alpha_image.is_empty())
+            && !config.is_flaming_guy
+            && !gates.firing_anim_tracked
+            && !config.hide_if_no_ore
+            && config.make_infantry == -1
+            && !gates.bouncing
+            && config.trailer_anim.is_none()
+            && !config.is_veins
+            && !config.is_animated_tiberium
+            && !self.interner.is_drop_zone_anim(config_handle, rules)
+            && !kratos_damage_candidate
+        {
+            if gates.inactive {
+                if !super::lifecycle::try_destroy_presentation_anim(
+                    &mut self.substrate,
+                    &self.interner,
+                    &mut self.sound_events,
+                    self.map.resolved_terrain.as_ref(),
+                    id,
+                    rules,
+                    false,
+                ) {
+                    destroy_anim(
+                        self.object_placement_scope_depth(),
+                        &mut self.substrate,
+                        &mut self.interner,
+                        &self.building_upgrade_art_names,
+                        &mut self.terrain_objects,
+                        &self.ore_growth_config,
+                        &mut self.ore_growth_state,
+                        &self.session,
+                        &mut self.scenario_rng,
+                        &mut self.native_unique_ids,
+                        &mut self.fog,
+                        &mut self.lifecycle_test_events,
+                        &mut self.sound_events,
+                        &mut self.projectiles,
+                        &mut self.waves,
+                        &mut self.expiry_listeners,
+                        &mut self.map.resolved_terrain,
+                        &self.map.shared_cell_dummy,
+                        &mut self.map.overlay_grid,
+                        &mut self.map.smudge_grid,
+                        &mut self.dirty_cells,
+                        &self.power_states,
+                        &mut self.alpha_shapes,
+                        id,
+                        rules,
+                    );
+                }
+                return Ok(false);
+            }
+            if gates.first_ai_guard {
+                if let Some(anim) = self.substrate.anims.get_mut(id) {
+                    anim.runtime.first_ai_guard = false;
+                }
+                return Ok(false);
+            }
+            if gates.delay_remaining == 0 {
+                let current_frame = self.session.binary_frame() as i32;
+                let waits = gates.paused
+                    || gates.rate_reload == 0
+                    || !gates.frame_timer.expired(current_frame);
+                if waits {
+                    return Ok(false);
+                }
+                let Some(anim) = self.substrate.anims.get_mut(id) else {
+                    return Ok(false);
+                };
+                let next_frame = anim
+                    .runtime
+                    .current_frame
+                    .wrapping_add(anim.runtime.frame_step);
+                if !deals_frame_damage(config, anim) && !is_middle_frame(config, next_frame) {
+                    anim.runtime
+                        .frame_timer
+                        .start(current_frame, i32::from(anim.runtime.rate_reload));
+                    anim.runtime.current_frame = next_frame;
+                    match advance_anim_boundary(anim, config) {
+                        AnimBoundary::Continue | AnimBoundary::Bounce => return Ok(false),
+                        AnimBoundary::Loop if config.random_loop_delay.is_none() => {
+                            return Ok(false);
+                        }
+                        AnimBoundary::Complete if config.next.is_none() => {
+                            if !super::lifecycle::try_destroy_presentation_anim(
+                                &mut self.substrate,
+                                &self.interner,
+                                &mut self.sound_events,
+                                self.map.resolved_terrain.as_ref(),
+                                id,
+                                rules,
+                                true,
+                            ) {
+                                if let Some(anim) = self.substrate.anims.get_mut(id) {
+                                    anim.completed = true;
+                                }
+                                destroy_anim(
+                                    self.object_placement_scope_depth(),
+                                    &mut self.substrate,
+                                    &mut self.interner,
+                                    &self.building_upgrade_art_names,
+                                    &mut self.terrain_objects,
+                                    &self.ore_growth_config,
+                                    &mut self.ore_growth_state,
+                                    &self.session,
+                                    &mut self.scenario_rng,
+                                    &mut self.native_unique_ids,
+                                    &mut self.fog,
+                                    &mut self.lifecycle_test_events,
+                                    &mut self.sound_events,
+                                    &mut self.projectiles,
+                                    &mut self.waves,
+                                    &mut self.expiry_listeners,
+                                    &mut self.map.resolved_terrain,
+                                    &self.map.shared_cell_dummy,
+                                    &mut self.map.overlay_grid,
+                                    &mut self.map.smudge_grid,
+                                    &mut self.dirty_cells,
+                                    &self.power_states,
+                                    &mut self.alpha_shapes,
+                                    id,
+                                    rules,
+                                );
+                            }
+                            return Ok(false);
+                        }
+                        AnimBoundary::Loop => {
+                            if let Some((low, high)) = config.random_loop_delay {
+                                let delay = self.scenario_rng.next_range_i32_inclusive(low, high);
+                                if let Some(anim) = self.substrate.anims.get_mut(id) {
+                                    anim.runtime.delay_remaining = delay;
+                                }
+                            }
+                            return Ok(false);
+                        }
+                        AnimBoundary::Complete => {
+                            if let Some(next) = config.next.as_deref() {
+                                switch_anim_type(
+                                    self.object_placement_scope_depth(),
+                                    &mut self.substrate,
+                                    &mut self.interner,
+                                    &self.building_upgrade_art_names,
+                                    &mut self.terrain_objects,
+                                    &self.ore_growth_config,
+                                    &mut self.ore_growth_state,
+                                    &self.session,
+                                    &mut self.scenario_rng,
+                                    &mut self.native_unique_ids,
+                                    &mut self.fog,
+                                    &mut self.lifecycle_test_events,
+                                    &mut self.sound_events,
+                                    &mut self.projectiles,
+                                    &mut self.waves,
+                                    &mut self.expiry_listeners,
+                                    &mut self.map.resolved_terrain,
+                                    &self.map.shared_cell_dummy,
+                                    &mut self.map.overlay_grid,
+                                    &mut self.map.smudge_grid,
+                                    &mut self.dirty_cells,
+                                    &self.power_states,
+                                    &mut self.alpha_shapes,
+                                    id,
+                                    next,
+                                    rules,
+                                    overlay_registry,
+                                );
+                            }
+                            return Ok(false);
+                        }
+                    }
+                }
+            }
+        }
 
         // Ares `AnimClass_Update_AlphaLight` (hook `0x00423B0B`,
         // `Ares.dll 100476C0`) moves a glow before the flaming-guy test; a
         // flaming guy's moves at the head of its ObjectClass::AI
         // (`anim_flaming_guy_ai`).
-        if rules.ares() && !config.is_flaming_guy {
+        if rules.ares() && !config.is_flaming_guy && !config.alpha_image.is_empty() {
             self.update_alpha_shape(id, ObjectKind::Anim, rules);
         }
         //423B17/423B1E precede the ordinary first-AI, delay and timer gates.
@@ -200,6 +400,34 @@ impl Simulation {
             };
             gates = reread;
         }
+        // Phobos `AnimClass_AI_Early` (`0x423B95`, `Ext/Anim/Hooks.cpp:14-34`):
+        // before the HideIfNoOre rewrite, an anim whose firing weapon set
+        // `Anim.Update=` follows its owner's facing and muzzle. The type may
+        // change, so the config and the stored Location are re-read here for
+        // the rest of the visit, as native reads `pThis->Type` and
+        // `GetCell()` afresh after the hook.
+        if gates.firing_anim_tracked {
+            if let Some(new_type) = super::firing_anim::update_as_firing_anim(
+                &self.substrate.entities,
+                &mut self.substrate.anims,
+                &mut self.interner,
+                &self.session,
+                &self.terrain_objects,
+                self.map.resolved_terrain.as_ref(),
+                id,
+                rules,
+            ) {
+                type_id = new_type;
+                if let Some(handle) = self.interner.anim_type_config_handle(type_id, rules) {
+                    config_handle = handle;
+                    config = rules.art().anim_config(config_handle);
+                }
+            }
+            let Some(reread) = self.anim(id).map(AnimGates::of) else {
+                return Ok(false);
+            };
+            gates = reread;
+        }
         // HideIfNoOre and the MakeInfantry mark read the stored Location
         // (`+0x9C`, `0x00423BD6..0x00423BFD`), not GetCoords: an owner-attached
         // anim stores an owner-relative delta there.
@@ -223,14 +451,17 @@ impl Simulation {
                 rules,
                 overlay_registry,
             )?;
-            // Phobos' `AnimClass_AI_Early @ 0x423B95` replacement keeps the same
-            // gate and compares instead: `GetContainedTiberiumValue() <=
-            // abs(HideIfNoOre.Threshold)`. `wrapping_abs` keeps the native
-            // two's-complement result for INT_MIN, where C++'s `abs` overflows.
-            #[cfg(feature = "phobos")]
-            let hidden = value <= config.hide_if_no_ore_threshold.wrapping_abs();
-            #[cfg(not(feature = "phobos"))]
-            let hidden = value == 0;
+            // Phobos' `AnimClass_AI_Early @ 0x423B95` replacement keeps the
+            // same gate and compares instead: `GetContainedTiberiumValue() <=
+            // abs(HideIfNoOre.Threshold)`. A game with Phobos off keeps the
+            // stock equality, so retail data still hides only at zero.
+            // `wrapping_abs` keeps the native two's-complement result for
+            // INT_MIN, where C++'s `abs` overflows.
+            let hidden = if rules.phobos() {
+                value <= config.hide_if_no_ore_threshold.wrapping_abs()
+            } else {
+                value == 0
+            };
             self.substrate.set_anim_hidden(id, hidden);
         }
 
@@ -270,7 +501,8 @@ impl Simulation {
                 config.trailer_seperation,
                 rules.ares(),
             )
-            && !self.substrate.pending_delete.contains_object(&id)
+            && (super::store::is_local_anim_id(id)
+                || !self.substrate.pending_delete.contains_object(&id))
             && rules.art().anim_runtime_config(trailer_name).is_some()
         {
             // The trailer spawns at GetCoords after the body moved the anim.
@@ -310,6 +542,13 @@ impl Simulation {
             // a mod's trailer can be unbindable here. It is then not spawned.
             let constructor =
                 effect_anim_constructor(&self.interner, &self.effect_anims, rules, trailer_type);
+            // Kratos hook 0x4242E1 copies the parent anim's Owner onto the
+            // trailer it constructs.
+            let kratos_owner = if rules.kratos() {
+                self.anim(id).and_then(|anim| anim.owner_house)
+            } else {
+                None
+            };
             match spawn_anim_at_world_with_constructor(
                 self.object_placement_scope_depth(),
                 &mut self.substrate,
@@ -335,7 +574,11 @@ impl Simulation {
                 world_coord,
                 constructor,
             ) {
-                Ok(_) => {}
+                Ok(spawned) => {
+                    if let Some(house) = kratos_owner {
+                        self.substrate.set_anim_owner_house(spawned, house);
+                    }
+                }
                 Err(error) => log::warn!("trailer animation not spawned: {error}"),
             }
             let Some(reread) = self.anim(id).map(AnimGates::of) else {
@@ -468,8 +711,56 @@ impl Simulation {
         }
         // AnimAI4243AE..4243B6 checks Object+90 after first-AI/delay.
         // FlamingGuyAI can retire this receiver before the ordinary tail.
-        if self.substrate.pending_delete.contains_object(&id) {
+        if !super::store::is_local_anim_id(id) && self.substrate.pending_delete.contains_object(&id)
+        {
             return Ok(false);
+        }
+        // Phobos `AnimExt::VeinAttackAI` (hook 0x4243BC): an `IsVeins=`
+        // animation owns its cell's veinhole attack, not CellAnim identity.
+        if config.is_veins {
+            let Some(location) = anim_absolute_coord(
+                &self.substrate.entities,
+                &self.substrate.anims,
+                self.map.resolved_terrain.as_ref(),
+                id,
+            ) else {
+                return Ok(false);
+            };
+            let plan = crate::sim::veinhole::plan_anim_attack(
+                &self.map,
+                &self.substrate,
+                &mut self.interner,
+                &self.session,
+                rules,
+                location,
+            );
+            if let Some(warhead) = plan.warhead {
+                let registry = rules.overlay_registry();
+                for target_id in plan.targets {
+                    let event = crate::sim::combat::EntityDamageEvent::direct_receiver(
+                        target_id,
+                        plan.damage,
+                        0,
+                        crate::sim::combat::RAD_NO_ATTACKER,
+                        None,
+                        warhead,
+                        crate::sim::combat::ReceiverCallFlags {
+                            ignore_defenses: false,
+                            arg6: false,
+                        },
+                    );
+                    self.commit_direct_damage_receiver(rules, Some(registry), event, frame_effects);
+                }
+            }
+            if !plan.keep_alive {
+                // `AnimClass::Limbo` clears the cell flag when the vein attack
+                // stops being valid, after this frame's damage loop.
+                self.terrain_objects.detach_vein_anim(plan.cell);
+                if let Some(anim) = self.substrate.anims.get_mut(id) {
+                    anim.runtime.inactive = true;
+                }
+                return Ok(false);
+            }
         }
         // AnimAI4243BC..424427: compare the exact CellAnim type at virtual
         // GetCoords minus384 in XY. A mismatch writes inactive but falls
@@ -529,11 +820,28 @@ impl Simulation {
         // with either reads the anim again after each, as a callback may
         // have retired it.
         let mut bridge_state_changed = false;
-        let boundary = if !deals_frame_damage(config, anim) && !reaches_middle(config, anim) {
+        let boundary = if !kratos_damage_candidate
+            && !deals_frame_damage(config, anim)
+            && !reaches_middle(config, anim)
+        {
             advance_anim_boundary(anim, config)
         } else {
-            bridge_state_changed =
-                self.anim_frame_damage(id, config, rules, overlay_registry, frame_effects);
+            bridge_state_changed = if kratos_damage_candidate {
+                // Kratos 0x424513 hook: `Explosion_Damage()` replaces stock
+                // damage and the Ares Damage.Delay hook, then resumes at
+                // 0x42464C (ObjectAlive check + Middle + boundary).
+                self.kratos_anim_damage(
+                    id,
+                    config,
+                    rules,
+                    false,
+                    false,
+                    overlay_registry,
+                    frame_effects,
+                )
+            } else {
+                self.anim_frame_damage(id, config, rules, overlay_registry, frame_effects)
+            };
             // AnimAI42464C checks only ObjectAlive after receiver callbacks.
             // Ordinary Anim retirement queues retained storage; scalar deletion
             // removes it. Owner expiry's inactive byte is a later-visit gate.
@@ -804,7 +1112,7 @@ impl Simulation {
                 .as_deref()
                 .and_then(|name| rules.weapon(name))
             {
-                ares_anim_weapon_detonation(
+                anim_weapon_detonation(
                     &self.substrate.entities,
                     &self.substrate.anims,
                     &mut self.substrate.call_follow_ups,
@@ -813,6 +1121,10 @@ impl Simulation {
                     id,
                     weapon,
                     whole,
+                    None,
+                    crate::sim::combat::RAD_NO_ATTACKER,
+                    None,
+                    false,
                     overlay_registry.is_some(),
                 );
                 self.apply_call_follow_ups(rules, effects);
@@ -888,7 +1200,7 @@ impl Simulation {
 /// as its last act ([`crate::sim::world::CallFollowUp::LogicDetonation`]),
 /// which the caller applies right after the call. `registry`: whether the
 /// caller passed the overlay types.
-fn ares_anim_weapon_detonation(
+pub(super) fn anim_weapon_detonation(
     entities: &EntityStore,
     anims: &AnimStore,
     call_follow_ups: &mut CallFollowUps,
@@ -897,15 +1209,27 @@ fn ares_anim_weapon_detonation(
     id: AnimId,
     weapon: &crate::rules::weapon_type::WeaponType,
     damage: i32,
+    location: Option<crate::sim::projectile::ProjectileCoord>,
+    source_id: u64,
+    source_house: Option<InternedId>,
+    force_bright: bool,
     registry: bool,
 ) {
-    let (Some(warhead), Some(coord)) = (
-        weapon.warhead.as_deref(),
-        anim_absolute_coord(entities, anims, map.resolved_terrain.as_ref(), id),
-    ) else {
+    let Some(warhead) = weapon.warhead.as_deref() else {
         return;
     };
-    let impact = crate::sim::projectile::ProjectileCoord::new(coord.x, coord.y, coord.z);
+    let coord = match location {
+        Some(coord) => coord,
+        None => {
+            let Some(coord) =
+                anim_absolute_coord(entities, anims, map.resolved_terrain.as_ref(), id)
+            else {
+                return;
+            };
+            crate::sim::projectile::ProjectileCoord::new(coord.x, coord.y, coord.z)
+        }
+    };
+    let impact = coord;
     let (rx, ry) = (coord.x.div_euclid(256), coord.y.div_euclid(256));
     let target = match (u16::try_from(rx), u16::try_from(ry)) {
         (Ok(rx), Ok(ry)) => crate::sim::projectile::ProjectileTarget::looked_up_cell(
@@ -919,12 +1243,13 @@ fn ares_anim_weapon_detonation(
         damage,
         interner.intern(warhead),
         weapon.projectile.as_deref().map(|id| interner.intern(id)),
-        weapon.bright,
+        weapon.bright || force_bright,
     )
+    .with_kratos_source_house(source_house)
     .with_installed_weapon(Some(interner.intern(&weapon.id)));
     let detonation = crate::sim::projectile::ProjectileDetonation {
         projectile_id: id,
-        source_id: crate::sim::combat::RAD_NO_ATTACKER,
+        source_id,
         target,
         impact,
         payload,
@@ -952,9 +1277,10 @@ impl Simulation {
     ///    then Unlimbo (vt+0xD8) at the Location facing `0x60` (`0x00424A42`).
     /// 5. A refused Unlimbo steps the stage (`+0xAC`) back one and keeps the
     ///    anim (`0x00424B23`): its next completed frame tries again with a
-    ///    new object. The refused one stays in limbo, as it does natively.
-    ///    With Ares the refused one is UnInit and the anim ends (below);
-    ///    with NPatch it is freed and the retry still happens (below).
+    ///    new object. Natively the refused one stays in limbo for good, one
+    ///    leaked object per completed frame; VERA frees it, as NPatch does
+    ///    (below), and the retry still happens. With Ares the refused one is
+    ///    UnInit and the anim ends (below).
     /// 6. Placed where the anim's cell (GetCoords, `0x005657A0`) carries the
     ///    bridge flag (`+0x140 & 0x100`) and the Location is above the cell's
     ///    GetCoords Z (`0x00486840`), it moves onto the deck: Mark(UP),
@@ -1066,15 +1392,17 @@ impl Simulation {
                 );
                 return true;
             }
-            // NPATCH (NPExt bug-fix changelog item 4, issue #2934): natively
-            // the refused creation stays in limbo while the anim retries with
-            // a fresh allocation on every completed frame, so a mutation over
-            // an occupied cell leaks one object per frame until the game
-            // stalls. Under NPatch the failed creation is freed; the anim
-            // still steps back and retries below.
-            if rules.npatch_fixes() {
-                self.discard_constructed_limbo(infantry, rules, frame_effects);
-            }
+            // VERA fix, as NPATCH (NPExt bug-fix changelog item 4, issue
+            // #2934): natively the refused creation stays in limbo while the
+            // anim retries with a fresh allocation on every completed frame,
+            // so a mutation over an occupied cell leaks one object per frame
+            // until the game stalls. Every game frees the failed creation:
+            // its stable ID and constructor draw stay spent, and its house's
+            // tracked counts (Remove_Tracking) no longer hold it. The world
+            // loses only the leaked object, its count and its planning
+            // token (docs/en/npatch-fixes-movement-control.md, #2934). The
+            // anim still steps back and retries below.
+            self.discard_constructed_limbo(infantry, rules, frame_effects);
             if let Some(anim) = self.substrate.anims.get_mut(id) {
                 anim.runtime.current_frame = anim.runtime.current_frame.wrapping_sub(1);
             }
@@ -1118,8 +1446,8 @@ impl Simulation {
                 rules,
                 overlay_registry,
             );
-            if let Some(entity) = self.substrate.entities.get_mut(infantry) {
-                entity.on_bridge.store(true);
+            if let Some(status) = self.substrate.entities.status_mut(infantry) {
+                status.on_bridge_mut().store(true);
             }
             foot_mark_put(
                 self.playfield_bounds(),
@@ -1146,16 +1474,19 @@ impl Simulation {
             .houses
             .get(&owner)
             .is_some_and(|house| house.is_human());
-        if !human && let Some(entity) = self.substrate.entities.get_mut(infantry) {
+        if !human
+            && let Some((entity, mission)) = self.substrate.entities.get_mut_with_mission(infantry)
+        {
             crate::sim::mission::authority::queue_entity_mission_deferred(
                 entity,
+                mission,
                 crate::sim::mission::MissionId::from_known(crate::sim::mission::MissionType::Hunt),
             );
         }
         true
     }
 
-    fn choose_anim_rate(
+    pub(crate) fn choose_anim_rate(
         session: &ScenarioSession,
         scenario_rng: &mut SimRng,
         config: &AnimTypeRuntimeConfig,
@@ -1981,7 +2312,7 @@ pub(super) fn switch_anim_type(
 /// The damage step's gate (`AnimClass::AI 0x00424513..0x00424532`): the
 /// type's Damage is above zero (zero, negative and unordered are refused) and
 /// the anim does not bounce (`+0x194`).
-fn deals_frame_damage(config: &AnimTypeRuntimeConfig, anim: &AnimObject) -> bool {
+pub(super) fn deals_frame_damage(config: &AnimTypeRuntimeConfig, anim: &AnimObject) -> bool {
     f64::from_bits(config.damage.bits()) > 0.0 && anim.bounce.is_none()
 }
 
@@ -1989,10 +2320,12 @@ fn deals_frame_damage(config: &AnimTypeRuntimeConfig, anim: &AnimObject) -> bool
 /// frame (`+0x298`, zero meaning Start already ran Middle) calls Middle
 /// unless the anim is bouncing (`+0x194`, the constructor's byte, which a
 /// `Next=` switch keeps), before the boundary tail.
-fn reaches_middle(config: &AnimTypeRuntimeConfig, anim: &AnimObject) -> bool {
-    middle_frame(config)
-        .is_some_and(|middle| config.start.wrapping_add(anim.runtime.current_frame) == middle)
-        && anim.bounce.is_none()
+pub(super) fn reaches_middle(config: &AnimTypeRuntimeConfig, anim: &AnimObject) -> bool {
+    anim.bounce.is_none() && is_middle_frame(config, anim.runtime.current_frame)
+}
+
+pub(super) fn is_middle_frame(config: &AnimTypeRuntimeConfig, frame: i32) -> bool {
+    middle_frame(config).is_some_and(|middle| config.start.wrapping_add(frame) == middle)
 }
 
 /// `AnimClass::Middle @ 0x00424F00`'s height gate (`0x00425057`).
@@ -2028,7 +2361,7 @@ pub(super) fn native_loop_remaining(loop_count: i32, constructor_loop: i32) -> u
 
 /// Ares.dll's float-to-int conversion (100772B0): toward zero, and the
 /// integer indefinite (`i32::MIN`) for NaN or a value out of range.
-fn ares_truncate(value: f64) -> i32 {
+pub(super) fn ares_truncate(value: f64) -> i32 {
     X87Chop53::load_f64(NativeF64Bits::from_bits(value.to_bits()))
         .map_or(i32::MIN, ares_truncate_x87)
 }
@@ -2069,29 +2402,41 @@ pub(super) fn advance_anim_boundary(
     anim: &mut AnimObject,
     config: &AnimTypeRuntimeConfig,
 ) -> AnimBoundary {
-    let stage = anim.runtime.current_frame;
-    let last_loop = anim.runtime.loop_remaining <= 1;
-    let loop_end = anim.effective_loop_end.wrapping_sub(config.start);
+    advance_runtime_boundary(
+        &mut anim.runtime,
+        anim.effective_end,
+        anim.effective_loop_end,
+        config,
+    )
+}
+
+/// A frame boundary advances only the clock. Owner links, visuals and
+/// ordered callbacks remain with the animation store and the caller.
+pub(super) fn advance_runtime_boundary(
+    runtime: &mut super::AnimRuntime,
+    effective_end: i32,
+    effective_loop_end: i32,
+    config: &AnimTypeRuntimeConfig,
+) -> AnimBoundary {
+    let stage = runtime.current_frame;
+    let last_loop = runtime.loop_remaining <= 1;
+    let loop_end = effective_loop_end.wrapping_sub(config.start);
 
     // 0x0042468C..0x004246DC: ping-pong has its own lower-end equality test,
     // returns immediately after NEG, and does not consume a loop.
     if config.ping_pong
         && if last_loop {
-            stage >= anim.effective_end || stage == 0
+            stage >= effective_end || stage == 0
         } else {
             stage >= loop_end || stage == config.start
         }
     {
-        anim.runtime.frame_step = anim.runtime.frame_step.wrapping_neg();
+        runtime.frame_step = runtime.frame_step.wrapping_neg();
         return AnimBoundary::Bounce;
     }
 
-    let reverse = config.reverse || anim.runtime.constructor_reverse;
-    let upper_end = if last_loop {
-        anim.effective_end
-    } else {
-        loop_end
-    };
+    let reverse = config.reverse || runtime.constructor_reverse;
+    let upper_end = if last_loop { effective_end } else { loop_end };
     // 0x0042470C..0x00424738: Shadow adds the forward LoopEnd-Start boundary
     // even on the final loop. It does not replace the ordinary End test.
     if !(stage >= upper_end
@@ -2100,16 +2445,16 @@ pub(super) fn advance_anim_boundary(
     {
         return AnimBoundary::Continue;
     }
-    if anim.runtime.loop_remaining != 0 && anim.runtime.loop_remaining != u8::MAX {
-        anim.runtime.loop_remaining -= 1;
+    if runtime.loop_remaining != 0 && runtime.loop_remaining != u8::MAX {
+        runtime.loop_remaining -= 1;
     }
-    if anim.runtime.loop_remaining == 0 {
+    if runtime.loop_remaining == 0 {
         return AnimBoundary::Complete;
     }
     // 0x0042477B..0x004247AB: reset from the two reverse flags, independently of
     // the current (possibly ping-pong-negated) frame step.
-    anim.runtime.current_frame = if reverse {
-        anim.effective_loop_end
+    runtime.current_frame = if reverse {
+        effective_loop_end
     } else {
         config.loop_start.wrapping_sub(config.start)
     };

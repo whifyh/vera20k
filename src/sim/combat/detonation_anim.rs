@@ -7,6 +7,8 @@
 //! 469BCF supplies its live ObjectClass position even after bridge damage has
 //! changed the terrain beneath the copied detonation coordinate.
 
+use smallvec::SmallVec;
+
 use super::{ExplosionEffect, ProjectileCoord, RuleSet, WarheadType};
 use crate::sim::cell_rect::{CellRef, get_cellclass_fallback_leptons};
 use crate::sim::intern::InternedId;
@@ -110,17 +112,57 @@ fn damage_band<'a>(list: &'a [impl AsRef<str>], damage: i32, step: i32) -> Optio
     list.get(index).map(AsRef::as_ref)
 }
 
+/// Phobos evaluates `SplashList.PickRandom` before its empty test, so an empty
+/// list still draws `RandomRanged(0, -1)` and selects nothing.
+fn select_splash_name<'a>(
+    names: &'a [impl AsRef<str>],
+    pick_random: bool,
+    rng: &mut crate::sim::rng::SimRng,
+    damage: i32,
+) -> Option<&'a str> {
+    let random_index = pick_random.then(|| {
+        rng.next_range_i32_inclusive(
+            0,
+            i32::try_from(names.len()).expect("native SplashList count fits i32") - 1,
+        )
+    });
+    if names.is_empty() {
+        return None;
+    }
+    match random_index {
+        Some(index) => Some(names[index as usize].as_ref()),
+        None => damage_band(names, damage, 35),
+    }
+}
+
+/// Phobos' `allowScatter` test: a configured bound or the Bullet's `Inviso`
+/// permits a scatter, including a splash-list animation from an Inviso bullet.
+fn allow_phobos_scatter(scatter_min: i32, scatter_max: i32, inviso: bool) -> bool {
+    scatter_max >= 0 || scatter_min >= 0 || inviso
+}
+
+/// Phobos' distance: a configured bound enters the native range with its `-1`
+/// sentinel when the other bound is unset; otherwise an Inviso bullet scatters
+/// 32 leptons (0.125 cell) and a non-Inviso animation does not scatter.
+fn phobos_scatter_distance(
+    rng: &mut crate::sim::rng::SimRng,
+    scatter_min: i32,
+    scatter_max: i32,
+) -> i32 {
+    if scatter_max >= 0 || scatter_min >= 0 {
+        rng.next_range_i32_inclusive(scatter_min, scatter_max)
+    } else {
+        32
+    }
+}
+
 /// The selected AnimList/SplashList entry and whether the water splash list
 /// supplied it. The Bullet tail needs `splashed` to choose the interval,
 /// scatter and CreateAll settings Phobos reads in its late hook.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct SelectedAnim {
     pub name: InternedId,
-    /// Only the Phobos Bullet tail reads this.
-    #[cfg_attr(
-        not(feature = "phobos"),
-        expect(dead_code, reason = "the Phobos tail reads it")
-    )]
+    /// Whether the water splash list supplied it.
     pub splashed: bool,
 }
 
@@ -169,19 +211,17 @@ pub(crate) fn select_with_context(
     // Phobos `WarheadTypeExt::CreateAnimsOnZeroDamage` (`0x48A4F3`): a zero
     // packet normally returns no animation; the key (or its `[General]`
     // fallback) lets selection continue with damage 0.
-    #[cfg(feature = "phobos")]
-    let create_zero_damage = warhead
-        .phobos_anim
-        .create_anims_on_zero_damage(&rules.phobos_warhead_anim);
-    #[cfg(not(feature = "phobos"))]
-    let create_zero_damage = false;
+    let create_zero_damage = rules.phobos()
+        && warhead
+            .phobos_anim
+            .create_anims_on_zero_damage(&rules.phobos_warhead_anim);
     if damage == 0 && !create_zero_damage {
         return None;
     }
     // Phobos `SelectDamageAnimation_NegativeZeroDamage` (`0x48A4F3`) and
     // Ares 3.0 SelectDamageAnimation_FixNegatives (1005D070, hook 0x48A4F9):
     // a negative packet selects by its magnitude (`std::abs`, wrapping).
-    let damage = if (rules.ares() || crate::rules::PHOBOS_ENABLED) && damage < 0 {
+    let damage = if (rules.ares() || rules.phobos()) && damage < 0 {
         damage.wrapping_neg()
     } else {
         damage
@@ -202,34 +242,20 @@ pub(crate) fn select_with_context(
         if coordinate.z < floor.wrapping_add(2 * crate::util::lepton::LEPTONS_PER_LEVEL as i32) {
             // Phobos `WarheadTypeClass_AnimList_SplashList` (`0x48A551`): a
             // present per-warhead list replaces the global list; a present
-            // empty list stays empty and selects nothing.
-            #[cfg(feature = "phobos")]
-            let splash_names = warhead.phobos_anim.splash_list_names(rules);
-            #[cfg(not(feature = "phobos"))]
-            let splash_names = rules.combat_damage.splash_list.as_slice();
-            #[cfg(feature = "phobos")]
-            let pick_random = warhead.phobos_anim.splash_list_pick_random;
-            #[cfg(not(feature = "phobos"))]
-            let pick_random = false;
-            // Phobos evaluates the PickRandom range before its `size() > 0`
-            // check, so an empty list still consumes the native
-            // `RandomRanged(0, -1)` (one swapped-bounds draw).
-            let random_index = pick_random.then(|| {
-                rng.next_range_i32_inclusive(
-                    0,
-                    i32::try_from(splash_names.len()).expect("native SplashList count fits i32")
-                        - 1,
-                )
-            });
-            if splash_names.is_empty() {
-                return None;
-            }
-            let name: &str = match random_index {
-                Some(index) => splash_names[index as usize].as_ref(),
-                None => damage_band(&splash_names, damage, 35)?,
+            // empty list stays empty and selects nothing. With the Phobos
+            // switch off the stock global list is used unchanged.
+            let pick_random = rules.phobos() && warhead.phobos_anim.splash_list_pick_random;
+            let name = if rules.phobos() {
+                let names = warhead.phobos_anim.splash_list_names(rules);
+                let selected = select_splash_name(&names, pick_random, rng, damage)?;
+                interner.intern(selected)
+            } else {
+                let selected =
+                    select_splash_name(&rules.combat_damage.splash_list, false, rng, damage)?;
+                interner.intern(selected)
             };
             return Some(SelectedAnim {
-                name: interner.intern(name),
+                name,
                 splashed: true,
             });
         }
@@ -263,17 +289,14 @@ pub(crate) fn select_with_context(
     // AnimList count load and empty test at `0x48A5BB`): an active crit
     // replaces the damage animation with a `Crit.AnimList` entry while that
     // list stays off the affected targets, even when `AnimList=` is empty.
-    #[cfg(feature = "phobos")]
-    if crit_active
+    if rules.phobos()
+        && crit_active
         && !warhead.crit.anim_list().is_empty()
         && !warhead.crit.anim_on_affected_targets(rules.crit_globals())
     {
         let list = warhead.crit.anim_list();
         // `Crit.AnimList.PickRandom.Get(AnimList.PickRandom)`.
-        let crit_pick_random = warhead
-            .crit
-            .anim_list_pick_random
-            .unwrap_or(warhead.phobos_anim.anim_list_pick_random);
+        let crit_pick_random = warhead.crit.anim_list_pick_random();
         let index = if warhead.em_effect || crit_pick_random {
             rng.next_range_i32_inclusive(
                 0,
@@ -289,15 +312,11 @@ pub(crate) fn select_with_context(
             splashed: false,
         });
     }
-    #[cfg(not(feature = "phobos"))]
-    let _ = crit_active;
     if warhead.anim_list.is_empty() {
         return None;
     }
-    #[cfg(feature = "phobos")]
-    let pick_random = warhead.em_effect || warhead.phobos_anim.anim_list_pick_random;
-    #[cfg(not(feature = "phobos"))]
-    let pick_random = warhead.em_effect;
+    let pick_random =
+        warhead.em_effect || (rules.phobos() && warhead.phobos_anim.anim_list_pick_random);
     let name = if pick_random {
         let index = rng.next_range_i32_inclusive(
             0,
@@ -345,18 +364,19 @@ pub(crate) fn explosion_effect(
     Some(placed_effect(shp_name, placement))
 }
 
-/// `AnimExt::SetAnimOwnerHouseKind(pAnim, pHouse, nullptr, false, true)` for
-/// this tail: a `MakeInfantry=` type uses `MakeInfantryOwner`, a
-/// `CreateUnit=` type overrides it with `CreateUnit.Owner`, and anything else
-/// keeps the invoker House. `Random` draws one House in native array order.
-#[cfg(feature = "phobos")]
+/// `AnimExt::SetAnimOwnerHouseKind(pAnim, pInvoker, pVictim)` for this tail:
+/// a `MakeInfantry=` type uses `MakeInfantryOwner`, a `CreateUnit=` type
+/// overrides it with `CreateUnit.Owner`, and anything else keeps the invoker
+/// House. `Random` draws one House in native array order. `Victim` is the
+/// Bullet target's House, not the invoker.
 fn anim_owner_house(
     interner: &crate::sim::intern::StringInterner,
     rng: &mut crate::sim::rng::SimRng,
-    houses: &mut crate::sim::houses::Houses,
+    houses: &crate::sim::houses::Houses,
     rules: &RuleSet,
     type_id: InternedId,
     invoker: Option<InternedId>,
+    victim: Option<InternedId>,
 ) -> Option<InternedId> {
     use crate::rules::ares_warhead::HouseSelector;
     let (make_owner, create_unit) = {
@@ -388,32 +408,29 @@ fn anim_owner_house(
     };
     crate::sim::world::house_kind(
         interner,
-        &*houses,
+        houses,
         kind,
         invoker,
         invoker,
         invoker,
-        None,
+        victim,
         rules,
         random_house,
     )
+    .or(invoker)
 }
 
 /// Phobos' `BulletClass_Logics_DamageAnimSelected` (`0x469C46`) late tail:
 /// place the animation against the cell floor, expand CreateAll lists, gate
 /// on the shared creation interval, and scatter each constructed animation
-/// independently.
-#[cfg(feature = "phobos")]
+/// independently. With the Phobos switch off this is the stock single
+/// animation at the caller's already-scattered placement.
+pub(crate) type BulletEffects = SmallVec<[ExplosionEffect; 1]>;
+
 pub(crate) fn bullet_effects(
     playfield_bounds: Option<crate::sim::cell_rect::PlayfieldBounds>,
     playfield_size_height: Option<i32>,
-    entities: &mut crate::sim::entity_store::EntityStore,
-    interner: &mut crate::sim::intern::StringInterner,
-    rng: &mut crate::sim::rng::SimRng,
-    warhead_anim_runtime: &mut crate::sim::world::gated::WarheadAnimRuntime,
-    houses: &mut crate::sim::houses::Houses,
-    terrain: Option<&crate::map::resolved_terrain::ResolvedTerrainGrid>,
-    shared_cell_dummy: &crate::map::resolved_terrain::SharedCellDummy,
+    context: &mut crate::sim::world::damage_consequences::ExplosionAdmissionContext<'_>,
     rules: &RuleSet,
     warhead: &WarheadType,
     warhead_ref: InternedId,
@@ -423,23 +440,51 @@ pub(crate) fn bullet_effects(
     source_id: u64,
     crit_active: bool,
     invoker_house: Option<InternedId>,
-) -> Vec<ExplosionEffect> {
+    victim_house: Option<InternedId>,
+) -> BulletEffects {
+    // Kratos AnimExtHook `0x469C46` replaces the same tail as Phobos:
+    // one animation at the already-chosen placement, carrying the bullet's
+    // retained source house and living firing Techno
+    // (`SetAnimOwner`/`SetAnimCreater`).
+    if rules.kratos() {
+        let owner_house = context.kratos_owner_house;
+        let creator = context.kratos_creator;
+        let mut effect = placed_effect(selection.name, placement);
+        effect.owner_house = owner_house;
+        effect.kratos_creator = creator;
+        context.admit(effect);
+        let mut effect = placed_effect(selection.name, placement);
+        effect.owner_house = owner_house;
+        effect.kratos_creator = creator;
+        let mut effects = BulletEffects::new();
+        effects.push(effect);
+        return effects;
+    }
+    if !rules.phobos() {
+        context.admit(placed_effect(selection.name, placement));
+        let mut effects = BulletEffects::new();
+        effects.push(placed_effect(selection.name, placement));
+        return effects;
+    }
     // `MapClass::GetCellFloorHeight 0x00578080` runs before the interval
     // queue. `PlayAnimAboveSurface` lifts the animation to the floor;
     // `PlayAnimUnderground=no` then drops it when the floor is still above
     // the result. Each constructed animation keeps `AnimZAdjust`.
-    let cell_height = crate::sim::projectile::projectile_ground_z(
-        terrain,
-        &effective_shared_cell_dummy(terrain, shared_cell_dummy),
-        placement,
-    );
+    let cell_height = {
+        let terrain = context.resolved_terrain.as_ref();
+        crate::sim::projectile::projectile_ground_z(
+            terrain,
+            &effective_shared_cell_dummy(terrain, context.shared_cell_dummy),
+            placement,
+        )
+    };
     let base_z = if warhead.phobos_anim.play_anim_above_surface {
         placement.z.max(cell_height)
     } else {
         placement.z
     };
     if cell_height > base_z && !warhead.phobos_anim.play_anim_underground {
-        return Vec::new();
+        return BulletEffects::new();
     }
     let placement = ProjectileCoord::new(placement.x, placement.y, base_z);
     let z_adjust = warhead
@@ -457,31 +502,30 @@ pub(crate) fn bullet_effects(
     // with a live owner; otherwise the warhead type owns it. The gate runs
     // before any list expansion so a skipped detonation interns nothing.
     let allowed = if interval > 0
-        && let Some(source) = entities.get_mut(source_id)
+        && let Some(source) = context.substrate.entities.get_mut(source_id)
     {
-        source
-            .seldom
-            .wh_anim_remaining_creation_interval
-            .interval_allows(interval)
+        source.warhead_anim_interval_allows(interval)
     } else {
-        warhead_anim_runtime.interval_allows(warhead_ref, interval)
+        context
+            .warhead_anim_runtime
+            .interval_allows(warhead_ref, interval)
     };
     if !allowed {
-        return Vec::new();
+        return BulletEffects::new();
     }
 
     // Phobos replaces its single selected type only when the relevant
     // CreateAll key is on; an expansion whose list is empty then creates
     // nothing (e.g. the lightning override with an empty AnimList) instead of
     // falling back to the selected type.
-    let create_all_types = if selection.splashed {
+    let create_all_types: Option<SmallVec<[InternedId; 1]>> = if selection.splashed {
         warhead.phobos_anim.splash_list_create_all.then(|| {
             warhead
                 .phobos_anim
                 .splash_list_names(rules)
                 .into_iter()
-                .map(|name| interner.intern(name))
-                .collect::<Vec<_>>()
+                .map(|name| context.interner.intern(name))
+                .collect()
         })
     } else {
         let crit_replaces = crit_active
@@ -497,20 +541,24 @@ pub(crate) fn bullet_effects(
                         .crit
                         .anim_list()
                         .iter()
-                        .map(|name| interner.intern(name))
-                        .collect::<Vec<_>>()
+                        .map(|name| context.interner.intern(name))
+                        .collect()
                 })
         } else {
             warhead.phobos_anim.anim_list_create_all.then(|| {
                 warhead
                     .anim_list
                     .iter()
-                    .map(|name| interner.intern(name))
-                    .collect::<Vec<_>>()
+                    .map(|name| context.interner.intern(name))
+                    .collect()
             })
         }
     };
-    let types = create_all_types.unwrap_or_else(|| vec![selection.name]);
+    let types = create_all_types.unwrap_or_else(|| {
+        let mut types = SmallVec::new();
+        types.push(selection.name);
+        types
+    });
 
     let (scatter_min, scatter_max) = if selection.splashed {
         (
@@ -523,18 +571,21 @@ pub(crate) fn bullet_effects(
             warhead.phobos_anim.anim_list_scatter_max,
         )
     };
-    let allow_scatter = scatter_max >= 0 || scatter_min >= 0 || inviso;
-    let mut effects = Vec::with_capacity(types.len());
+    let allow_scatter = allow_phobos_scatter(scatter_min, scatter_max, inviso);
+    let mut effects = BulletEffects::with_capacity(types.len());
+    // Phobos `Hooks.DetonateLogics.cpp:383-412`: per animation, scatter ->
+    // `GameCreate<AnimClass>` (constructor RNG) -> `SetAnimOwnerHouseKind`
+    // (random House RNG). Admitting each animation before selecting its owner
+    // keeps both draw orders identical to Phobos.
     for type_id in types {
         let coordinate = if allow_scatter {
-            let distance = if scatter_max >= 0 || scatter_min >= 0 {
-                rng.next_range_i32_inclusive(scatter_min, scatter_max)
-            } else {
-                32
-            };
+            let distance = phobos_scatter_distance(&mut *context.rng, scatter_min, scatter_max);
+            let terrain = context.resolved_terrain.as_ref();
+            let grid =
+                crate::sim::world::cell_grid(playfield_bounds, playfield_size_height, terrain);
             let (x, y) = super::inviso_scatter::random_direction_coord(
-                crate::sim::world::cell_grid(playfield_bounds, playfield_size_height, terrain),
-                &mut *rng,
+                grid,
+                &mut *context.rng,
                 placement.x,
                 placement.y,
                 distance,
@@ -544,9 +595,19 @@ pub(crate) fn bullet_effects(
         } else {
             placement
         };
+        let admission = context.admit(placed_effect_with_z_adjust(type_id, coordinate, z_adjust));
+        let owner_house = anim_owner_house(
+            &*context.interner,
+            &mut *context.rng,
+            &*context.houses,
+            rules,
+            type_id,
+            invoker_house,
+            victim_house,
+        );
+        context.apply_anim_owner_house(type_id, admission.anim, owner_house);
         let mut effect = placed_effect_with_z_adjust(type_id, coordinate, z_adjust);
-        effect.owner_house =
-            anim_owner_house(&*interner, rng, houses, rules, type_id, invoker_house);
+        effect.owner_house = owner_house;
         effects.push(effect);
     }
     effects
@@ -576,6 +637,7 @@ pub(crate) fn placed_effect_with_z_adjust(
         world_z,
         z_adjust,
         owner_house: None,
+        kratos_creator: None,
         death: None,
     }
 }
@@ -734,7 +796,7 @@ mod tests {
             for id in ["Americans", "FV", "DEST"] {
                 crate::sim::intern::test_intern(id);
             }
-            *world.interner = crate::sim::intern::test_interner();
+            world.interner = crate::sim::intern::test_interner();
             let mut terrain = crate::map::resolved_terrain::test_flat_ground_grid(32);
             let cell = terrain.cell_mut_for_test(10, 20).unwrap();
             cell.level = input["level"].as_u64().unwrap() as u8;
@@ -1010,14 +1072,25 @@ mod tests {
     }
 }
 
-#[cfg(all(test, tests_sim_combat_d_z, feature = "phobos"))]
+#[cfg(all(test, tests_sim_combat_d_z))]
 mod phobos_enhancement_tests {
     use super::*;
+    use crate::rules::art_data::ArtRegistry;
     use crate::rules::ini_parser::IniFile;
+    use crate::sim::house_state::HouseState;
 
     fn animation_rules(keys: &str, splash_global: &str, general: &str) -> RuleSet {
+        animation_rules_with_audio(keys, splash_global, general, "")
+    }
+
+    fn animation_rules_with_audio(
+        keys: &str,
+        splash_global: &str,
+        general: &str,
+        audio: &str,
+    ) -> RuleSet {
         let ini = IniFile::from_str(&format!(
-            "[General]\n{general}\n\
+            "[General]\n{general}\n[AudioVisual]\n{audio}\n\
              [CombatDamage]\nSplashList={splash_global}\n\
              [Warheads]\n0=WH\n\
              [Animations]\n0=A\n1=B\n2=C\n3=D\n4=G1\n5=G2\n\
@@ -1026,8 +1099,198 @@ mod phobos_enhancement_tests {
         RuleSet::from_ini(&ini).unwrap()
     }
 
+    fn animated_rules(keys: &str, general: &str, art: &IniFile) -> RuleSet {
+        let ini = IniFile::from_str(&format!(
+            "[Clear]\nBuildable=yes\n\
+             [Water]\nBuildable=no\nFoot=0%\nTrack=0%\nFloat=100%\nHover=100%\n\
+             [General]\n{general}\n[CombatDamage]\nSplashList=G1\n\
+             [VehicleTypes]\n0=DEST\n\
+             [DEST]\nStrength=300\nArmor=heavy\nSpeed=6\nSpeedType=Float\nNaval=yes\nPrimary=Gun\n\
+             [WeaponTypes]\n0=Gun\n\
+             [Gun]\nDamage=100\nROF=50\nRange=10\nProjectile=Shell\nWarhead=WH\n\
+             [Projectiles]\n0=Shell\n[Shell]\nInviso=no\n\
+             [Warheads]\n0=WH\n\
+             [Animations]\n0=A\n1=G1\n2=B\n\
+             [WH]\nAnimList=A\nSplashList=G1\nConventional=yes\nCellSpread=1\nPercentAtMax=1\n\
+             Verses=100%,100%,100%,100%,100%,100%,100%,100%,100%,100%,100%\n{keys}\n"
+        ));
+        let mut rules = RuleSet::from_ini_with_fixed_art_for_test(&ini, art).unwrap();
+        let mut art_registry = ArtRegistry::from_ini(art);
+        for name in ["A", "B", "G1"] {
+            if art.section(name).is_some() {
+                art_registry.bind_anim_frame_count_for_test(name, 1);
+            }
+        }
+        rules.install_art_data(art_registry);
+        rules
+    }
+
     fn name(interner: &crate::sim::intern::StringInterner, id: InternedId) -> String {
         interner.resolve(id).to_owned()
+    }
+
+    #[test]
+    fn inviso_splash_and_one_sided_scatter_match_the_native_gate() {
+        assert!(allow_phobos_scatter(-1, -1, true));
+        assert!(!allow_phobos_scatter(-1, -1, false));
+        assert!(allow_phobos_scatter(-1, 1, false));
+
+        let mut rng = crate::sim::rng::SimRng::new(7);
+        let before = rng.state();
+        assert_eq!(phobos_scatter_distance(&mut rng, -1, -1), 32);
+        assert_eq!(rng.state(), before, "the default distance draws nothing");
+
+        let mut expected = crate::sim::rng::SimRng::new(11);
+        let expected_distance = expected.next_range_i32_inclusive(-1, 256);
+        let mut actual = crate::sim::rng::SimRng::new(11);
+        assert_eq!(
+            phobos_scatter_distance(&mut actual, -1, 256),
+            expected_distance,
+            "an unset bound keeps the -1 lepton sentinel"
+        );
+        assert_eq!(actual.state(), expected.state());
+    }
+
+    #[test]
+    fn an_empty_splash_list_still_consumes_the_pick_random_draw() {
+        let empty: [&str; 0] = [];
+        let mut rng = crate::sim::rng::SimRng::new(7);
+        let before = rng.state();
+        assert!(select_splash_name(&empty, true, &mut rng, 35).is_none());
+        assert_ne!(rng.state(), before);
+    }
+
+    fn run_effects(
+        world: &mut Simulation,
+        rules: &RuleSet,
+        selection: SelectedAnim,
+        placement: ProjectileCoord,
+    ) -> BulletEffects {
+        run_effects_for(world, rules, selection, placement, 0)
+    }
+
+    fn run_effects_for(
+        world: &mut Simulation,
+        rules: &RuleSet,
+        selection: SelectedAnim,
+        placement: ProjectileCoord,
+        source_id: u64,
+    ) -> BulletEffects {
+        let warhead_ref = world.interner.intern("WH");
+        let playfield_bounds = world.playfield_bounds();
+        let playfield_size_height = world.playfield_size_height();
+        let mut admission = admission_context(world, rules);
+        bullet_effects(
+            playfield_bounds,
+            playfield_size_height,
+            &mut admission,
+            rules,
+            rules.warhead("WH").unwrap(),
+            warhead_ref,
+            selection,
+            false,
+            placement,
+            source_id,
+            false,
+            None,
+            None,
+        )
+    }
+
+    fn admission_context<'a>(
+        world: &'a mut Simulation,
+        rules: &'a RuleSet,
+    ) -> crate::sim::world::damage_consequences::ExplosionAdmissionContext<'a> {
+        crate::sim::world::damage_consequences::ExplosionAdmissionContext {
+            object_placement_scope_depth: world.object_placement_scope_depth(),
+            substrate: &mut world.substrate,
+            interner: &mut world.interner,
+            terrain_objects: &mut world.terrain_objects,
+            ore_growth_config: &world.ore_growth_config,
+            ore_growth_state: &mut world.ore_growth_state,
+            session: &world.session,
+            rng: &mut world.scenario_rng,
+            native_unique_ids_slot: &mut world.native_unique_ids,
+            lifecycle_test_events: &mut world.lifecycle_test_events,
+            sounds: &mut world.sound_events,
+            projectiles: &mut world.projectiles,
+            warhead_anim_runtime: &mut world.warhead_anim_runtime,
+            waves: &mut world.waves,
+            houses: &mut world.houses,
+            effect_anims: &world.effect_anims,
+            resolved_terrain: &mut world.map.resolved_terrain,
+            shared_cell_dummy: &world.map.shared_cell_dummy,
+            overlay_grid: &mut world.map.overlay_grid,
+            smudge_grid_slot: &mut world.map.smudge_grid,
+            dirty_cells: &mut world.dirty_cells,
+            alpha_shapes: &mut world.alpha_shapes,
+            rules,
+            kratos_owner_house: None,
+            kratos_creator: None,
+        }
+    }
+
+    fn ship_water_arena(rules: &RuleSet) -> (Simulation, u64) {
+        let mut sim = crate::sim::arena_fixture::rival_water_arena(rules, 7, 20);
+        crate::sim::world::intern_rule_type_ids(&mut sim.interner, rules);
+        sim.resolve_type_handles(rules);
+        let ship = sim
+            .spawn_object("DEST", "Americans", 10, 10, 0, rules)
+            .expect("a ship enters the water arena");
+        (sim, ship)
+    }
+
+    fn ship_world_detonation_anim_names(rules: &RuleSet) -> Vec<String> {
+        let (mut sim, ship) = ship_water_arena(rules);
+        let payload = crate::sim::projectile::ProjectilePayload::new(
+            100,
+            sim.interner.intern("WH"),
+            Some(sim.interner.intern("Shell")),
+            false,
+        )
+        .with_installed_weapon(Some(sim.interner.intern("Gun")))
+        .with_source_house(sim.interner.get("Russians"));
+        sim.commit_logic_projectile_detonations(
+            rules,
+            None,
+            &[crate::sim::projectile::ProjectileDetonation {
+                projectile_id: 1,
+                source_id: 0,
+                target: crate::sim::projectile::ProjectileTarget::Entity(ship),
+                impact: ProjectileCoord::new(10 * 256 + 128, 10 * 256 + 128, 0),
+                payload,
+                reason: crate::sim::projectile::ProjectileDetonationReason::ReachedTarget,
+            }],
+            &mut crate::sim::world::FrameEffects::default(),
+        );
+        let mut names: Vec<_> = sim
+            .anims()
+            .map(|(_, anim)| sim.interner.resolve(anim.type_id()).to_owned())
+            .collect();
+        names.sort();
+        names
+    }
+
+    fn ship_water_bullet_land(rules: &RuleSet) -> i32 {
+        let (sim, _ship) = ship_water_arena(rules);
+        let ignore = rules
+            .warhead("WH")
+            .unwrap()
+            .phobos_anim
+            .conventional_ignore_units(&rules.phobos_warhead_anim);
+        bullet_land(
+            &sim.substrate.occupancy,
+            &sim.substrate.entities,
+            &sim.interner,
+            &sim.terrain_objects,
+            sim.map.resolved_terrain.as_ref(),
+            &sim.map.shared_cell_dummy,
+            rules,
+            ProjectileCoord::new(10 * 256 + 128, 10 * 256 + 128, 0),
+            false,
+            true,
+            ignore,
+        )
     }
 
     #[test]
@@ -1114,32 +1377,726 @@ mod phobos_enhancement_tests {
         )
         .unwrap();
         let warhead_ref = world.interner.intern("WH");
-        let effects = bullet_effects(
-            world.playfield_bounds(),
-            world.playfield_size_height(),
-            &mut world.substrate.entities,
-            &mut world.interner,
-            &mut world.scenario_rng,
-            &mut world.warhead_anim_runtime,
-            &mut world.houses,
-            world.map.resolved_terrain.as_ref(),
-            &world.map.shared_cell_dummy,
-            &all,
-            all.warhead("WH").unwrap(),
-            warhead_ref,
-            selection,
-            false,
-            ProjectileCoord::new(2_560, 5_120, 0),
-            0,
-            false,
-            None,
-        );
+        let playfield_bounds = world.playfield_bounds();
+        let playfield_size_height = world.playfield_size_height();
+        let effects = {
+            let mut admission = admission_context(&mut world, &all);
+            bullet_effects(
+                playfield_bounds,
+                playfield_size_height,
+                &mut admission,
+                &all,
+                all.warhead("WH").unwrap(),
+                warhead_ref,
+                selection,
+                false,
+                ProjectileCoord::new(2_560, 5_120, 0),
+                0,
+                false,
+                None,
+                None,
+            )
+        };
         assert_eq!(
             effects
                 .iter()
                 .map(|effect| name(&world.interner, effect.shp_name))
                 .collect::<Vec<_>>(),
             vec!["A", "B"]
+        );
+    }
+
+    #[test]
+    fn phobos_master_switch_off_keeps_stock_selection() {
+        let rules = animation_rules(
+            "AnimList.PickRandom=yes\nAnimList.CreateAll=yes\n",
+            "G1,G2",
+            "Phobos=no",
+        );
+        assert!(!rules.phobos(), "the master switch keeps Phobos off");
+        let mut world = Simulation::with_seed(7);
+        let before = world.scenario_rng.native_state_hex();
+        let selected = select_with_context(
+            &mut world.interner,
+            &mut world.scenario_rng,
+            world.map.resolved_terrain.as_ref(),
+            &world.map.shared_cell_dummy,
+            &world.lightning_storm,
+            &rules,
+            rules.warhead("WH").unwrap(),
+            50,
+            0,
+            ProjectileCoord::new(0, 0, 0),
+            false,
+        )
+        .unwrap();
+        assert_eq!(name(&world.interner, selected.name), "B");
+        assert_eq!(
+            world.scenario_rng.native_state_hex(),
+            before,
+            "PickRandom stays inert with Phobos off"
+        );
+        let effects = run_effects(
+            &mut world,
+            &rules,
+            selected,
+            ProjectileCoord::new(2_560, 5_120, 0),
+        );
+        assert_eq!(effects.len(), 1, "CreateAll stays inert with Phobos off");
+        assert_eq!(name(&world.interner, effects[0].shp_name), "B");
+    }
+
+    #[test]
+    fn splash_list_override_and_create_all() {
+        let rules = animation_rules("SplashList=C,D\nSplashList.CreateAll=yes\n", "G1,G2", "");
+        let mut world = Simulation::with_seed(7);
+        let selected = select_with_context(
+            &mut world.interner,
+            &mut world.scenario_rng,
+            world.map.resolved_terrain.as_ref(),
+            &world.map.shared_cell_dummy,
+            &world.lightning_storm,
+            &rules,
+            rules.warhead("WH").unwrap(),
+            50,
+            2,
+            ProjectileCoord::new(0, 0, 0),
+            false,
+        )
+        .expect("a water hit selects the per-warhead SplashList");
+        assert!(selected.splashed);
+        assert_eq!(name(&world.interner, selected.name), "D");
+        let effects = run_effects(
+            &mut world,
+            &rules,
+            selected,
+            ProjectileCoord::new(2_560, 5_120, 0),
+        );
+        assert_eq!(
+            effects
+                .iter()
+                .map(|effect| name(&world.interner, effect.shp_name))
+                .collect::<Vec<_>>(),
+            vec!["C", "D"]
+        );
+    }
+
+    #[test]
+    fn splash_list_pick_random_selects_a_non_empty_entry() {
+        let rules = animation_rules(
+            "SplashList=C,D\nSplashList.PickRandom=yes\n",
+            "G1,G2",
+            "Phobos=yes",
+        );
+        let mut world = Simulation::with_seed(7);
+        let before = world.scenario_rng.native_state_hex();
+        let selected = select_with_context(
+            &mut world.interner,
+            &mut world.scenario_rng,
+            world.map.resolved_terrain.as_ref(),
+            &world.map.shared_cell_dummy,
+            &world.lightning_storm,
+            &rules,
+            rules.warhead("WH").unwrap(),
+            50,
+            2,
+            ProjectileCoord::new(0, 0, 0),
+            false,
+        )
+        .expect("a water hit selects the per-warhead SplashList");
+        assert!(selected.splashed);
+        assert!(matches!(
+            name(&world.interner, selected.name).as_str(),
+            "C" | "D"
+        ));
+        assert_ne!(
+            world.scenario_rng.native_state_hex(),
+            before,
+            "PickRandom draws once for a non-empty SplashList"
+        );
+        let effects = run_effects(
+            &mut world,
+            &rules,
+            selected,
+            ProjectileCoord::new(2_560, 5_120, 0),
+        );
+        assert_eq!(effects.len(), 1);
+        assert_eq!(
+            name(&world.interner, effects[0].shp_name),
+            name(&world.interner, selected.name)
+        );
+    }
+
+    #[test]
+    fn splash_list_scatter_min_max_moves_a_water_anim() {
+        let placement = ProjectileCoord::new(2_688, 2_688, 0);
+        let unscattered = animation_rules("SplashList=C\n", "G1,G2", "Phobos=yes");
+        let scattered = animation_rules(
+            "SplashList=C\nSplashList.ScatterMin=1\nSplashList.ScatterMax=1\n",
+            "G1,G2",
+            "Phobos=yes",
+        );
+        let mut plain_world = Simulation::with_seed(7);
+        let plain_selected = SelectedAnim {
+            name: plain_world.interner.intern("C"),
+            splashed: true,
+        };
+        let plain = run_effects(&mut plain_world, &unscattered, plain_selected, placement);
+        let mut scatter_world = Simulation::with_seed(7);
+        let scatter_selected = SelectedAnim {
+            name: scatter_world.interner.intern("C"),
+            splashed: true,
+        };
+        let scattered_effects =
+            run_effects(&mut scatter_world, &scattered, scatter_selected, placement);
+        assert_eq!(plain.len(), 1);
+        assert_eq!(scattered_effects.len(), 1);
+        assert_ne!(
+            (plain[0].rx, plain[0].ry),
+            (scattered_effects[0].rx, scattered_effects[0].ry),
+            "SplashList.ScatterMin/Max moves the water animation"
+        );
+        assert_ne!(
+            plain_world.scenario_rng.native_state_hex(),
+            scatter_world.scenario_rng.native_state_hex()
+        );
+    }
+
+    #[test]
+    fn splash_list_creation_interval_skips_water_detonations() {
+        let rules = animation_rules(
+            "SplashList=C,D\nSplashList.CreationInterval=2\n",
+            "G1,G2",
+            "Phobos=yes",
+        );
+        let mut world = Simulation::with_seed(7);
+        let selected = select_with_context(
+            &mut world.interner,
+            &mut world.scenario_rng,
+            world.map.resolved_terrain.as_ref(),
+            &world.map.shared_cell_dummy,
+            &world.lightning_storm,
+            &rules,
+            rules.warhead("WH").unwrap(),
+            50,
+            2,
+            ProjectileCoord::new(0, 0, 0),
+            false,
+        )
+        .unwrap();
+        assert!(selected.splashed);
+        let placement = ProjectileCoord::new(2_688, 2_688, 0);
+        assert_eq!(
+            run_effects(&mut world, &rules, selected, placement).len(),
+            1
+        );
+        assert!(
+            run_effects(&mut world, &rules, selected, placement).is_empty(),
+            "the SplashList interval skips the next water detonation"
+        );
+        assert!(run_effects(&mut world, &rules, selected, placement).is_empty());
+        assert_eq!(
+            run_effects(&mut world, &rules, selected, placement).len(),
+            1
+        );
+    }
+
+    #[test]
+    fn create_all_empty_expansion_creates_nothing() {
+        let rules = RuleSet::from_ini(&IniFile::from_str(
+            "[General]\nPhobos=yes\n\
+             [Warheads]\n0=WH\n\
+             [Animations]\n0=A\n\
+             [WH]\nAnimList=\nConventional=yes\nAnimList.CreateAll=yes\n",
+        ))
+        .unwrap();
+        let mut world = Simulation::with_seed(7);
+        let selected = SelectedAnim {
+            name: world.interner.intern("A"),
+            splashed: false,
+        };
+        let effects = run_effects(
+            &mut world,
+            &rules,
+            selected,
+            ProjectileCoord::new(2_560, 5_120, 0),
+        );
+        assert!(
+            effects.is_empty(),
+            "CreateAll with an empty AnimList replaces the selection with nothing"
+        );
+    }
+
+    #[test]
+    fn play_anim_above_surface_lifts_a_below_surface_anim_to_the_cell_floor() {
+        let above = animation_rules(
+            "PlayAnimAboveSurface=yes\nAnimZAdjust=4\n",
+            "",
+            "Phobos=yes",
+        );
+        let mut world = Simulation::with_seed(7);
+        let selected = SelectedAnim {
+            name: world.interner.intern("A"),
+            splashed: false,
+        };
+        let effects = run_effects(
+            &mut world,
+            &above,
+            selected,
+            ProjectileCoord::new(2_688, 2_688, -200),
+        );
+        assert_eq!(effects.len(), 1);
+        assert_eq!(
+            effects[0].z, 0,
+            "PlayAnimAboveSurface lifts to the cell floor"
+        );
+    }
+
+    #[test]
+    fn play_anim_underground_no_drops_a_below_surface_anim() {
+        let underground_no = animation_rules("PlayAnimUnderground=no\n", "", "Phobos=yes");
+        let mut world = Simulation::with_seed(7);
+        let selected = SelectedAnim {
+            name: world.interner.intern("A"),
+            splashed: false,
+        };
+        let effects = run_effects(
+            &mut world,
+            &underground_no,
+            selected,
+            ProjectileCoord::new(2_688, 2_688, -200),
+        );
+        assert!(
+            effects.is_empty(),
+            "PlayAnimUnderground=no drops an anim below the surface"
+        );
+    }
+
+    #[test]
+    fn anim_z_adjust_overrides_and_defaults_to_the_global_warhead_adjust() {
+        let local = animation_rules(
+            "PlayAnimAboveSurface=yes\nAnimZAdjust=4\n",
+            "",
+            "Phobos=yes",
+        );
+        let mut world = Simulation::with_seed(7);
+        let selected = SelectedAnim {
+            name: world.interner.intern("A"),
+            splashed: false,
+        };
+        let effects = run_effects(
+            &mut world,
+            &local,
+            selected,
+            ProjectileCoord::new(2_688, 2_688, -200),
+        );
+        assert_eq!(effects[0].z_adjust, 4, "AnimZAdjust overrides the global");
+
+        let global = animation_rules_with_audio("", "", "Phobos=yes", "WarheadAnimZAdjust=-7");
+        let mut world = Simulation::with_seed(7);
+        let effects = run_effects(
+            &mut world,
+            &global,
+            selected,
+            ProjectileCoord::new(2_688, 2_688, 0),
+        );
+        assert_eq!(
+            effects[0].z_adjust, -7,
+            "WarheadAnimZAdjust supplies the default"
+        );
+    }
+
+    #[test]
+    fn global_create_anims_on_zero_damage_fallback_runs_in_selection() {
+        let rules = animation_rules("", "", "Phobos=yes\nCreateAnimsOnZeroDamage=yes");
+        let mut world = Simulation::with_seed(7);
+        let selected = select_with_context(
+            &mut world.interner,
+            &mut world.scenario_rng,
+            world.map.resolved_terrain.as_ref(),
+            &world.map.shared_cell_dummy,
+            &world.lightning_storm,
+            &rules,
+            rules.warhead("WH").unwrap(),
+            0,
+            0,
+            ProjectileCoord::new(0, 0, 0),
+            false,
+        )
+        .expect("[General] CreateAnimsOnZeroDamage=yes admits zero damage");
+        assert_eq!(name(&world.interner, selected.name), "A");
+    }
+
+    fn ship_water_art() -> IniFile {
+        IniFile::from_str("[DEST]\nImage=DEST\n[A]\nRate=900\n[G1]\nRate=900\n[B]\nRate=900\n")
+    }
+
+    #[test]
+    fn conventional_ignore_units_off_keeps_ground_bullet_land_at_water() {
+        let rules = animated_rules(
+            "Conventional.IgnoreUnits=no\n",
+            "Phobos=yes",
+            &ship_water_art(),
+        );
+        assert!(
+            !rules
+                .warhead("WH")
+                .unwrap()
+                .phobos_anim
+                .conventional_ignore_units(&rules.phobos_warhead_anim)
+        );
+        assert_eq!(ship_water_bullet_land(&rules), -1);
+    }
+
+    #[test]
+    fn conventional_ignore_units_on_selects_water_bullet_land() {
+        let rules = animated_rules(
+            "Conventional.IgnoreUnits=yes\n",
+            "Phobos=yes",
+            &ship_water_art(),
+        );
+        assert!(
+            rules
+                .warhead("WH")
+                .unwrap()
+                .phobos_anim
+                .conventional_ignore_units(&rules.phobos_warhead_anim)
+        );
+        assert_eq!(ship_water_bullet_land(&rules), 2);
+    }
+
+    #[test]
+    fn creation_interval_gates_repeated_detonations() {
+        let rules = animation_rules(
+            "AnimList.CreateAll=yes\nAnimList.CreationInterval=2\n",
+            "",
+            "",
+        );
+        let mut world = Simulation::with_seed(7);
+        let selected = select_with_context(
+            &mut world.interner,
+            &mut world.scenario_rng,
+            world.map.resolved_terrain.as_ref(),
+            &world.map.shared_cell_dummy,
+            &world.lightning_storm,
+            &rules,
+            rules.warhead("WH").unwrap(),
+            50,
+            0,
+            ProjectileCoord::new(0, 0, 0),
+            false,
+        )
+        .unwrap();
+        let placement = ProjectileCoord::new(2_560, 5_120, 0);
+        assert_eq!(
+            run_effects(&mut world, &rules, selected, placement).len(),
+            2
+        );
+        assert!(run_effects(&mut world, &rules, selected, placement).is_empty());
+        assert!(run_effects(&mut world, &rules, selected, placement).is_empty());
+        assert_eq!(
+            run_effects(&mut world, &rules, selected, placement).len(),
+            2
+        );
+    }
+
+    #[test]
+    fn a_live_firing_techno_owns_the_creation_interval_counter() {
+        let rules = animation_rules(
+            "AnimList.CreateAll=yes\nAnimList.CreationInterval=2\n",
+            "",
+            "",
+        );
+        let mut world = Simulation::with_seed(7);
+        world
+            .substrate
+            .entities
+            .insert(crate::sim::game_entity::GameEntity::test_default(
+                1,
+                "MTNK",
+                "Americans",
+                5,
+                5,
+            ));
+        let selected = select_with_context(
+            &mut world.interner,
+            &mut world.scenario_rng,
+            world.map.resolved_terrain.as_ref(),
+            &world.map.shared_cell_dummy,
+            &world.lightning_storm,
+            &rules,
+            rules.warhead("WH").unwrap(),
+            50,
+            0,
+            ProjectileCoord::new(0, 0, 0),
+            false,
+        )
+        .unwrap();
+        let placement = ProjectileCoord::new(2_560, 5_120, 0);
+        assert_eq!(
+            run_effects_for(&mut world, &rules, selected, placement, 1).len(),
+            2
+        );
+        assert_eq!(
+            world
+                .substrate
+                .entities
+                .get(1)
+                .unwrap()
+                .seldom
+                .wh_anim_remaining_creation_interval
+                .remaining(),
+            2
+        );
+        assert!(
+            run_effects_for(&mut world, &rules, selected, placement, 1).is_empty(),
+            "the firing Techno's counter skips the next detonation"
+        );
+        assert_eq!(
+            world
+                .substrate
+                .entities
+                .get(1)
+                .unwrap()
+                .seldom
+                .wh_anim_remaining_creation_interval
+                .remaining(),
+            1
+        );
+    }
+
+    #[test]
+    fn create_all_constructor_draws_precede_each_owner_house_draw() {
+        let art = IniFile::from_str(
+            "[DEST]\nImage=DEST\n\
+             [A]\nRate=900\nRandomRate=300,100\nMakeInfantry=0\nMakeInfantryOwner=Random\n\
+             [B]\nRate=900\nRandomRate=300,100\nMakeInfantry=0\nMakeInfantryOwner=Random\n",
+        );
+        let ini = IniFile::from_str(
+            "[General]\nPhobos=yes\n\
+             [InfantryTypes]\n0=E1\n[E1]\nStrength=100\n\
+             [Warheads]\n0=WH\n\
+             [Animations]\n0=A\n1=B\n\
+             [WH]\nAnimList=A,B\nConventional=yes\nAnimList.CreateAll=yes\n",
+        );
+        let mut rules = RuleSet::from_ini_with_fixed_art_for_test(&ini, &art).unwrap();
+        let mut art_registry = ArtRegistry::from_ini(&art);
+        art_registry.bind_anim_frame_count_for_test("A", 1);
+        art_registry.bind_anim_frame_count_for_test("B", 1);
+        rules.install_art_data(art_registry);
+        let mut world = Simulation::with_seed(7);
+        for (index, house_name) in ["Americans", "Russians"].into_iter().enumerate() {
+            let id = world.interner.intern(house_name);
+            world
+                .houses
+                .register(HouseState::new(id, index as i32, None, false, 0, 10));
+        }
+        let selected = SelectedAnim {
+            name: world.interner.intern("A"),
+            splashed: false,
+        };
+        let mut expected = crate::sim::rng::SimRng::new(7);
+        assert_eq!(world.scenario_rng.state(), expected.state());
+        for _ in 0..2 {
+            let _ = expected.next_range_u32_inclusive(3, 9);
+            let _ = expected.next_range_i32_inclusive(0, 1);
+        }
+        let effects = run_effects(
+            &mut world,
+            &rules,
+            selected,
+            ProjectileCoord::new(2_560, 5_120, 0),
+        );
+        assert_eq!(effects.len(), 2);
+        assert_eq!(
+            world.scenario_rng.state(),
+            expected.state(),
+            "each animation draws RandomRate before its random owner House; \
+             the next animation's scatter/constructor follows, not two constructors first"
+        );
+    }
+
+    #[test]
+    fn conventional_ignore_units_off_keeps_the_world_bullet_animation_list() {
+        let rules = animated_rules(
+            "Conventional.IgnoreUnits=no\n",
+            "Phobos=yes",
+            &IniFile::from_str("[A]\nRate=900\n[G1]\nRate=900\n"),
+        );
+        assert_eq!(ship_world_detonation_anim_names(&rules), ["A"]);
+    }
+
+    #[test]
+    fn conventional_ignore_units_on_selects_the_water_world_animation_list() {
+        let rules = animated_rules(
+            "Conventional.IgnoreUnits=yes\n",
+            "Phobos=yes",
+            &IniFile::from_str("[A]\nRate=900\n[G1]\nRate=900\n"),
+        );
+        assert_eq!(ship_world_detonation_anim_names(&rules), ["G1"]);
+    }
+
+    #[test]
+    fn conventional_ignore_units_global_fallback_selects_the_water_world_animation_list() {
+        let rules = animated_rules(
+            "",
+            "Phobos=yes\nConventional.IgnoreUnits=yes\n",
+            &IniFile::from_str("[A]\nRate=900\n[G1]\nRate=900\n"),
+        );
+        assert!(
+            rules
+                .warhead("WH")
+                .unwrap()
+                .phobos_anim
+                .conventional_ignore_units(&rules.phobos_warhead_anim)
+        );
+        assert_eq!(ship_world_detonation_anim_names(&rules), ["G1"]);
+    }
+
+    #[test]
+    fn scatter_consumes_the_configured_draws() {
+        let rules = animation_rules(
+            "AnimList.CreateAll=yes\nAnimList.ScatterMin=1\nAnimList.ScatterMax=1\n",
+            "",
+            "",
+        );
+        let mut world = Simulation::with_seed(7);
+        let selected = select_with_context(
+            &mut world.interner,
+            &mut world.scenario_rng,
+            world.map.resolved_terrain.as_ref(),
+            &world.map.shared_cell_dummy,
+            &world.lightning_storm,
+            &rules,
+            rules.warhead("WH").unwrap(),
+            50,
+            0,
+            ProjectileCoord::new(0, 0, 0),
+            false,
+        )
+        .unwrap();
+        let placement = ProjectileCoord::new(2_560, 5_120, 0);
+        let before = world.scenario_rng.native_state_hex();
+        let effects = run_effects(&mut world, &rules, selected, placement);
+        assert_eq!(effects.len(), 2);
+        assert_ne!(
+            world.scenario_rng.native_state_hex(),
+            before,
+            "each constructed animation consumes its own scatter draw"
+        );
+    }
+
+    #[test]
+    fn inviso_water_splash_keeps_32_lepton_scatter_when_bounds_unset() {
+        let rules = animation_rules("SplashList=C,D\n", "G1,G2", "");
+        let mut world = Simulation::with_seed(7);
+        let selected = select_with_context(
+            &mut world.interner,
+            &mut world.scenario_rng,
+            world.map.resolved_terrain.as_ref(),
+            &world.map.shared_cell_dummy,
+            &world.lightning_storm,
+            &rules,
+            rules.warhead("WH").unwrap(),
+            50,
+            2,
+            ProjectileCoord::new(0, 0, 0),
+            false,
+        )
+        .expect("water hit selects SplashList");
+        assert!(selected.splashed);
+        let placement = ProjectileCoord::new(2_560, 5_120, 0);
+        let before = world.scenario_rng.native_state_hex();
+        let warhead_ref = world.interner.intern("WH");
+        let playfield_bounds = world.playfield_bounds();
+        let playfield_size_height = world.playfield_size_height();
+        let effects = {
+            let mut admission = admission_context(&mut world, &rules);
+            bullet_effects(
+                playfield_bounds,
+                playfield_size_height,
+                &mut admission,
+                &rules,
+                rules.warhead("WH").unwrap(),
+                warhead_ref,
+                selected,
+                true,
+                placement,
+                0,
+                false,
+                None,
+                None,
+            )
+        };
+        assert_eq!(effects.len(), 1);
+        assert_ne!(
+            world.scenario_rng.native_state_hex(),
+            before,
+            "an Inviso water splash with unset SplashList.Scatter* still scatters"
+        );
+    }
+
+    #[test]
+    fn make_infantry_owner_victim_uses_the_bullet_target_house() {
+        let art = IniFile::from_str("[A]\nMakeInfantry=0\nMakeInfantryOwner=Victim\n");
+        let mut rules = RuleSet::from_ini_with_fixed_art_for_test(
+            &IniFile::from_str(
+                "[General]\nPhobos=yes\n\
+                 [Warheads]\n0=WH\n\
+                 [Animations]\n0=A\n\
+                 [WH]\nAnimList=A\nConventional=yes\n",
+            ),
+            &art,
+        )
+        .expect("a MakeInfantry anim with MakeInfantryOwner=Victim");
+        rules.install_art_data(ArtRegistry::from_ini(&art));
+        assert!(rules.phobos(), "the test needs Phobos on");
+        assert!(rules.art().anim_runtime_config("A").is_some_and(|config| {
+            config.make_infantry == 0
+                && config.phobos_make_infantry_owner
+                    == crate::rules::ares_warhead::HouseSelector::Victim
+        }));
+
+        let mut world = Simulation::with_seed(7);
+        let invoker = world.interner.intern("Invoker");
+        let victim = world.interner.intern("Victim");
+        world
+            .houses
+            .register(HouseState::new(invoker, 0, None, false, 0, 10));
+        world
+            .houses
+            .register(HouseState::new(victim, 1, None, false, 0, 10));
+
+        let selection = SelectedAnim {
+            name: world.interner.intern("A"),
+            splashed: false,
+        };
+        let warhead_ref = world.interner.intern("WH");
+        let playfield_bounds = world.playfield_bounds();
+        let playfield_size_height = world.playfield_size_height();
+        let effects = {
+            let mut admission = admission_context(&mut world, &rules);
+            bullet_effects(
+                playfield_bounds,
+                playfield_size_height,
+                &mut admission,
+                &rules,
+                rules.warhead("WH").unwrap(),
+                warhead_ref,
+                selection,
+                false,
+                ProjectileCoord::new(2_560, 5_120, 0),
+                0,
+                false,
+                Some(invoker),
+                Some(victim),
+            )
+        };
+        assert_eq!(effects.len(), 1);
+        assert_eq!(
+            effects[0].owner_house,
+            Some(victim),
+            "Victim is the Bullet target's House, not its invoker"
         );
     }
 }

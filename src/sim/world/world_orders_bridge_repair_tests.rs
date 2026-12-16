@@ -51,13 +51,13 @@ fn build_sim() -> (Simulation, RuleSet) {
     let rules = bridge_repair_test_rules();
     resolve_type_handles(&mut sim.interner, &mut sim.rule_handles, &rules);
     let terrain = dummy_resolved_terrain();
-    *sim.map.overlay_grid = Some(OverlayGrid::new(terrain.width(), terrain.height()));
-    *sim.map.resolved_terrain = Some(terrain);
+    sim.map.overlay_grid = Some(OverlayGrid::new(terrain.width(), terrain.height()));
+    sim.map.resolved_terrain = Some(terrain);
     (sim, rules)
 }
 
 fn build_ordinary_c4_sim(
-    overlay: u8,
+    overlay: crate::rules::overlay_types::OverlayId,
 ) -> (
     Simulation,
     RuleSet,
@@ -81,7 +81,7 @@ fn build_ordinary_c4_sim(
             .unwrap()
             .place_overlay(17, y, overlay, 0);
     }
-    *sim.map.bridge_state = Some(BridgeRuntimeState::from_resolved_terrain_with_map_size(
+    sim.map.bridge_state = Some(BridgeRuntimeState::from_resolved_terrain_with_map_size(
         sim.map.resolved_terrain.as_ref().unwrap(),
         true,
         300,
@@ -121,7 +121,7 @@ fn spawn_seal(sim: &mut Simulation, rx: u16, ry: u16) -> u64 {
         5,
         false,
     );
-    sim.substrate.entities.insert(e);
+    sim.substrate.entities.insert_pair(e);
     assert!(matches!(sim.reveal(id), RevealOutcome::Revealed { .. }));
     id
 }
@@ -145,7 +145,7 @@ fn spawn_cabhut(sim: &mut Simulation, rx: u16, ry: u16) -> u64 {
         5,
         false,
     );
-    sim.substrate.entities.insert(e);
+    sim.substrate.entities.insert_pair(e);
     assert!(matches!(sim.reveal(id), RevealOutcome::Revealed { .. }));
     id
 }
@@ -180,7 +180,7 @@ fn fallback_anchor_state(sim: &Simulation) -> u8 {
 }
 
 fn seed_hut_fallback_bridgehead_layout(sim: &mut Simulation) {
-    *sim.map.bridge_state = Some(BridgeRuntimeState::default());
+    sim.map.bridge_state = Some(BridgeRuntimeState::default());
     let terrain = sim
         .map
         .resolved_terrain
@@ -218,7 +218,7 @@ fn seed_terminal_overlay_with_fallback_trap(sim: &mut Simulation, overlay_byte: 
         10,
         10,
     )
-    .overlay_id = Some(overlay_byte);
+    .overlay_id = Some(crate::rules::overlay_types::OverlayId::from(overlay_byte));
 }
 
 fn seed_hut_fallback_without_starter(sim: &mut Simulation) {
@@ -316,9 +316,8 @@ fn ordinary_friendly_repair_uses_capture_event_without_hut_exception() {
         // ordinary building flags/HP and action/event admission are compared.
         sim.substrate
             .entities
-            .get_mut(target)
+            .health_mut_for_test(target)
             .unwrap()
-            .health
             .set_for_test(
                 row["arrivals"][0]["before"]["building"]["actual_hp"]
                     .as_i64()
@@ -353,14 +352,14 @@ fn ordinary_friendly_repair_uses_capture_event_without_hut_exception() {
             .is_ok(),
             "target_owner={target_owner}"
         );
-        let actor = sim.substrate.entities.get(engineer).unwrap();
+        let (actor, actor_hot) = sim.substrate.entities.get_with_hot(engineer).unwrap();
         assert_eq!(
             actor.navigation.nav_com(),
             Some(NavTargetRef::object(target)),
             "target_owner={target_owner}"
         );
         assert_eq!(
-            i64::from(actor.mission.queued().raw()),
+            i64::from(actor_hot.mission().queued().raw()),
             row["commands"][0]["delivered_mission"].as_i64().unwrap(),
             "native event requests Capture"
         );
@@ -395,7 +394,7 @@ fn plant_c4(sim: &mut Simulation, rules: &RuleSet, target: u64, seal: u64) {
 fn c4_on_cabhut_without_a_collapsible_bridge_changes_nothing() {
     let cases: [(&str, &dyn Fn(&mut Simulation)); 4] = [
         ("no bridge", &|sim: &mut Simulation| {
-            *sim.map.bridge_state = Some(BridgeRuntimeState::default());
+            sim.map.bridge_state = Some(BridgeRuntimeState::default());
         }),
         (
             "anchor or direction flags alone",
@@ -422,7 +421,7 @@ fn c4_on_cabhut_without_a_collapsible_bridge_changes_nothing() {
         let (mut sim, rules) = build_sim();
         let cabhut = spawn_cabhut(&mut sim, 9, 10);
         let seal = spawn_seal(&mut sim, 10, 10);
-        let cabhut_max_hp = sim.substrate.entities.get(cabhut).unwrap().health.current();
+        let cabhut_max_hp = sim.substrate.entities.health(cabhut).unwrap().current();
         seed(&mut sim);
         let anchor_state = fallback_anchor_state(&sim);
         plant_c4(&mut sim, &rules, cabhut, seal);
@@ -431,9 +430,9 @@ fn c4_on_cabhut_without_a_collapsible_bridge_changes_nothing() {
 
         assert!(!bridge_state_changed_seen, "{case}: no bridge-state change");
         assert_eq!(fallback_anchor_state(&sim), anchor_state, "{case}");
-        let hut = sim.substrate.entities.get(cabhut).unwrap();
-        assert_eq!(hut.health.current(), cabhut_max_hp, "{case}");
-        assert!(!hut.death.is_dying(), "{case}");
+        let (hut, hut_core) = sim.substrate.entities.get_with_core(cabhut).unwrap();
+        assert_eq!(hut_core.health().current(), cabhut_max_hp, "{case}");
+        assert!(!hut_core.status().is_dying(), "{case}");
         assert!(
             hut.building.pending_c4_detonation.pending().is_none(),
             "{case}"
@@ -458,29 +457,29 @@ fn c4_on_cabhut_collapses_concrete_and_wooden_strips_even_when_invulnerable() {
         let seal = sim
             .spawn_object_at_height("GHOST", "Americans", 16, 15, 0, 0, &rules)
             .expect("SEAL must be constructed with a Walk locomotor in the adjacent cell");
-        let hut_hp = sim.substrate.entities.get(cabhut).unwrap().health.current();
+        let hut_hp = sim.substrate.entities.health(cabhut).unwrap().current();
         plant_c4(&mut sim, &rules, cabhut, seal);
         if invulnerable {
             sim.substrate
                 .entities
                 .get_mut(cabhut)
                 .unwrap()
-                .invulnerability = Some(InvulnerabilityState::new(
-                crate::sim::timer::CdTimer::started(
-                    sim.session.tick() as i32,
-                    rules.c4_delay_frames() + 20,
-                ),
-                InvulnKind::IronCurtain,
-            ));
+                .set_invulnerability(Some(InvulnerabilityState::new(
+                    crate::sim::timer::CdTimer::started(
+                        sim.session.tick() as i32,
+                        rules.c4_delay_frames() + 20,
+                    ),
+                    InvulnKind::IronCurtain,
+                )));
         }
 
         let mut changed = false;
         for _ in 0..=rules.c4_delay_frames() {
             changed |= step_with_overlay_registry(&mut sim, &rules, &registry).bridge_state_changed;
         }
-        let hut = sim.substrate.entities.get(cabhut).unwrap();
-        assert_eq!(hut.health.current(), hut_hp, "overlay {overlay:#x}");
-        assert!(!hut.death.is_dying(), "overlay {overlay:#x}");
+        let (hut, hut_core) = sim.substrate.entities.get_with_core(cabhut).unwrap();
+        assert_eq!(hut_core.health().current(), hut_hp, "overlay {overlay:#x}");
+        assert!(!hut_core.status().is_dying(), "overlay {overlay:#x}");
         assert!(
             hut.building.pending_c4_detonation.pending().is_none(),
             "overlay {overlay:#x}"
@@ -597,7 +596,11 @@ fn live_repair_fixture() -> (
     (sim, rules, registry, engineer)
 }
 
-fn assert_live_repair_strip(sim: &Simulation, engineer: u64, expected_overlay: u8) {
+fn assert_live_repair_strip(
+    sim: &Simulation,
+    engineer: u64,
+    expected_overlay: crate::rules::overlay_types::OverlayId,
+) {
     let owner = sim.substrate.entities.get(engineer).unwrap().owner();
     for (index, &(x, y)) in LIVE_REPAIR_STRIP.iter().enumerate() {
         let overlay = sim.map.overlay_grid.as_ref().unwrap().cell(x, y);
@@ -653,7 +656,7 @@ fn generated_map_bridge_repair_continues_post_rmg_mapgen_stream() {
     let mut expected = crate::sim::rng::SimRng::from_mapgen_continuation(continuation());
     let expected_variant = expected.next_high_two_bits();
     let (mut sim, rules, _registry, engineer) = live_repair_fixture();
-    *sim.mapgen_rng = crate::sim::rng::SimRng::from_mapgen_continuation(continuation());
+    sim.mapgen_rng = crate::sim::rng::SimRng::from_mapgen_continuation(continuation());
     let scenario_before = sim.scenario_rng.logical_state();
     let main_before = sim.main_rng.logical_state();
 
@@ -670,7 +673,7 @@ fn generated_map_bridge_repair_continues_post_rmg_mapgen_stream() {
     assert_eq!(sim.scenario_rng.logical_state(), scenario_before);
     assert_eq!(sim.main_rng.logical_state(), main_before);
     assert_eq!(sim.mapgen_rng.logical_state(), expected.logical_state());
-    assert_live_repair_strip(&sim, engineer, 0xCD + expected_variant);
+    assert_live_repair_strip(&sim, engineer, 0xCD + u16::from(expected_variant));
 }
 
 #[test]

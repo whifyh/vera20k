@@ -414,15 +414,13 @@ pub struct WolCreateGameLayout {
     pub clan: Option<RectPx>,
     pub limit: RectPx,
     pub observe: Option<RectPx>,
-    /// VERA's online popup's Max players and Allow spectators.
+    /// VERA's online popup's Max players trackbar.
     pub room: Option<crate::ui::room_limits::RoomLimitsLayout>,
     /// VERA's online popup's Room name caption and edit, a row above the
     /// password.
     pub name: Option<(RectPx, RectPx)>,
-    /// VERA's online popup's Ranked game box, below Allow spectators.
+    /// VERA's online popup's Ranked game box, below Limit screen resolution.
     pub ranked: Option<RectPx>,
-    /// VERA's online popup's Watching box, below Ranked game.
-    pub watching: Option<RectPx>,
     pub ok: RectPx,
     pub cancel: RectPx,
     /// Its own status line `0x695`.
@@ -432,7 +430,7 @@ pub struct WolCreateGameLayout {
 impl WolCreateGameLayout {
     /// The left-hand title of an online setting, on the same baseline
     /// beside its control as Password is beside its edit.
-    pub(crate) fn setting_label(&self, control: RectPx) -> RectPx {
+    pub fn setting_label(&self, control: RectPx) -> RectPx {
         self.password_label
             .translate(0, control.y - self.password.y)
     }
@@ -440,7 +438,7 @@ impl WolCreateGameLayout {
 
 /// Label and trackbar in one row of the in-room Game Options form, in
 /// authored pixels. Create Room uses the same rows for its settings.
-pub(crate) fn game_options_form_row(dialog: RectPx, index: usize) -> (RectPx, RectPx) {
+pub fn game_options_form_row(dialog: RectPx, index: usize) -> (RectPx, RectPx) {
     let y = dialog.y + 30 + 30 * index as i32;
     (
         RectPx::new(dialog.x + 24, y + 2, 185, 17),
@@ -457,7 +455,7 @@ fn new_edit_window(rect: RectPx) -> RectPx {
 const ONLINE_STATUS_INSET: i32 = 10;
 
 /// Width of the online Create Room player slider, including its value plaque.
-pub(crate) const ONLINE_CREATE_PLAYERS_WIDTH: i32 = 161;
+pub const ONLINE_CREATE_PLAYERS_WIDTH: i32 = 161;
 
 /// VERA's online lobby uses the in-room Game Options columns for its
 /// labels and controls. The native lobby uses the 0xC3 template.
@@ -479,7 +477,6 @@ pub fn wol_create_game_layout(screen_w: i32, screen_h: i32, online: bool) -> Wol
         room: None,
         name: None,
         ranked: None,
-        watching: None,
         ok: child(33, 128, 83, 15),
         cancel: child(184, 128, 83, 15),
         status,
@@ -513,11 +510,9 @@ pub fn wol_create_game_layout(screen_w: i32, screen_h: i32, online: bool) -> Wol
                 w: ONLINE_CREATE_PLAYERS_WIDTH,
                 ..players
             },
-            spectators: check(4),
         }),
         name: Some((name_label, field(name))),
-        ranked: Some(check(5)),
-        watching: Some(check(6)),
+        ranked: Some(check(4)),
         ok,
         cancel: RectPx {
             x: right - ok.w,
@@ -552,7 +547,6 @@ vera20k_gui::scaled_rects!(WolCreateGameLayout {
     room,
     name,
     ranked,
-    watching,
     ok,
     cancel,
     status
@@ -688,7 +682,7 @@ vera20k_gui::scaled_rects!(WolPlayerCardLayout {
 });
 
 /// VERA's Create Game box in the LAN lobby, the online box's art and
-/// buttons: Max players in the password row, Allow spectators in the clan row.
+/// buttons: Max players in the password row.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LanCreateGameLayout {
     pub scale: geom::ShellScale,
@@ -712,7 +706,6 @@ pub fn lan_create_game_layout_on(
 pub fn lan_create_game_layout(screen_w: i32, screen_h: i32) -> LanCreateGameLayout {
     let native = wol_create_game_layout(screen_w, screen_h, false);
     let field = modal_child(native.dialog, geom::child_window(133, 47, 140, 12));
-    let clan = native.clan.expect("the native box has its clan row");
     let players = RectPx::new(field.x, field.y, 129, 22);
     LanCreateGameLayout {
         scale: geom::RETAIL_SCALE,
@@ -724,7 +717,6 @@ pub fn lan_create_game_layout(screen_w: i32, screen_h: i32) -> LanCreateGameLayo
                 ..native.password_label
             },
             players,
-            spectators: RectPx::new(field.x, clan.y, field.w, clan.h),
         },
         ok: native.ok,
         cancel: native.cancel,
@@ -980,10 +972,6 @@ mod tests {
         assert_eq!(wide.scale, scale);
         assert_eq!(wide.dialog, scale.scale_rect(retail.dialog));
         assert_eq!(wide.room.players, scale.scale_rect(retail.room.players));
-        assert_eq!(
-            wide.room.spectators,
-            scale.scale_rect(retail.room.spectators)
-        );
         assert_eq!(wide.ok, scale.scale_rect(retail.ok));
         assert_eq!(wide.cancel, scale.scale_rect(retail.cancel));
     }

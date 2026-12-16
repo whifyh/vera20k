@@ -8,7 +8,7 @@ use crate::rules::locomotor_type::LocomotorKind;
 use crate::util::lepton::absolute_leptons_to_screen;
 use crate::util::native_x87::adjust_for_z_standard;
 
-pub(crate) struct AircraftShadowContext {
+pub struct AircraftShadowContext {
     pub xyz: [i32; 3],
     pub on_bridge: bool,
     pub locomotor: LocomotorKind,
@@ -20,16 +20,19 @@ pub(crate) struct AircraftShadowContext {
 // Copy: a declared model's shadow (VERA-only, docs/en/picture-model-art.md)
 // reads the pose after the voxel arm has passed on it.
 #[derive(Debug, Clone, Copy)]
-pub(crate) struct AircraftShadowPose {
+pub struct AircraftShadowPose {
     /// Absolute screen coordinates, including VERA's common +15 row bias.
     pub anchor: [f32; 2],
     /// Native temporary SetHeight's world Z, for the shared depth query.
     pub world_z: i32,
     pub facing: u8,
     pub slope: u8,
+    /// Height above the surface it casts on, in leptons, for Phobos
+    /// `HeightShadowScaling=`.
+    pub height: i32,
 }
 
-pub(crate) fn pose(
+pub fn pose(
     context: AircraftShadowContext,
     mut lookup: impl FnMut([i16; 2]) -> DepthCell,
 ) -> Option<AircraftShadowPose> {
@@ -92,6 +95,7 @@ pub(crate) fn pose(
         } else {
             cell.ramp
         },
+        height,
     })
 }
 

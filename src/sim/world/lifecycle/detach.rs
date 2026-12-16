@@ -12,7 +12,6 @@ use super::{LifecycleOutput, UninitContext};
 use crate::sim::movement::assign_null_destination;
 use crate::sim::movement::infantry_stop_driver;
 use crate::sim::movement::navcom::locomotor_stop_moving;
-use crate::sim::team_script_vm::leave_team;
 use crate::sim::world::ObjectSubstrate;
 use crate::sim::world::gated::LifecycleTestEvents;
 use crate::sim::world::lifecycle::object_placement_scope_active;
@@ -95,12 +94,49 @@ impl Simulation {
         match category {
             EntityCategory::Structure if all => {
                 // Shared BuildingDetach44EBF0 production prelude.
-                crate::sim::production::detach_building_production(
-                    self,
+                crate::sim::production::detach_building_factory(
+                    &mut self.substrate.call_follow_ups,
+                    &self.production,
+                    stable_id,
+                );
+                self.apply_call_follow_ups(context.rules(), context.effects());
+                if let Some(plan) = crate::sim::production::plan_building_production_detach(
+                    &self.substrate.entities,
+                    &self.interner,
                     context.rules(),
                     stable_id,
-                    context.effects(),
-                );
+                ) {
+                    for &category in plan.categories() {
+                        if let Some((prior, cancelled)) =
+                            crate::sim::production::detach_building_category_cancel(
+                                &mut self.substrate.entities,
+                                &mut self.substrate.call_follow_ups,
+                                &mut self.interner,
+                                &self.type_tech_levels,
+                                &mut self.production,
+                                &self.session,
+                                &self.debug_tools,
+                                &mut self.lifecycle_outputs,
+                                &mut self.houses,
+                                &self.trigger_runtime,
+                                &self.ext_modules,
+                                context.rules(),
+                                stable_id,
+                                &plan,
+                                category,
+                            )
+                        {
+                            if cancelled {
+                                self.apply_call_follow_ups(context.rules(), context.effects());
+                            }
+                            super::restore_factory_building_limbo(
+                                &mut self.substrate.entities,
+                                stable_id,
+                                prior,
+                            );
+                        }
+                    }
+                }
                 crate::sim::radio::broadcast_object_message(
                     &mut self.substrate,
                     &self.interner,
@@ -154,12 +190,13 @@ impl Simulation {
                 // object-placement scope is open (`[0x00A8E7AC]`,
                 // `0x004D9736..0x004D9744`).
                 if all && !object_placement_scope_active(self.object_placement_scope.depth()) {
-                    leave_team(
-                        self.object_placement_scope_depth(),
+                    let placement_scope_depth = self.object_placement_scope_depth();
+                    crate::sim::teams::leave_team(
+                        placement_scope_depth,
                         &mut self.substrate.entities,
                         &mut self.substrate.call_follow_ups,
                         &self.session,
-                        &mut self.team_script_vm,
+                        &mut *self.team_script_vm,
                         &self.houses,
                         &mut self.trigger_runtime,
                         stable_id,
@@ -272,30 +309,42 @@ impl Simulation {
         let mut death_effects = crate::sim::combat::DeathEffects::default();
         let mut under_attack_events = Vec::new();
         // `0x00442532`/`0x00442543`: both ends are GetCoords (vt+0x48).
-        let Some((centre, helipad)) = self.substrate.entities.get(building_id).and_then(|b| {
-            let object = self.object_type(b.type_ref(), rules)?;
-            let centre = crate::sim::movement::ground_pose::object_get_coords(
-                b,
-                self.map.resolved_terrain.as_ref(),
-            );
-            Some((
-                [
-                    i64::from(centre.x),
-                    i64::from(centre.y),
-                    i64::from(centre.z),
-                ],
-                object.helipad,
-            ))
-        }) else {
+        let Some((centre, helipad)) =
+            self.substrate
+                .entities
+                .get_with_status(building_id)
+                .and_then(|(b, b_status)| {
+                    let object = self.object_type(b.type_ref(), rules)?;
+                    let centre = crate::sim::movement::ground_pose::object_get_coords(
+                        b,
+                        b_status.on_bridge(),
+                        self.map.resolved_terrain.as_ref(),
+                    );
+                    Some((
+                        [
+                            i64::from(centre.x),
+                            i64::from(centre.y),
+                            i64::from(centre.z),
+                        ],
+                        object.helipad,
+                    ))
+                })
+        else {
             return (death_effects, under_attack_events);
         };
         for &contact in contacts {
-            let Some(at) = self.substrate.entities.get(contact).map(|c| {
-                crate::sim::movement::ground_pose::object_get_coords(
-                    c,
-                    self.map.resolved_terrain.as_ref(),
-                )
-            }) else {
+            let Some(at) = self
+                .substrate
+                .entities
+                .get_with_status(contact)
+                .map(|(c, c_status)| {
+                    crate::sim::movement::ground_pose::object_get_coords(
+                        c,
+                        c_status.on_bridge(),
+                        self.map.resolved_terrain.as_ref(),
+                    )
+                })
+            else {
                 continue;
             };
             let d = [
@@ -325,9 +374,45 @@ impl Simulation {
                 );
                 if let Some(unit) = self.substrate.entities.get_mut(contact) {
                     // `0x004425AA`, after RUN_AWAY returns.
-                    unit.pending_entry.clear();
+                    unit.clear_pending_entry();
                 }
             } else {
+                // Phobos `BuildingClass_ReceiveDamage_NoDestroyLink` (`0x4425B6`):
+                // a Helipad's aircraft contact with effective `FastScramble` takes
+                // off instead of the Strength*10 C4 that 4425BA..4425EE applies.
+                if helipad
+                    && self
+                        .substrate
+                        .entities
+                        .get(contact)
+                        .is_some_and(|aircraft| {
+                            aircraft.category() == EntityCategory::Aircraft
+                                && self.object_type(aircraft.type_ref(), rules).is_some_and(
+                                    |object| {
+                                        object.extended_aircraft_fast_scramble(
+                                            object.extended_aircraft_missions(
+                                                rules.general.extended_aircraft_missions,
+                                            ),
+                                        )
+                                    },
+                                )
+                        })
+                {
+                    // The hook resumes at 44259D: RUN_AWAY then clear +0x500.
+                    crate::sim::radio::transmit(
+                        self,
+                        building_id,
+                        contact,
+                        crate::sim::radio::RadioMessage::RunAway,
+                        crate::sim::radio::RadioPayload::default(),
+                        rules,
+                        run.effects(),
+                    );
+                    if let Some(aircraft) = self.substrate.entities.get_mut(contact) {
+                        aircraft.clear_pending_entry();
+                    }
+                    continue;
+                }
                 //4425BA gets the contact's type, not its current Health.
                 //LEA/SHL at4425CC..4425D4 are wrapping i32 arithmetic.
                 let Some(damage) = self.substrate.entities.get(contact).and_then(|entity| {
@@ -409,7 +494,7 @@ impl Simulation {
             &self.house_alliances,
             &mut self.lifecycle_test_events,
             &mut self.sound_events,
-            &self.team_script_vm,
+            &*self.team_script_vm,
             &self.houses,
             self.map.zone_grid.as_ref(),
             &self.map.path_grid,
@@ -441,7 +526,7 @@ impl Simulation {
                 &self.house_alliances,
                 &mut self.lifecycle_test_events,
                 &mut self.sound_events,
-                &self.team_script_vm,
+                &*self.team_script_vm,
                 &self.houses,
                 self.map.zone_grid.as_ref(),
                 &self.map.path_grid,
@@ -472,7 +557,7 @@ impl Simulation {
                 &self.house_alliances,
                 &mut self.lifecycle_test_events,
                 &mut self.sound_events,
-                &self.team_script_vm,
+                &*self.team_script_vm,
                 &self.houses,
                 self.map.zone_grid.as_ref(),
                 &self.map.path_grid,
@@ -526,17 +611,33 @@ impl Simulation {
                 &mut FrameEffects::default(),
             );
         } else {
-            let target_changed = self
+            let (target_changed, mission) = self
                 .substrate
                 .entities
-                .get(stable_id)
-                .is_some_and(|entity| entity.attack_target.target() != None);
-            if let Some(entity) = self.substrate.entities.get_mut(stable_id) {
+                .slot_of(stable_id)
+                .map_or((false, crate::sim::mission::MissionCom::default()), |slot| {
+                    (
+                        self.substrate
+                            .entities
+                            .attack_target_at(slot)
+                            .target()
+                            .is_some(),
+                        self.substrate.entities.mission_at(slot),
+                    )
+                });
+            if let Some((entity, attack_target, passive_scan)) = self
+                .substrate
+                .entities
+                .get_mut_with_target_and_passive_scan(stable_id)
+            {
                 crate::sim::mission::concrete_effects::represented_assign_target(
                     entity,
+                    mission,
+                    attack_target,
+                    passive_scan,
                     None,
                     context.rules.ares_form(),
-                    context.rules.npatch_fixes(),
+                    context.rules.keeps_interrupted_burst(),
                 );
             }
             if target_changed {
@@ -557,7 +658,7 @@ impl Simulation {
             &self.house_alliances,
             &mut self.lifecycle_test_events,
             &mut self.sound_events,
-            &self.team_script_vm,
+            &*self.team_script_vm,
             &self.houses,
             self.map.zone_grid.as_ref(),
             &self.map.path_grid,
@@ -595,7 +696,7 @@ impl Simulation {
             .substrate
             .entities
             .get(stable_id)
-            .is_some_and(|entity| entity.category().is_foot() && entity.lift.swap_active());
+            .is_some_and(|entity| entity.category().is_foot() && entity.lift().swap_active());
         if !foot_lifted {
             crate::sim::spawn_manager::kill_all_spawns_with_context(
                 self,

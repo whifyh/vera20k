@@ -23,7 +23,6 @@ use crate::sim::cell_neighbors::foot_neighbors_after_unlimbo;
 use crate::sim::cell_rect::PlayfieldBounds;
 use crate::sim::entity_store::EntityStore;
 use crate::sim::house_threat::spatial_threat_after_unlimbo;
-#[cfg(feature = "phobos")]
 use crate::sim::house_tracking::phobos_tracking_before_unlimbo;
 use crate::sim::light_sources::LightingSources;
 use crate::sim::light_sources::light_building;
@@ -42,8 +41,10 @@ use crate::sim::world::lifecycle::discovery::discover_building_owner_after_unlim
 use crate::sim::world::lifecycle::discovery::discover_by_player;
 use crate::sim::world::lifecycle::discovery::discover_techno;
 use crate::sim::world::lifecycle::logic_objects::register_logic_object;
+use crate::sim::world::lifecycle::placement::begin_mark_entity_put;
 use crate::sim::world::lifecycle::placement::fill_base_plan_from_successful_building_unlimbo;
 use crate::sim::world::lifecycle::placement::mark_building_base_reservation_with_arg;
+use crate::sim::world::lifecycle::placement::mark_building_cell_put;
 use crate::sim::world::lifecycle::placement::reveal_position_is_in_playfield;
 use crate::sim::world::playfield_membership::entity_playfield_membership_mode_one;
 use crate::sim::world::playfield_membership::establish_entity_playfield_membership_on_unlimbo;
@@ -139,7 +140,7 @@ fn unlimbo_z(
     use crate::sim::movement::ground_pose::ground_surface_z_at;
 
     let xy = crate::sim::movement::ground_pose::position_world_xy(&position);
-    let entity = entities.get(stable_id)?;
+    let (entity, status) = entities.get_with_status(stable_id)?;
     if entity.is_falling_down() {
         // Paradrop's Unlimbo coordinate is the drop coordinate, which
         // SetLocation then commits whole (`0x005F5A50`): the falling
@@ -196,12 +197,12 @@ fn unlimbo_z(
         );
     let input_z = if let Some(input_z) = position.exact_z_leptons() {
         input_z
-    } else if entity.on_bridge()
+    } else if status.on_bridge()
         && let Some(deck) =
             terrain.corrected_high_bridge_deck_level(((xy[0] / 256) as u16, (xy[1] / 256) as u16))
     {
         i32::from(deck).wrapping_mul(LEPTONS_PER_LEVEL as i32)
-    } else if entity.on_bridge() && i32::from(position.z() as i8) == i32::from(level) + 4 {
+    } else if status.on_bridge() && i32::from(position.z() as i8) == i32::from(level) + 4 {
         // VERA input adapter: retain the ramp remainder that the existing
         // coarse bridge-level API cannot carry. Native clamp remains max.
         ground_z.wrapping_add(BRIDGE_DECK_HEIGHT_LEPTONS)
@@ -308,7 +309,7 @@ impl Simulation {
     /// receiver authorities, as `board_passenger`'s recovery makes it in
     /// production.
     #[cfg(any(test, feature = "test-support"))]
-    pub(crate) fn reveal_entity_with_context(
+    pub fn reveal_entity_with_context(
         &mut self,
         stable_id: u64,
         context: UninitContext<'_>,
@@ -350,12 +351,18 @@ impl Simulation {
     /// ObjectClass::Reveal: clear limbo for the attempt, commit coordinates,
     /// Mark(PUT), expose display, then append eligible LogicClass membership.
     #[cfg(any(test, feature = "test-support"))]
-    pub(crate) fn try_reveal_entity(
+    pub fn try_reveal_entity(&mut self, stable_id: u64, request: RevealRequest) -> RevealOutcome {
+        self.try_reveal_entity_with_context(stable_id, request, UninitContext::default())
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn try_reveal_entity_with_context_for_test(
         &mut self,
         stable_id: u64,
         request: RevealRequest,
+        context: UninitContext<'_>,
     ) -> RevealOutcome {
-        self.try_reveal_entity_with_context(stable_id, request, UninitContext::default())
+        self.try_reveal_entity_with_context(stable_id, request, context)
     }
 
     /// A nested receiver Reveal uses the same map authority as its enclosing
@@ -368,18 +375,18 @@ impl Simulation {
         request: RevealRequest,
         mut context: UninitContext<'_>,
     ) -> RevealOutcome {
-        let Some(entity) = self.substrate.entities.get(stable_id) else {
+        let Some(status) = self.substrate.entities.status(stable_id) else {
             return RevealOutcome::Failed(RevealFailure::MissingObject);
         };
-        if !entity.lifecycle.in_limbo {
+        if !status.in_limbo() {
             return RevealOutcome::AlreadyRevealed;
         }
-        if entity.lifecycle.cell_marked || request.placement == PlacementEvidence::RejectedEarly {
+        if status.cell_marked() || request.placement == PlacementEvidence::RejectedEarly {
             return RevealOutcome::Failed(RevealFailure::RejectedEarly);
         }
 
-        if let Some(entity) = self.substrate.entities.get_mut(stable_id) {
-            entity.lifecycle.in_limbo = false;
+        if let Some(status) = self.substrate.entities.status_mut(stable_id) {
+            status.lifecycle_mut().in_limbo = false;
         }
         #[cfg(any(test, feature = "test-support"))]
         trace_lifecycle_for_test(
@@ -428,15 +435,56 @@ impl Simulation {
         #[cfg(any(test, feature = "test-support"))]
         trace_lifecycle_for_test(&mut self.lifecycle_test_events, LifecycleTestEvent::MarkPut);
         if request.placement == PlacementEvidence::MarkFailed {
-            if let Some(entity) = self.substrate.entities.get_mut(stable_id) {
-                entity.lifecycle.in_limbo = true;
+            if let Some(status) = self.substrate.entities.status_mut(stable_id) {
+                status.lifecycle_mut().in_limbo = true;
             }
             return RevealOutcome::Failed(RevealFailure::MarkFailed);
         }
 
-        if !self.mark_entity_put(stable_id, context.reborrow()) {
-            if let Some(entity) = self.substrate.entities.get_mut(stable_id) {
-                entity.lifecycle.in_limbo = true;
+        // Test composite: `Simulation::mark_entity_put`.
+        let marked = match begin_mark_entity_put(
+            self.playfield_bounds(),
+            &mut self.substrate,
+            &self.interner,
+            &self.session,
+            &self.object_placement_scope,
+            &self.fog,
+            &mut self.lifecycle_test_events,
+            &mut self.houses,
+            &mut self.map,
+            &mut self.power_states,
+            &self.trigger_runtime,
+            stable_id,
+            context.reborrow(),
+        ) {
+            super::MarkPut::Done(ok) => ok,
+            super::MarkPut::Building(put) => {
+                for index in 0..put.linked_cell_count() {
+                    mark_building_cell_put(
+                        &mut self.substrate.occupancy,
+                        &mut self.substrate.entities,
+                        &mut self.substrate.call_follow_ups,
+                        &self.interner,
+                        &self.session,
+                        &self.object_placement_scope,
+                        &self.fog,
+                        &mut self.houses,
+                        &self.map,
+                        &mut self.power_states,
+                        &self.trigger_runtime,
+                        stable_id,
+                        &put,
+                        index,
+                        context.reborrow(),
+                    );
+                    self.apply_call_follow_ups(context.rules(), context.effects());
+                }
+                self.finish_building_put(stable_id, put, context.reborrow())
+            }
+        };
+        if !marked {
+            if let Some(status) = self.substrate.entities.status_mut(stable_id) {
+                status.lifecycle_mut().in_limbo = true;
             }
             return RevealOutcome::Failed(RevealFailure::MarkFailed);
         }
@@ -451,14 +499,53 @@ impl Simulation {
             stable_id,
             context.reborrow(),
         );
-        // Techno6F6D04/D0C tests +90 once before the synchronous sight
-        // receiver. Original6F6D27..6EDE does not recheck it after callbacks;
-        // carry this admission while each owner retains object-existence safety.
-        let techno_alive_on_entry = self
+        // `ObjectClass::Unlimbo` walks the techno's occupy list after Mark
+        // and layer/Logic submission, then calls `CellClass::Trigger_Veins`
+        // for each cell. This is the placement path that covers production,
+        // transport unload and paradrop; movement arrival is handled
+        // separately by `Per_Cell`.
+        let trigger_cells = self
             .substrate
             .entities
             .get(stable_id)
-            .is_some_and(|entity| entity.lifecycle.object_alive);
+            .filter(|entity| {
+                matches!(
+                    entity.category(),
+                    crate::map::entities::EntityCategory::Unit
+                        | crate::map::entities::EntityCategory::Infantry
+                        | crate::map::entities::EntityCategory::Aircraft
+                        | crate::map::entities::EntityCategory::Structure
+                )
+            })
+            .map(crate::sim::occupancy::entity_occupancy_cells)
+            .unwrap_or_default();
+        if !trigger_cells.is_empty() {
+            let mut vein_world = crate::sim::veinhole::VeinWorld {
+                placement_scope_depth: self.object_placement_scope.depth(),
+                substrate: &mut self.substrate,
+                interner: &mut self.interner,
+                terrain_objects: &mut self.terrain_objects,
+                ore_growth_config: &self.ore_growth_config,
+                ore_growth_state: &mut self.ore_growth_state,
+                session: &self.session,
+                scenario_rng: &mut self.scenario_rng,
+                native_unique_ids: &mut self.native_unique_ids,
+                lifecycle_test_events: &mut self.lifecycle_test_events,
+                sound_events: &mut self.sound_events,
+                projectiles: &mut self.projectiles,
+                waves: &mut self.waves,
+                map: &mut self.map,
+                dirty_cells: &mut self.dirty_cells,
+                alpha_shapes: &mut self.alpha_shapes,
+            };
+            for cell in trigger_cells {
+                crate::sim::veinhole::trigger_veins_at(&mut vein_world, context.rules(), cell);
+            }
+        }
+        // Techno6F6D04/D0C tests +90 once before the synchronous sight
+        // receiver. Original6F6D27..6EDE does not recheck it after callbacks;
+        // carry this admission while each owner retains object-existence safety.
+        let techno_alive_on_entry = self.substrate.entities.is_object_alive(stable_id);
         //6F6D27/6F6D61: source sight and Cell ground-frame border run
         //synchronously before Added_To_Game and the ordinary discovery tail.
         if techno_alive_on_entry {
@@ -488,11 +575,21 @@ impl Simulation {
         // (`0x006F6D8F`), behind its alive gate (`0x006F6D04`: a dead Techno
         // returns success before it).
         if techno_alive_on_entry {
-            #[cfg(feature = "phobos")]
+            let auto_death = self
+                .substrate
+                .entities
+                .get(stable_id)
+                .and_then(|entity| {
+                    self.interner
+                        .object_type(entity.type_ref(), context.rules())
+                })
+                .is_some_and(|object| object.phobos_auto_death().behavior.is_some());
             phobos_tracking_before_unlimbo(
                 &mut self.substrate.entities,
                 &self.substrate.phobos_limbo_control,
                 &mut self.houses,
+                auto_death,
+                &mut self.auto_death_objects,
                 stable_id,
             );
             house_added_to_game(
@@ -509,11 +606,9 @@ impl Simulation {
         // Its original6F6CA0 body is retained in the shared Unlimbo evidence.
         if techno_alive_on_entry
             && let Some(facing) = context.requested_facing
-            && let Some(entity) = self.substrate.entities.get_mut(stable_id)
+            && let Some(body_facing) = self.substrate.entities.body_facing_mut(stable_id)
         {
-            entity
-                .body_facing
-                .snap(u16::from(facing) << 8, self.session.binary_frame());
+            body_facing.snap(u16::from(facing) << 8, self.session.binary_frame());
             #[cfg(any(test, feature = "test-support"))]
             trace_lifecycle_for_test(
                 &mut self.lifecycle_test_events,
@@ -635,10 +730,11 @@ impl Simulation {
                 .map(|cell| cell.slope_type)
         });
         if let Some(sampled_slope) = reveal_slope
-            && let Some(entity) = self.substrate.entities.get_mut(stable_id)
+            && let Some((entity, status)) = self.substrate.entities.get_mut_with_status(stable_id)
         {
             crate::sim::movement::slope_transition::snap_after_successful_unlimbo(
                 entity,
+                status.on_bridge(),
                 sampled_slope,
                 self.session.binary_frame(),
             );
@@ -796,13 +892,12 @@ impl Simulation {
             } else {
                 0
             };
-            if let Some(entity) = self.substrate.entities.get_mut(stable_id) {
-                entity.restart_native_stage(
-                    value,
-                    self.session.binary_frame() as i32,
-                    i32::from(visceroid || drone),
-                );
-            }
+            self.substrate.entities.restart_native_stage(
+                stable_id,
+                value,
+                self.session.binary_frame() as i32,
+                i32::from(visceroid || drone),
+            );
         }
         // Aircraft4143A8 follows successful Foot Unlimbo, including the dead
         // Techno success arm. Failed placement above must not promote +3D4.
@@ -816,7 +911,7 @@ impl Simulation {
         //   passengers after Unlimbo, and `superweapon::paradrop` records why
         //   VERA keeps no latch for the paradrop's own writes (`0x0065E7B8`,
         //   `0x0065DCE9`).
-        if let Some(entity) = self.substrate.entities.get_mut(stable_id) {
+        if let Some((entity, mut hot)) = self.substrate.entities.hot_slot_mut(stable_id) {
             let type_id = self.interner.resolve(entity.type_ref());
             entity.retain_aircraft_unlimbo_control(context.rules(), type_id);
             if entity.category() == EntityCategory::Aircraft
@@ -827,9 +922,11 @@ impl Simulation {
             {
                 let height = crate::sim::movement::air_movement::current_fly_height(
                     entity,
+                    hot.status().on_bridge(),
                     context.terrain().or(self.map.resolved_terrain.as_ref()),
                 );
                 entity.finish_aircraft_unlimbo(
+                    hot.stage_mut(),
                     height,
                     object.flight_level(context.rules().general.flight_level),
                     self.session.binary_frame() as i32,
@@ -881,12 +978,7 @@ impl Simulation {
                 );
             }
         }
-        if !self
-            .substrate
-            .entities
-            .get(stable_id)
-            .is_some_and(|entity| entity.lifecycle.object_alive)
-        {
+        if !self.substrate.entities.is_object_alive(stable_id) {
             return RevealOutcome::Revealed {
                 logic_registered: false,
             };
@@ -908,6 +1000,12 @@ impl Simulation {
                 .is_some_and(|entity| entity.category() == EntityCategory::Structure)
         {
             for &viewer in fog_viewers(&self.session, &self.houses, &self.reveal_viewers).iter() {
+                let _seat = crate::sim::world::seat_map_walk(
+                    &self.session,
+                    &self.houses,
+                    context.terrain().or(self.map.resolved_terrain.as_ref()),
+                    viewer,
+                );
                 freeze_building_in_fog(
                     &mut self.substrate.entities,
                     &self.substrate.anims,
@@ -1121,8 +1219,8 @@ impl Simulation {
         let still_placed = self
             .substrate
             .entities
-            .get(stable_id)
-            .is_some_and(|entity| entity.lifecycle.object_alive && !entity.lifecycle.in_limbo);
+            .status(stable_id)
+            .is_some_and(|status| status.is_object_alive() && !status.in_limbo());
         let mut logic_registered = false;
         if still_placed {
             Self::submit_entity_display(
@@ -1182,13 +1280,23 @@ impl Simulation {
                 ))
             })
         {
-            crate::sim::production::update_factory_queue(
-                self,
+            crate::sim::production::queue_factory_update(
+                &self.substrate.entities,
+                &mut self.substrate.call_follow_ups,
+                &self.interner,
+                &self.type_tech_levels,
+                &mut self.production,
+                &self.session,
+                &self.debug_tools,
+                &mut self.houses,
+                &self.power_states,
+                &self.trigger_runtime,
+                &self.ext_modules,
                 rules,
                 owner,
                 category,
-                context.effects(),
             );
+            self.apply_call_follow_ups(rules, context.effects());
         }
         RevealOutcome::Revealed { logic_registered }
     }

@@ -198,6 +198,90 @@ fn observer_defeat_waits_for_hostile_players_then_finishes_without_loss_voice() 
     );
 }
 
+/// The Skirmish page's Observer (`only_ai_play` offline): the observer's
+/// defeat decides nothing, a fallen computer turns none of the others
+/// paranoid, and the match ends when one AI is left. An offline match whose
+/// one human plays keeps gamemd's rule: that human's defeat ends it.
+#[test]
+fn an_offline_match_only_ai_play_runs_until_one_ai_is_left() {
+    use crate::sim::scenario_session::ScenarioGameMode;
+    let mut rules = rules(3);
+    rules.general.paranoid = true;
+    rules.general.allies_allowed = true;
+    let defeats = |sim: &mut Simulation| -> Vec<_> {
+        sim.lifecycle_outputs
+            .take()
+            .into_iter()
+            .filter_map(|output| match output {
+                crate::sim::world::LifecycleOutput::MultiplayerHouseDefeated {
+                    owner,
+                    match_decided,
+                } => Some((owner, match_decided)),
+                _ => None,
+            })
+            .collect()
+    };
+    let start = |observing: bool| {
+        let (mut sim, owners) = sim_with_houses(&[0, 1, 2, 2]);
+        sim.session.set_game_mode(ScenarioGameMode::Skirmish);
+        sim.session.set_current_house_for_test(Some(owners[0]));
+        sim.session.install_multiplayer_house_identity(
+            crate::skirmish_modes::MpModeClass::Battle,
+            if observing {
+                vec![owners[0]]
+            } else {
+                Vec::new()
+            },
+        );
+        for (index, owner) in owners.iter().enumerate() {
+            let house = sim.houses.get_mut(owner).unwrap();
+            house.set_is_human_for_test(index == 0);
+            house.set_current_iq_for_test(rules.general.max_iq_levels);
+            house
+                .tracking_mut_for_test()
+                .set_for_test(i32::from(index > 0), &[], (0, 0, 0), &[]);
+        }
+        sim.check_defeat(Some(&rules), None);
+        (sim, owners)
+    };
+
+    let (mut sim, owners) = start(true);
+    assert_eq!(defeats(&mut sim), [(owners[0], false)]);
+    assert!(sim.houses[&owners[0]].is_defeated());
+    assert!(sim.houses[&owners[0]].map_is_clear());
+    let defeat = |sim: &mut Simulation, owner: InternedId| {
+        sim.houses
+            .get_mut(&owner)
+            .unwrap()
+            .tracking_mut_for_test()
+            .set_for_test(0, &[], (0, 0, 0), &[]);
+        sim.check_defeat(Some(&rules), None);
+    };
+    defeat(&mut sim, owners[1]);
+    assert_eq!(defeats(&mut sim), [(owners[1], false)]);
+    assert!(
+        sim.house_alliances()
+            .as_map()
+            .values()
+            .all(|allies| allies.is_empty()),
+        "the computers left turn on no one together"
+    );
+    assert!(!sim.houses[&owners[0]].has_lost());
+    defeat(&mut sim, owners[2]);
+    assert_eq!(defeats(&mut sim), [(owners[2], true)]);
+    assert!(
+        sim.houses[&owners[0]].has_lost(),
+        "offline the end is flagged on the observer's own view, which says no verdict"
+    );
+
+    let (mut sim, owners) = start(false);
+    assert_eq!(
+        defeats(&mut sim),
+        [(owners[0], true)],
+        "a player's own defeat still ends a single-player match"
+    );
+}
+
 /// A watcher on the observer's sidebar takes no side: the House it stands
 /// in wins without a verdict said to it, though the House's result stands.
 #[test]
@@ -229,6 +313,32 @@ fn a_watcher_on_the_observers_view_hears_no_verdict() {
     };
     assert_eq!(verdicts(false), 1);
     assert_eq!(verdicts(true), 0);
+
+    let (mut replay_sim, replay_owners) = sim_with_houses(&[0, 1]);
+    replay_sim.session.set_game_mode(ScenarioGameMode::Wol);
+    replay_sim.session.install_network_timing(10);
+    replay_sim
+        .session
+        .set_current_house_for_test(Some(replay_owners[0]));
+    for (index, owner) in replay_owners.iter().enumerate() {
+        let house = replay_sim.houses.get_mut(owner).unwrap();
+        house.set_is_human_for_test(index == 0);
+        house
+            .tracking_mut_for_test()
+            .set_for_test(i32::from(index == 0), &[], (0, 0, 0), &[]);
+    }
+    replay_sim.session.enter_replay_observer_view();
+    replay_sim.check_defeat(None, None);
+    assert!(replay_sim.houses[&replay_owners[0]].has_won());
+    assert_eq!(
+        replay_sim
+            .sound_events
+            .iter()
+            .filter(|event| matches!(event, SimSoundEvent::MatchOutcome { .. }))
+            .count(),
+        0,
+        "replay observer mode must suppress personal victory/defeat voice lines"
+    );
 }
 
 #[test]
@@ -595,12 +705,16 @@ fn ares_normal_defeat_gate_matches_executed_object_array_controls() {
                     &rules,
                 )
                 .unwrap();
-                let entity = sim.substrate.entities.get_mut(id).unwrap();
-                entity
-                    .lifecycle
+                let (entity, status) = sim
+                    .substrate
+                    .entities
+                    .get_mut_with_status_for_test(id)
+                    .unwrap();
+                status
+                    .lifecycle_mut_for_test()
                     .set_in_limbo_for_test(object["limbo"].as_bool().unwrap());
                 if object["parasite"] == true {
-                    entity.parasite.allocate_class(100);
+                    entity.parasite_mut().allocate_class(100);
                 }
             }
         }
@@ -682,14 +796,17 @@ fn native_blowup_subsets_corpus() {
                 let id = sim
                     .spawn_object_at_height(type_id, &owner_name, 10 + n as u16, 10, 0, 0, &rules)
                     .expect("fixture constructor");
-                let entity = sim.substrate.entities.get_mut(id).unwrap();
-                entity
-                    .health
+                let (_, mut hot) = sim
+                    .substrate
+                    .entities
+                    .hot_slot_mut_for_test(id)
+                    .unwrap();
+                hot.health_mut()
                     .set_for_test(object["health"].as_i64().unwrap_or(100) as i32);
                 //The native corpus also supplies byte81 directly. This checks
                 //sweep admission, not the unrelated lifecycle producing this byte.
-                entity
-                    .lifecycle
+                hot.status_mut()
+                    .lifecycle_mut_for_test()
                     .set_in_limbo_for_test(object["limbo"].as_bool().unwrap_or(false));
                 id
             })
@@ -815,10 +932,12 @@ fn native_blowup_all_corpus() {
                         houses[original as usize],
                     );
                 }
-                entity
-                    .health
-                    .set_for_test(object["health"].as_i64().unwrap_or(100) as i32);
                 sim.substrate.entities.insert(entity);
+                sim.substrate
+                    .entities
+                    .health_mut_for_test(id)
+                    .unwrap()
+                    .set_for_test(object["health"].as_i64().unwrap_or(100) as i32);
                 id
             })
             .collect();
@@ -866,13 +985,13 @@ fn native_blowup_all_corpus() {
                     None,
                     &mut crate::sim::world::FrameEffects::default(),
                 );
-                assert!(sim.substrate.entities.get(ids[n]).unwrap().is_warped_out());
+                assert!(sim.substrate.entities.is_warped_out(ids[n]));
                 warpers.push((ids[n], cleg));
             }
         }
         let health_before: Vec<i32> = ids
             .iter()
-            .map(|&id| sim.substrate.entities.get(id).unwrap().health.current())
+            .map(|&id| sim.substrate.entities.health(id).unwrap().current())
             .collect();
         let blown = houses[input["house"].as_u64().unwrap() as usize];
         let c4 = sim.interner.intern("Super");
@@ -927,10 +1046,10 @@ fn native_blowup_all_corpus() {
             assert_eq!(call.source_house, None, "{name}: no source house");
         }
         for (n, &id) in ids.iter().enumerate() {
-            let entity = sim.substrate.entities.get(id).unwrap();
+            let (entity, core) = sim.substrate.entities.get_with_core(id).unwrap();
             let hit = native_victims.contains(&n);
             assert_eq!(
-                entity.health.current() == 0,
+                core.health().current() == 0,
                 hit || health_before[n] == 0,
                 "{name}: obj{n} dies"
             );
@@ -943,7 +1062,7 @@ fn native_blowup_all_corpus() {
         }
         for (target, _) in &warpers {
             assert!(
-                !sim.substrate.entities.get(*target).unwrap().is_warped_out(),
+                !sim.substrate.entities.is_warped_out(*target),
                 "{name}: the chain let go"
             );
         }
@@ -1239,19 +1358,29 @@ fn a_loan_does_not_keep_its_lender_in_the_match() {
         },
     ] {
         let record = BattlefieldAssistRecord::encode(0, 0, action).unwrap();
-        assert!(sim.apply_command_with_overlays(
-            crate::sim::command::CommandSender::Player(Some(0)),
-            "house0",
-            &Command::SynchronizedRecord { record },
-            &rules,
-            Some(rules.overlay_registry()),
-            &mut FrameEffects::default(),
-        ).is_ok());
+        assert!(
+            sim.apply_command_with_overlays(
+                crate::sim::command::CommandSender::Player(Some(0)),
+                "house0",
+                &Command::SynchronizedRecord { record },
+                &rules,
+                Some(rules.overlay_registry()),
+                &mut FrameEffects::default(),
+            )
+            .is_ok()
+        );
     }
     assert_eq!(sim.battlefield_assist_loan_count(local), 1);
     assert_eq!(sim.substrate.entities.owner_of(building), Some(local));
 
-    assert!(super::house_holds_nothing(&sim.substrate.entities, &sim.interner, &sim.session, &sim.houses, donor, &rules));
+    assert!(super::house_holds_nothing(
+        &sim.substrate.entities,
+        &sim.interner,
+        &sim.session,
+        &sim.houses,
+        donor,
+        &rules
+    ));
     sim.check_defeat(Some(&rules), None);
     assert!(sim.houses[&donor].is_defeated(), "the lender falls");
     sim.flush_pending_delete();
@@ -1261,7 +1390,10 @@ fn a_loan_does_not_keep_its_lender_in_the_match() {
         .get(building)
         .expect("what the lender lent survives it");
     assert_eq!(kept.owner(), local, "the borrower keeps it outright");
-    assert_eq!(kept.health.current(), 1000);
+    assert_eq!(
+        sim.entities().health(kept.stable_id()).unwrap().current(),
+        1000
+    );
     assert!(!sim.battlefield_assist_is_borrowed(building, local));
     assert_eq!(sim.battlefield_assist_loan_count(local), 0);
     assert!(
@@ -1300,18 +1432,28 @@ fn a_borrowed_unit_does_not_keep_its_lender_in_the_match() {
         },
     ] {
         let record = BattlefieldAssistRecord::encode(0, 0, action).unwrap();
-        assert!(sim.apply_command_with_overlays(
-            crate::sim::command::CommandSender::Player(Some(0)),
-            "house0",
-            &Command::SynchronizedRecord { record },
-            &rules,
-            Some(rules.overlay_registry()),
-            &mut FrameEffects::default(),
-        ).is_ok());
+        assert!(
+            sim.apply_command_with_overlays(
+                crate::sim::command::CommandSender::Player(Some(0)),
+                "house0",
+                &Command::SynchronizedRecord { record },
+                &rules,
+                Some(rules.overlay_registry()),
+                &mut FrameEffects::default(),
+            )
+            .is_ok()
+        );
     }
     assert_eq!(sim.battlefield_assist_loan_count(local), 1);
     assert_eq!(sim.substrate.entities.owner_of(tank), Some(local));
-    assert!(super::house_holds_nothing(&sim.substrate.entities, &sim.interner, &sim.session, &sim.houses, donor, &rules));
+    assert!(super::house_holds_nothing(
+        &sim.substrate.entities,
+        &sim.interner,
+        &sim.session,
+        &sim.houses,
+        donor,
+        &rules
+    ));
     sim.check_defeat(Some(&rules), None);
     assert!(sim.houses[&donor].is_defeated(), "the lender falls");
     sim.flush_pending_delete();
@@ -1321,7 +1463,10 @@ fn a_borrowed_unit_does_not_keep_its_lender_in_the_match() {
         .get(tank)
         .expect("what the lender lent survives it");
     assert_eq!(kept.owner(), local, "the borrower keeps it outright");
-    assert_eq!(kept.health.current(), 1000);
+    assert_eq!(
+        sim.entities().health(kept.stable_id()).unwrap().current(),
+        1000
+    );
     assert!(!sim.battlefield_assist_is_borrowed(tank, local));
     assert_eq!(sim.battlefield_assist_loan_count(local), 0);
 }

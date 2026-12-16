@@ -25,9 +25,9 @@ fn scene() -> (Simulation, RuleSet, u64, u64) {
 
 /// The store's lookups by id during `turn`, and those its id index answered.
 fn lookups_during(sim: &mut Simulation, turn: impl FnOnce(&mut Simulation)) -> (u64, u64) {
-    let before = sim.substrate.entities.lookups();
+    let before = sim.substrate.entities.lookups_for_test();
     turn(sim);
-    let after = sim.substrate.entities.lookups();
+    let after = sim.substrate.entities.lookups_for_test();
     (after.0 - before.0, after.1 - before.1)
 }
 
@@ -43,7 +43,8 @@ fn a_turn_finds_its_own_object_without_the_id_index() {
     // An idle tank's turn took 126 lookups when this ceiling was set: the
     // ground-unit tail asks its category once and skips the aircraft-only
     // helpers, each of which looked the object up to learn it was no
-    // aircraft. A turn may take fewer.
+    // aircraft. Phobos's shield, passenger and death steps likewise share one
+    // read that says the tank has none of them. A turn may take fewer.
     assert!(
         lookups <= 126,
         "an idle tank's turn took {lookups} lookups, more than its ceiling of 126"
@@ -68,12 +69,12 @@ fn walk_and_mech_skip_the_drive_ship_slope_lookup() {
         let mut entity = GameEntity::test_default(1, "WALK", "Americans", 0, 0);
         entity.locomotor = Some(LocomotorState::for_test_kind(kind));
         sim.substrate.entities.insert(entity);
-        *sim.map.resolved_terrain = Some(test_grid(1, 1, |rx, ry| {
+        sim.map.resolved_terrain = Some(test_grid(1, 1, |rx, ry| {
             ResolvedTerrainCell::clear_for_test(rx, ry)
         }));
         sim.substrate.entities.focus(1);
 
-        let before = sim.substrate.entities.lookups();
+        let before = sim.substrate.entities.lookups_for_test();
         sample_ground_locomotor_slope(
             &mut sim.substrate.entities,
             sim.map.resolved_terrain.as_ref(),
@@ -81,7 +82,7 @@ fn walk_and_mech_skip_the_drive_ship_slope_lookup() {
             1,
         );
         assert_eq!(
-            sim.substrate.entities.lookups().0 - before.0,
+            sim.substrate.entities.lookups_for_test().0 - before.0,
             1,
             "{kind:?} took the Drive/Ship slope sampler"
         );
@@ -110,7 +111,9 @@ fn a_tanks_turn_and_a_load_store_no_building_state() {
     for tank in [tank, &loaded_tank] {
         assert!(!tank.building.is_stored());
         assert!(!tank.building_art.is_stored());
-        assert!(!tank.damage_fires.is_stored());
+        assert!(!tank.damage_fires_is_stored());
+        assert!(!tank.seldom.crate_multipliers.is_stored());
+        assert!(!tank.phobos_attach_effects_is_stored());
     }
     let (plant, loaded_plant) = reloaded(plant);
     assert!(plant.building.is_stored());
@@ -129,6 +132,16 @@ fn a_tanks_turn_and_a_load_store_no_building_state() {
 /// (`FootSpeedState::limpeted`) says when to. Tiberian Sun's web timer sits
 /// there too, and a byte in `InfantryRuntime`'s padding says when to read it.
 /// The Wasm module modifier cache is another 8 in the seldom part.
+/// Phobos's object state joined every build with #5835: its shield is one
+/// such pointer, another 8, and its AutoDeath and PassengerDeletion clocks,
+/// pending death, exit-revert latch and placement history are 24 more.
+/// Moving those behind one pointer would change the save layout.
+/// Phobos AttachEffect joined every build with #5880: its instance list and
+/// derived stat cache share one sparse pointer, another 8 bytes.
+/// With #5941, boxing `low_bridge_tube_state` and `rocking` and moving the
+/// 16-byte `door` (`DoorClass`) into the seldom part shrunk `GameEntity` by
+/// 40 bytes to 688 (lowering its ceiling from 744, after #5911 also dropped
+/// the 8-byte `slave_manager` cache) and raised `Seldom` from 712 to 728 bytes.
 #[cfg(all(
     target_pointer_width = "64",
     not(any(feature = "phobos", feature = "debug-tools"))
@@ -136,13 +149,15 @@ fn a_tanks_turn_and_a_load_store_no_building_state() {
 #[test]
 fn the_object_record_stays_under_its_ceiling() {
     use crate::sim::game_entity::{GameEntity, Seldom};
-    let (main, seldom) = (
+    use crate::sim::movement::locomotor::LocomotorState;
+    let (main, seldom, loco) = (
         std::mem::size_of::<GameEntity>(),
         std::mem::size_of::<Seldom>(),
+        std::mem::size_of::<LocomotorState>(),
     );
     assert!(
-        main <= 1176 && seldom <= 680,
-        "GameEntity is {main} bytes and Seldom {seldom}"
+        main <= 688 && seldom <= 728 && loco <= 96,
+        "GameEntity is {main} bytes, Seldom {seldom}, LocomotorState {loco}"
     );
 }
 
@@ -190,7 +205,7 @@ fn a_buildings_turn_keeps_its_deliveries_and_takes_no_foot_tail() {
         let (mut sim, rules, _, plant) = scene();
         let mut smudges = crate::sim::smudge_grid::SmudgeGrid::new(32, 32);
         smudges.test_force_set(3, 4, Default::default());
-        *sim.map.smudge_grid = Some(smudges);
+        sim.map.smudge_grid = Some(smudges);
         sim.dirty_cells.clear_tactical_for_test();
         (sim, rules, plant)
     };
@@ -261,7 +276,7 @@ fn a_fire_visit_without_a_target_keeps_its_deliveries() {
     ] {
         let mut smudges = crate::sim::smudge_grid::SmudgeGrid::new(32, 32);
         smudges.test_force_set(cell.0, cell.1, Default::default());
-        *sim.map.smudge_grid = Some(smudges);
+        sim.map.smudge_grid = Some(smudges);
         sim.dirty_cells.clear_tactical_for_test();
         let receipt = sim.commit_fire_visit(
             visit,
@@ -291,13 +306,13 @@ fn a_fire_visit_without_a_target_keeps_its_deliveries() {
 #[test]
 fn an_idle_turn_hands_its_object_out_only_on_a_due_timer() {
     let (mut sim, rules, tank, plant) = scene();
-    let mut turn = |sim: &mut Simulation, id| {
+    let turn = |sim: &mut Simulation, id| {
         let before = sim.substrate.entities.hand_outs();
         sim.advance_live_object_turn(id, &rules, &mut techno_ai::ObjectAiCtx::default())
             .unwrap();
         sim.substrate.entities.hand_outs() - before
     };
-    let mut frame = |sim: &mut Simulation| {
+    let frame = |sim: &mut Simulation| {
         let next = sim.session.binary_frame() + 1;
         sim.session.set_binary_frame_for_test(next);
     };
@@ -321,5 +336,126 @@ fn an_idle_turn_hands_its_object_out_only_on_a_due_timer() {
         writing_turns[0] <= 6 && writing_turns[1] <= 6,
         "turns of 60 that handed the object out (tank, plant): {writing_turns:?}, \
          hand-outs {handed_out:?}"
+    );
+}
+
+/// Phase 1 local visual ticks, held-target passive scans, targeted AreaGuard
+/// cadence, and Phase 4b parallel stepping of mid-pass appended muzzle anims
+/// must match full serial Phase 1 bit-for-bit and stay identical across worker
+/// thread counts.
+#[test]
+fn phase1_local_ticks_held_target_scan_and_phase4b_appended_anims_match_serial() {
+    use crate::sim::combat::TargetKind;
+    use crate::sim::mission::{MissionId, MissionType};
+
+    let rules = RuleSet::from_ini(&clear_ground_ini(
+        "[AnimTypes]\n0=MUZFLASH\n\
+         [MUZFLASH]\nLoopCount=1\nRate=450\n\
+         [Warheads]\n0=AP\n\
+         [AP]\nVerses=100%,100%,100%,100%,100%,100%,100%,100%,100%,100%,100%\n\
+         [Projectiles]\n0=Cannon\n\
+         [Cannon]\nSpeed=40\n\
+         [Weapons]\n0=105mm\n\
+         [105mm]\nDamage=15\nROF=18\nRange=6\nProjectile=Cannon\nWarhead=AP\nSpeed=40\nAnim=MUZFLASH\n\
+         [VehicleTypes]\n0=MTNK\n\
+         [InfantryTypes]\n0=E1\n\
+         [BuildingTypes]\n0=GAPOWR\n\
+         [GAPOWR]\nStrength=750\nArmor=wood\nFoundation=2x2\nPower=100\n\
+         [MTNK]\nStrength=400\nArmor=heavy\nSpeed=6\nROT=5\nTurret=yes\nPrimary=105mm\n\
+         SpeedType=Track\nMovementZone=Normal\nLocomotor={4A582741-9839-11D1-B709-00A024DDAFD1}\n\
+         [E1]\nStrength=150\nArmor=none\nSpeed=4\nPrimary=105mm\n\
+         Locomotor={4A582744-9839-11D1-B709-00A024DDAFD1}\n",
+    ))
+    .expect("parse rules");
+
+    let run = |sleep: bool, threads: usize| {
+        let pool = crate::sim::parallel::worker_pool()
+            .num_threads(threads)
+            .build()
+            .expect("worker pool");
+        pool.install(|| {
+            let mut sim = rival_arena(&rules, 0xD7_01);
+            resolve_type_handles(&mut sim.interner, &mut sim.rule_handles, &rules);
+            sim.session_mut_for_test()
+                .set_game_mode(crate::sim::scenario_session::ScenarioGameMode::Skirmish);
+            for (house, cell) in [("Americans", 2u16), ("Russians", 24u16)] {
+                sim.spawn_object("GAPOWR", house, cell, cell, 0, &rules)
+                    .expect("spawn plant");
+            }
+            sim.separate_turn_streams(true);
+            sim.sleep_idle_objects(sleep);
+            let mut allies = Vec::new();
+            let mut soviets = Vec::new();
+            for n in 0..6u16 {
+                let kind = if n < 4 { "MTNK" } else { "E1" };
+                allies.push(
+                    sim.spawn_object(kind, "Americans", 8 + n, 9, 0, &rules)
+                        .expect("spawn ally"),
+                );
+                soviets.push(
+                    sim.spawn_object(kind, "Russians", 8 + n, 13, 0, &rules)
+                        .expect("spawn soviet"),
+                );
+            }
+            for (i, (&a, &s)) in allies.iter().zip(&soviets).enumerate() {
+                sim.substrate
+                    .entities
+                    .attack_target_mut_for_test(a)
+                    .expect("ally")
+                    .set_for_test(Some(TargetKind::Entity(s)));
+                sim.substrate
+                    .entities
+                    .attack_target_mut_for_test(s)
+                    .expect("soviet")
+                    .set_for_test(Some(TargetKind::Entity(a)));
+                if i % 2 == 0 {
+                    sim.substrate
+                        .entities
+                        .passive_scan_mut_for_test(a)
+                        .expect("scan")
+                        .set_passively_acquired_target_for_test(true);
+                    sim.substrate
+                        .entities
+                        .flashing_mut_for_test(a)
+                        .expect("flashing")
+                        .start(6);
+                } else {
+                    sim.substrate
+                        .entities
+                        .mission_mut(a)
+                        .expect("mission")
+                        .set_current_for_test(MissionId::from_known(MissionType::AreaGuard), 0);
+                }
+            }
+            let mut hashes = Vec::with_capacity(90);
+            for _ in 0..90 {
+                sim.advance_app_frame(
+                    &[],
+                    &rules,
+                    33,
+                    crate::sim::world::TickLane::Ordinary,
+                    &mut crate::sim::world::FrameEffects::default(),
+                )
+                .expect("advance frame");
+                hashes.push(sim.state_hash());
+            }
+            (hashes, sim.steady_ai_visits())
+        })
+    };
+
+    let (serial_hashes, serial_steady) = run(false, 1);
+    assert_eq!(serial_steady, 0);
+    let (par1_hashes, steady1) = run(true, 1);
+    assert!(steady1 > 0, "expected steady Phase 1 visits (got {steady1})");
+    assert_eq!(
+        par1_hashes.iter().zip(&serial_hashes).position(|(a, b)| a != b),
+        None,
+        "Phase 1 local ticks, held-target scans, and Phase 4b appended anims must match serial bit-for-bit"
+    );
+    let (par4_hashes, _) = run(true, 4);
+    assert_eq!(
+        par4_hashes.iter().zip(&par1_hashes).position(|(a, b)| a != b),
+        None,
+        "Phase 1 and Phase 4b must be deterministic across 1 vs 4 worker threads"
     );
 }

@@ -22,10 +22,15 @@ pub struct ExplosionEffect {
     /// combat row uses [`crate::sim::anim_class::COMBAT_EXPLOSION_Z_ADJUST`];
     /// the Phobos Bullet tail substitutes the warhead's `AnimZAdjust`.
     pub z_adjust: i32,
-    /// Phobos' `0x469C46` tail assigns the invoker House to every animation it
-    /// constructs (`pAnim->Owner = pInvoker`). `None` keeps the constructor's
-    /// unowned state.
+    /// Phobos' `0x469C46` tail (and Kratos' hook at the same address when
+    /// Phobos is off) assigns the invoker House to every animation it
+    /// constructs (`pAnim->Owner`). `None` keeps the constructor's unowned
+    /// state.
     pub owner_house: Option<InternedId>,
+    /// Kratos `SetAnimCreater(pAnim, pBullet)` (`Ext/AnimHook.cpp` hook
+    /// `0x469C46` / `0x469EB4`): the living firing Techno that gets kill
+    /// credit and is excluded from the animation's own area damage.
+    pub kratos_creator: Option<u64>,
     /// A death producer's own constructor call (`Death_Explosion`, the
     /// Aircraft death arm, `DestructionEffects`, the infantry InfDeath arms):
     /// `AnimClass(type, coord, delay, 1, 0x600, 0, 0)` at an exact
@@ -37,34 +42,9 @@ pub struct ExplosionEffect {
     pub death: Option<destruction_effects::DeathAnimSpawn>,
 }
 
-/// Inputs from the two existing Spotlight5FF250 producer families. These
-/// are ordered presentation facts, never simulation objects or attachments.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum CombatLightRequest {
-    /// Damage helper48A620: IC/ForceShield, Bright bullets and other impacts.
-    Impact {
-        target_id: Option<u64>,
-        damage: i32,
-        warhead_ref: InternedId,
-        coord: ProjectileCoord,
-        force_create: bool,
-        flags: u32,
-    },
-    /// SparkAI62EC53 directly constructs a persistent flags0 Spotlight. The
-    /// app applies the client Options Detail gate; simulation never reads it.
-    Spark {
-        coord: ProjectileCoord,
-        base_size: i32,
-    },
-}
-
-/// One Bullet detonation's screen-shake writes, in native X-then-Y order.
-/// `None` leaves that axis' prior process-owned value untouched.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ScreenShakeUpdate {
-    pub x: Option<i32>,
-    pub y: Option<i32>,
-}
+pub use vera20k_sim_world::sim::combat::{
+    CombatLightRequest, LocalTacticalView, ScreenShakeUpdate,
+};
 
 /// One smudge producer payload. Production commits it synchronously through
 /// the world receiver; phase-level combat fixtures retain it in their result as
@@ -178,46 +158,46 @@ pub struct AresUnitLost {
 /// One ordered accumulator for weapon emission and recursive receiver effects.
 /// DamageConsequences consumes its deferred work at the world delivery boundary.
 #[derive(Default)]
-pub(crate) struct DeathEffects {
+pub struct DeathEffects {
     /// Fatal receivers, including SHP deaths that remain represented for animation.
-    pub(crate) despawned_ids: Vec<u64>,
+    pub despawned_ids: Vec<u64>,
     /// Remaining world UnInit requests; distinct from all fatal receiver IDs.
-    pub(crate) immediate_uninit_ids: Vec<u64>,
-    pub(crate) structure_destroyed: bool,
-    pub(crate) explosion_effects: Vec<ExplosionEffect>,
+    pub immediate_uninit_ids: Vec<u64>,
+    pub structure_destroyed: bool,
+    pub explosion_effects: Vec<ExplosionEffect>,
     /// Already-constructed, identified `VoxelAnimClass` pieces retained only
     /// by callback-disabled damage fixtures. Live Bullet and Techno constructors
     /// register synchronously; delivering these packets never allocates IDs.
-    pub(crate) voxel_debris: Vec<crate::sim::voxel_anim::VoxelDebrisSpawn>,
-    pub(crate) combat_light_requests: Vec<CombatLightRequest>,
+    pub voxel_debris: Vec<crate::sim::voxel_anim::VoxelDebrisSpawn>,
+    pub combat_light_requests: Vec<CombatLightRequest>,
     /// Receipt of synchronous Apply_area_damage bridge callbacks. Gameplay
     /// already ran before the detonation's animation and cluster successor.
-    pub(crate) bridge_state_changed: bool,
+    pub bridge_state_changed: bool,
     #[cfg(any(test, feature = "test-support"))]
-    pub(crate) wall_mutations: Vec<WallMutation>,
+    pub wall_mutations: Vec<WallMutation>,
     #[cfg(any(test, feature = "test-support"))]
-    pub(crate) cell_target_detaches: Vec<combat_aoe::CellTargetDetach>,
+    pub cell_target_detaches: Vec<combat_aoe::CellTargetDetach>,
     /// The receiver fixture's deferred reductions. Production reduces each
     /// admitted cell inline, before the cell's damage.
     #[cfg(any(test, feature = "test-support"))]
-    pub(crate) tiberium_reduction_requests: Vec<TiberiumReductionRequest>,
-    pub(crate) death_sounds: Vec<(
+    pub tiberium_reduction_requests: Vec<TiberiumReductionRequest>,
+    pub death_sounds: Vec<(
         crate::rules::ruleset::SoundName,
         crate::sim::anim_class::AnimWorldCoord,
     )>,
-    pub(crate) smudge_spawn_requests: Vec<SmudgeSpawnRequest>,
-    pub(crate) rad_detonations: Vec<crate::sim::radiation::RadDetonation>,
-    pub(crate) under_attack_events: Vec<UnderAttackEvent>,
+    pub smudge_spawn_requests: Vec<SmudgeSpawnRequest>,
+    pub rad_detonations: Vec<crate::sim::radiation::RadDetonation>,
+    pub under_attack_events: Vec<UnderAttackEvent>,
     /// `Death_Announcement` inputs from this tick's damage kills; the world
     /// applies the human-owner gate and the radar type-7 dedupe.
-    pub(crate) unit_lost_events: Vec<UnitLostEvent>,
+    pub unit_lost_events: Vec<UnitLostEvent>,
     #[cfg(any(test, feature = "test-support"))]
-    pub(crate) receiver_stage_trace: Vec<ReceiverStageTrace>,
+    pub receiver_stage_trace: Vec<ReceiverStageTrace>,
 }
 
 #[cfg(any(test, feature = "test-support"))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum ReceiverStageTrace {
+pub enum ReceiverStageTrace {
     HouseThreat { target_id: u64, delta: i32 },
     PostMortem { target_id: u64 },
     ShouldRetaliate { target_id: u64 },

@@ -9,7 +9,7 @@ use winit::window::UserAttentionType;
 use super::PlatformState;
 
 /// The window's foreground activation and visibility.
-pub(crate) struct WindowFocus {
+pub struct WindowFocus {
     /// Whether this application currently owns the foreground.
     ///
     /// gamemd tracks the same edge-triggered byte from `WM_ACTIVATEAPP` and
@@ -23,7 +23,7 @@ pub(crate) struct WindowFocus {
     /// Recheck X11 input focus while a keyboard grab masks real focus events.
     #[cfg(target_os = "linux")]
     x11_focus_recheck: Option<crate::util::time::Instant>,
-    /// `[gameplay] pause_on_focus_loss`: whether a deactivated window freezes
+    /// `[VERA] PauseOnFocusLoss`: whether a deactivated window freezes
     /// the match the way native does. Off, the match runs on in the background.
     pause_on_focus_loss: bool,
     /// Whether the window has no visible surface — minimised, or occluded on
@@ -38,6 +38,10 @@ pub(crate) struct WindowFocus {
     /// attention since the window was last active, so the regain edge clears
     /// it: X11 keeps its urgency hint until then.
     attention_requested: bool,
+    /// Whether [`PlatformState::bring_to_front`] restored a hidden window
+    /// that still owes its focus request: Windows raises a window only once
+    /// it is restored, so the un-hide edge asks again.
+    front_requested: bool,
 }
 
 impl WindowFocus {
@@ -49,28 +53,29 @@ impl WindowFocus {
             pause_on_focus_loss,
             window_hidden: false,
             attention_requested: false,
+            front_requested: false,
         }
     }
 
     /// Whether this application owns the foreground.
-    pub(crate) fn window_active(&self) -> bool {
+    pub fn window_active(&self) -> bool {
         self.window_active
     }
 
     /// Whether the window has no visible surface.
-    pub(crate) fn window_hidden(&self) -> bool {
+    pub fn window_hidden(&self) -> bool {
         self.window_hidden
     }
 
-    /// `[gameplay] pause_on_focus_loss`.
-    pub(crate) fn pauses_on_focus_loss(&self) -> bool {
+    /// `[VERA] PauseOnFocusLoss`.
+    pub fn pauses_on_focus_loss(&self) -> bool {
         self.pause_on_focus_loss
     }
 
     /// Take one foreground-activation edge: true when it changes the stored
     /// flag. gamemd handles `WM_ACTIVATEAPP` edge-triggered: it compares the
     /// new value against the stored one and does nothing when it is unchanged.
-    pub(crate) fn activation_edge(&mut self, active: bool) -> bool {
+    pub fn activation_edge(&mut self, active: bool) -> bool {
         if self.window_active == active {
             return false;
         }
@@ -79,7 +84,7 @@ impl WindowFocus {
     }
 
     /// Take one visibility edge: true when it changes the stored flag.
-    pub(crate) fn visibility_edge(&mut self, hidden: bool) -> bool {
+    pub fn visibility_edge(&mut self, hidden: bool) -> bool {
         if self.window_hidden == hidden {
             return false;
         }
@@ -87,9 +92,9 @@ impl WindowFocus {
         true
     }
 
-    pub(crate) fn movie_activity(
+    pub fn movie_activity(
         &self,
-        session: Option<crate::app::match_runtime::session::SessionMode>,
+        session: Option<crate::app::session_types::SessionMode>,
     ) -> crate::app::movie_playback::MovieActivity {
         crate::app::movie_playback::MovieActivity::for_window(
             self.window_active,
@@ -102,14 +107,14 @@ impl WindowFocus {
     /// When a focus loss that an X11 keyboard grab may have masked is
     /// checked again ([`PlatformState::defer_x11_focus_loss`]).
     #[cfg(target_os = "linux")]
-    pub(crate) fn x11_focus_recheck(&self) -> Option<crate::util::time::Instant> {
+    pub fn x11_focus_recheck(&self) -> Option<crate::util::time::Instant> {
         self.x11_focus_recheck
     }
 
     /// Whether the deferred focus loss is due: a due one is taken, and the
     /// caller runs the ordinary focus handler for it.
     #[cfg(target_os = "linux")]
-    pub(crate) fn take_due_x11_focus_recheck(&mut self) -> bool {
+    pub fn take_due_x11_focus_recheck(&mut self) -> bool {
         let due = self
             .x11_focus_recheck
             .is_some_and(|deadline| deadline <= crate::util::time::Instant::now());
@@ -127,7 +132,7 @@ impl PlatformState {
     /// player waiting in the background sees that their game needs them.
     /// `until_back` keeps the Dock icon bouncing until the player returns;
     /// otherwise it bounces once. Presentation-only.
-    pub(crate) fn request_attention(&mut self, until_back: bool) {
+    pub fn request_attention(&mut self, until_back: bool) {
         if self.focus.window_active {
             return;
         }
@@ -141,8 +146,36 @@ impl PlatformState {
         self.focus.attention_requested = true;
     }
 
+    /// VERA's own (gamemd never raises its window): a match is about to
+    /// start, so restore a minimised window and bring it to the front with
+    /// input focus. Window systems may refuse to hand over the foreground
+    /// (Wayland, X11 window managers that prevent focus stealing, the
+    /// browser); the attention request ([`Self::request_attention`]) stays
+    /// asked until the player is back. Presentation-only.
+    pub fn bring_to_front(&mut self) {
+        if self.focus.window_active && !self.focus.window_hidden {
+            return;
+        }
+        log::info!("Bringing the game window to the front");
+        self.request_attention(true);
+        if self.focus.window_hidden {
+            self.window.set_minimized(false);
+            self.focus.front_requested = true;
+        }
+        self.window.focus_window();
+    }
+
+    /// The window is visible again: finish a [`Self::bring_to_front`] that
+    /// had to restore it first.
+    pub fn window_shown(&mut self) {
+        if std::mem::take(&mut self.focus.front_requested) && !self.focus.window_active {
+            self.window.focus_window();
+        }
+    }
+
     /// The window is active again: drop a request the window system keeps.
-    pub(crate) fn clear_attention(&mut self) {
+    pub fn clear_attention(&mut self) {
+        self.focus.front_requested = false;
         if std::mem::take(&mut self.focus.attention_requested) {
             self.window.request_user_attention(None);
         }
@@ -155,7 +188,7 @@ impl PlatformState {
     /// the window input focus is checked again 100 ms on. Every edge drops a
     /// recheck still pending.
     #[cfg(target_os = "linux")]
-    pub(crate) fn defer_x11_focus_loss(&mut self, active: bool) -> bool {
+    pub fn defer_x11_focus_loss(&mut self, active: bool) -> bool {
         self.focus.x11_focus_recheck = None;
         if !active && self.focus.window_active && self.window.has_x11_input_focus() {
             self.focus.x11_focus_recheck =

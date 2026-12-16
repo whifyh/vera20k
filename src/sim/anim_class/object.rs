@@ -2,91 +2,17 @@
 //! state, and the owner-relative coordinates and display sort keys derived
 //! from it.
 
+use super::firing_anim::FiringAnimTracking;
 use super::{AnimId, AnimWorldCoord, flaming_guy};
-use crate::rules::house_colors::HouseColorIndex;
 use crate::sim::bounce::BounceState;
 use crate::sim::intern::InternedId;
 use crate::sim::timer::CdTimer;
 use crate::util::native_x87::NativeF64Bits;
 use serde::{Deserialize, Serialize};
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub struct AnimRuntime {
-    pub current_frame: i32,
-    pub frame_step: i32,
-    /// AnimClass +0x184, a signed int: the constructor's delay or a drawn
-    /// `RandomLoopDelay=` pause.
-    pub delay_remaining: i32,
-    pub rate_reload: u16,
-    pub frame_timer: CdTimer,
-    pub loop_remaining: u8,
-    pub first_ai_guard: bool,
-    pub constructor_reverse: bool,
-    /// Native Anim+19B: request expiry on a later AI visit (owner expiry425196).
-    /// UnInit4255B0 preserves this byte. Pending deletion and retained Logic/
-    /// Display membership own retirement independently.
-    pub inactive: bool,
-    /// Anim+19E, pause/resume425260/425270. The absolute frame timer keeps running.
-    #[serde(default)]
-    pub paused: bool,
-    /// Anim+11A: a building's Temporal erase freezes its slot anims
-    /// ([`AnimObject::set_temporal_erase`], [`AnimObject::temporal_pause`]).
-    /// AI stops on it just as on +19E (`0x004244A9`); the frame timer keeps
-    /// running.
-    #[serde(default)]
-    pub temporal_paused: bool,
-}
-
-/// Per-instance `AnimClass::DrawIt` bytes that are independent of the art
-/// type. They remain serialized simulation state because native effects may
-/// set them between frames; presentation only reads this resolved input.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub struct AnimDrawRuntime {
-    /// AnimClass `+0x19d`: unconditional draw suppression.
-    pub hidden: bool,
-    /// AnimClass `+0x199`, the fogged byte. DrawIt skips the anim when it is
-    /// set and the type's `ShouldFogRemove=` (`+0x374`, `0x004282DC`) is too
-    /// (`0x00423014..0x00423026`). Presentation ports that gate with the fog
-    /// query (`instances::overlays`), so nothing sets this field.
-    pub special_hidden: bool,
-    /// AnimClass `+0x178`: ramp/age input used by translucency selection.
-    pub translucency_ramp: u8,
-    /// AnimClass `+0x119`: draw at 50%, or 75% for a `DoubleThick=` type
-    /// (`AnimClass::DrawIt` reads type `+0x368` at `0x0042306B`).
-    pub forced_translucent: bool,
-}
-
-/// Retained Anim instance inputs to Display, independent of vector membership.
-/// Constructor422131 copies type+340 to instance+104; SetOwner424B50 tests
-/// Object+74 to gate only its normal-detach re-registration.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub(crate) struct AnimDisplayState {
-    pub(super) marked_on_map: bool,
-    pub(super) y_sort_adjust: i32,
-}
-
-impl AnimDisplayState {
-    pub(crate) fn y_sort_adjust(&self) -> i32 {
-        self.y_sort_adjust
-    }
-}
-
-/// The producer-selected AnimClass+0xD4 palette conversion. A fixed scheme
-/// serves CellAnim; a deploy animation retains the house selected by
-/// Techno705D70 at creation. Presentation resolves that identity through the
-/// match's existing HouseColorMap, never through the owner's later state.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub enum AnimRemap {
-    ColorScheme(HouseColorIndex),
-    House(InternedId),
-    /// Techno705D70's loaded `+0xDF0` group and house colour, frozen when
-    /// the producer assigns the Convert. The palette name survives the
-    /// source building's destruction and distinguishes simultaneous groups.
-    ExtraBuildingScheme {
-        house: InternedId,
-        palette: InternedId,
-    },
-}
+pub use vera20k_sim_world::sim::anim_class::runtime_state::{
+    AnimDisplayState, AnimDrawRuntime, AnimRemap, AnimRuntime,
+};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AnimObject {
@@ -150,10 +76,35 @@ pub struct AnimObject {
     /// independent drawing and admits451B40, even after the slot is cleared.
     #[serde(default)]
     pub(super) building_anim: bool,
+    /// Phobos `AnimExt::Invoker` (`Ext/Anim/Body.h:28`): the Techno whose
+    /// `SetInvoker` named this anim.
+    #[serde(default)]
+    pub(super) invoker: Option<u64>,
+    /// Phobos `AnimExt::InvokerHouse` (`Ext/Anim/Body.h:29`).
+    #[serde(default)]
+    pub(super) invoker_house: Option<InternedId>,
+    /// Phobos `AnimExt::FromDeathUnit` (`Ext/Anim/Body.h:26`): the anim came
+    /// from `AnimTypeExt::ProcessDestroyAnims` (`Ext/AnimType/Body.cpp:55`).
+    #[serde(default)]
+    pub(super) from_death_unit: bool,
+    /// Phobos `AnimExt::DeathUnitFacing` (`Ext/Anim/Body.h:24`): the destroyed unit's body direction.
+    #[serde(default)]
+    pub(super) death_unit_facing: Option<u8>,
+    /// Phobos `AnimExt::DeathUnitHasTurret` (`Ext/Anim/Body.h:27`).
+    #[serde(default)]
+    pub(super) death_unit_has_turret: bool,
+    /// Phobos `AnimExt::DeathUnitTurretFacing` (`Ext/Anim/Body.h:25`, `DirStruct`, 16-bit raw).
+    #[serde(default)]
+    pub(super) death_unit_turret_facing: Option<u16>,
     /// Derived reverse index of Building+5C8's damage-fire slot, rebuilt on
     /// load. It survives owner expiry until the Anim's own UnInit broadcast.
     #[serde(skip)]
     pub(super) damage_fire_slot: Option<(u64, u8)>,
+    /// Phobos `AnimExt` firing-anim tracking (`Ext/Anim/Body.h:36-40`): set
+    /// by the `0x006FF42B` muzzle-anim hook when the firing weapon's
+    /// `Anim.Update=` resolves on. Absent unless tracked.
+    #[serde(default)]
+    pub(super) firing_anim: Option<FiringAnimTracking>,
     /// Anim+179: constructor421FB0 clears it; normal AI completion424B31
     /// sets it before UnInit. Building451B40 distinguishes a completed
     /// retraction from an animation removed for another reason.
@@ -187,6 +138,17 @@ pub struct AnimObject {
     /// form adds the same constant back on every read.
     #[serde(default)]
     pub(super) owner_terrain: Option<u64>,
+    /// Kratos `AnimStatus`: the anim damage cooldown timer
+    /// (`_damageDelayTimer`) and whether its one-time initial start happened.
+    #[serde(default)]
+    pub(super) kratos_damage_timer: CdTimer,
+    #[serde(default)]
+    pub(super) kratos_damage_timer_started: bool,
+    /// Kratos `AnimStatus::pCreater` and `_createrIsDeadth`.
+    #[serde(default)]
+    pub(super) kratos_creator: Option<u64>,
+    #[serde(default)]
+    pub(super) kratos_creator_dead: bool,
     /// VERA-only: `Some` for a presentation anim
     /// ([`AnimConstructorInput::Presentation`]), holding the layer it draws in
     /// while revealed, where an ordinary anim would hold a Display slot. A
@@ -199,6 +161,10 @@ pub struct AnimObject {
     /// would hold it.
     #[serde(skip)]
     pub(super) presentation_order: u64,
+    /// Set when a presentation animation attaches to an already-dead owner so
+    /// its first local tick still runs the orphan check.
+    #[serde(skip)]
+    pub(super) owner_dead_on_attach: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
@@ -268,6 +234,29 @@ impl AnimObject {
     #[cfg(any(test, feature = "test-support"))]
     pub fn world_coord_mut_for_test(&mut self) -> &mut AnimWorldCoord {
         &mut self.world_coord
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn track_firing_anim_for_test(
+        &mut self,
+        weapon: InternedId,
+        weapon_index: i32,
+        burst_index: i32,
+    ) {
+        self.track_firing_anim(weapon, weapon_index, burst_index);
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn firing_anim_state_for_test(&self) -> Option<(InternedId, i32, i32, u16, [i32; 3])> {
+        self.firing_anim.map(|tracking| {
+            (
+                tracking.weapon,
+                tracking.weapon_index,
+                tracking.burst_index,
+                tracking.last_facing,
+                tracking.last_coords,
+            )
+        })
     }
 
     /// LogicClass membership: RegisterObject sets it (`0x0055BAC6`),
@@ -343,6 +332,18 @@ impl AnimObject {
         self.runtime.temporal_paused = true;
     }
 
+    /// Phobos `AttachedAnimFlag::Temporal` writes only `AnimClass+11A`
+    /// (`UnderTemporal`), unlike a building slot's erase, which also makes the
+    /// anim translucent; clearing it leaves +119 alone.
+    pub(crate) fn pause_attach_effect_anim_for_temporal(&mut self) {
+        self.runtime.temporal_paused = true;
+    }
+
+    /// The AttachEffect leaves temporal: clear +11A without touching +119.
+    pub(crate) fn clear_attach_effect_anim_temporal(&mut self) {
+        self.runtime.temporal_paused = false;
+    }
+
     /// A building writes the anim's current frame: a slot successor keeps
     /// its predecessor's frame, and SiloDamage (`0x00450D81`) shows the
     /// storage tier.
@@ -357,6 +358,32 @@ impl AnimObject {
     pub(crate) fn hold_at_frame(&mut self, frame: i32) {
         self.runtime.current_frame = frame;
         self.runtime.frame_step = 0;
+    }
+
+    /// Phobos `AnimExt::ChangeAnimType(..., resetLoops=false, restart=false)`:
+    /// keep the percentage through the old `End`, install the new type and rate,
+    /// zero `Accum`, and take the new type's direction. The remaining loops are
+    /// kept.
+    pub(crate) fn change_type_preserving_progress(
+        &mut self,
+        type_id: InternedId,
+        effective_end: i32,
+        effective_loop_end: i32,
+        rate_reload: u16,
+        frame_timer: CdTimer,
+        reverse: bool,
+    ) {
+        let old_end = self.effective_end.max(1);
+        let percent = f64::from(self.runtime.current_frame) / f64::from(old_end);
+        self.type_id = type_id;
+        self.effective_end = effective_end;
+        self.effective_loop_end = effective_loop_end;
+        self.runtime.current_frame = (f64::from(effective_end) * percent) as i32;
+        self.runtime.frame_step = if reverse { -1 } else { 1 };
+        self.runtime.constructor_reverse = reverse;
+        self.runtime.rate_reload = rate_reload;
+        self.runtime.frame_timer = frame_timer;
+        self.damage_accumulator = NativeF64Bits::POSITIVE_ZERO;
     }
 
     /// Hold the current loop until the owning effect explicitly destroys it.
@@ -385,6 +412,11 @@ impl AnimObject {
 
     pub const fn world_coord(&self) -> AnimWorldCoord {
         self.world_coord
+    }
+
+    /// Recenter an attached animation onto a replacement object's world coordinate.
+    pub(crate) fn recenter_at(&mut self, coord: AnimWorldCoord) {
+        self.world_coord = coord;
     }
 
     pub const fn draw_flags(&self) -> u32 {
@@ -494,7 +526,7 @@ impl AnimObject {
     /// Minimal unattached object for tests of storage, lifecycle and checksum
     /// consumers. Runtime producers use the animation constructor below.
     #[cfg(any(test, feature = "test-support"))]
-    pub(crate) fn new_unattached_for_test(
+    pub fn new_unattached_for_test(
         stable_id: AnimId,
         native_unique_id: i32,
         type_id: InternedId,
@@ -522,8 +554,15 @@ impl AnimObject {
             owner_entity: None,
             building_slot: None,
             building_anim: false,
+            invoker: None,
+            invoker_house: None,
+            from_death_unit: false,
+            death_unit_facing: None,
+            death_unit_has_turret: false,
+            death_unit_turret_facing: None,
             damage_fire_slot: None,
             completed: false,
+            firing_anim: None,
             start_sound_active: false,
             stop_sound_id: None,
             display: AnimDisplayState::default(),
@@ -532,8 +571,13 @@ impl AnimObject {
             owner_house: None,
             attached_bullet: None,
             owner_terrain: None,
+            kratos_damage_timer: CdTimer::default(),
+            kratos_damage_timer_started: false,
+            kratos_creator: None,
+            kratos_creator_dead: false,
             presentation: None,
             presentation_order: 0,
+            owner_dead_on_attach: false,
         }
     }
 
@@ -544,14 +588,44 @@ impl AnimObject {
     }
 
     /// The owning House (`AnimClass+0x180`).
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     pub fn owner_house(&self) -> Option<InternedId> {
         self.owner_house
     }
 
+    /// Phobos `AnimExt::Invoker` (`Ext/Anim/Body.h:28`).
+    pub fn invoker(&self) -> Option<u64> {
+        self.invoker
+    }
+
+    /// Phobos `AnimExt::InvokerHouse` (`Ext/Anim/Body.h:29`).
+    pub fn invoker_house(&self) -> Option<InternedId> {
+        self.invoker_house
+    }
+
+    /// Phobos `AnimExt::FromDeathUnit`: a destruction-animation receipt.
+    pub fn from_death_unit(&self) -> bool {
+        self.from_death_unit
+    }
+
+    /// Phobos `AnimExt::DeathUnitFacing`: the destroyed unit's body DirType.
+    pub fn death_unit_facing(&self) -> Option<u8> {
+        self.death_unit_facing
+    }
+
+    /// Phobos `AnimExt::DeathUnitHasTurret` (`Ext/Anim/Body.h:27`).
+    pub fn death_unit_has_turret(&self) -> bool {
+        self.death_unit_has_turret
+    }
+
+    /// Phobos `AnimExt::DeathUnitTurretFacing`: the turret's 16-bit direction.
+    pub fn death_unit_turret_facing(&self) -> Option<u16> {
+        self.death_unit_turret_facing
+    }
+
     /// The bullet whose expiry ends this anim (`AnimClass+0x17C`).
     #[cfg(any(test, feature = "test-support"))]
-    pub(crate) fn attached_bullet(&self) -> Option<u64> {
+    pub fn attached_bullet(&self) -> Option<u64> {
         self.attached_bullet
     }
 
@@ -609,6 +683,32 @@ impl AnimObject {
             self.owner_house.hash(hasher);
             self.attached_bullet.hash(hasher);
         }
+        if self.kratos_damage_timer_started
+            || self.kratos_creator.is_some()
+            || self.kratos_creator_dead
+        {
+            b"kratos-anim-damage-state-v1".hash(hasher);
+            self.kratos_damage_timer.hash(hasher);
+            self.kratos_damage_timer_started.hash(hasher);
+            self.kratos_creator.hash(hasher);
+            self.kratos_creator_dead.hash(hasher);
+        }
+        if self.invoker.is_some() || self.invoker_house.is_some() {
+            b"anim-invoker-v1".hash(hasher);
+            self.invoker.hash(hasher);
+            self.invoker_house.hash(hasher);
+        }
+        if self.from_death_unit
+            || self.death_unit_facing.is_some()
+            || self.death_unit_has_turret
+            || self.death_unit_turret_facing.is_some()
+        {
+            b"anim-death-unit-v1".hash(hasher);
+            self.from_death_unit.hash(hasher);
+            self.death_unit_facing.hash(hasher);
+            self.death_unit_has_turret.hash(hasher);
+            self.death_unit_turret_facing.hash(hasher);
+        }
         if let Some(state) = &self.flaming_guy {
             b"anim-flaming-guy-v1".hash(hasher);
             state.hash(hasher);
@@ -616,6 +716,11 @@ impl AnimObject {
         if let Some(terrain) = self.owner_terrain {
             b"anim-owner-terrain-v1".hash(hasher);
             terrain.hash(hasher);
+        }
+        // Untracked anims add no bytes, preserving earlier streams.
+        if let Some(tracking) = &self.firing_anim {
+            b"anim-firing-anim-v1".hash(hasher);
+            tracking.hash(hasher);
         }
     }
 }
@@ -631,9 +736,10 @@ impl std::hash::Hash for AnimObject {
 /// relative to.
 pub(super) fn anim_owner_world_coords(
     owner: &crate::sim::game_entity::GameEntity,
+    on_bridge: bool,
     terrain: Option<&crate::map::resolved_terrain::ResolvedTerrainGrid>,
 ) -> AnimWorldCoord {
-    let centre = crate::sim::movement::ground_pose::object_get_coords(owner, terrain);
+    let centre = crate::sim::movement::ground_pose::object_get_coords(owner, on_bridge, terrain);
     AnimWorldCoord {
         x: centre.x,
         y: centre.y,
@@ -675,10 +781,13 @@ pub(crate) fn anim_world_coords(
     entities: &crate::sim::entity_store::EntityStore,
     terrain: Option<&crate::map::resolved_terrain::ResolvedTerrainGrid>,
 ) -> AnimWorldCoord {
-    let Some(owner) = anim.owner_entity.and_then(|id| entities.get(id)) else {
+    let Some((owner, owner_status)) = anim
+        .owner_entity
+        .and_then(|id| entities.get_with_status(id))
+    else {
         return anim.world_coord;
     };
-    let owner = anim_owner_world_coords(owner, terrain);
+    let owner = anim_owner_world_coords(owner, owner_status.on_bridge(), terrain);
     AnimWorldCoord {
         x: anim.world_coord.x.wrapping_add(owner.x),
         y: anim.world_coord.y.wrapping_add(owner.y),

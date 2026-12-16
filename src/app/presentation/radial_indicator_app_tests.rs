@@ -1,5 +1,4 @@
 use super::*;
-#[cfg(feature = "phobos")]
 use crate::rules::ini_parser::IniFile;
 use crate::sim::command::Command;
 use crate::sim::world::{FrameEffects, TickLane};
@@ -674,6 +673,7 @@ fn placing_a_pillbox_rings_the_cursor_and_its_nearest_pillboxes() {
     for (draw, id) in draws[1..].iter().zip([west, east]) {
         let position = crate::sim::movement::ground_pose::object_get_coords(
             sim.entities().get(id).unwrap(),
+            sim.entities().on_bridge(id),
             sim.resolved_terrain(),
         );
         assert_eq!(
@@ -777,7 +777,54 @@ fn ordinary_temporal_warp_suppresses_gap_query_and_release_restores_it() {
     assert_eq!(query(&sim, rules, &[gap], 0).len(), 1);
 }
 
-#[cfg(feature = "phobos")]
+/// Phobos `BuildingClass_DrawRadialIndicator_Visibility` (hook 0x00456776):
+/// the owner's own ring always draws; another house's ring is visible only
+/// when the configured `AffectedHouse` bucket contains its relation.
+#[test]
+fn phobos_radial_indicator_visibility_filters_ally_and_enemy_rings() {
+    let Some(retail) = crate::rules::retail_ini_fixture::retail_battle_rules_for_map("XMP03T4.MAP")
+    else {
+        return;
+    };
+    let mut rules = retail.rules.clone();
+    rules.set_phobos_for_test(true);
+    let mut sim = state(&rules);
+    let british = sim
+        .spawn_object("NAPSIS", "British", 16, 16, 64, &rules)
+        .unwrap();
+    let british_house = sim.intern("British");
+    sim.houses_mut_for_test()
+        .get_mut(&british_house)
+        .unwrap()
+        .set_is_human_for_test(true);
+    let own = sim
+        .spawn_object("NAPSIS", "Americans", 24, 16, 64, &rules)
+        .unwrap();
+
+    // Default Allies: another human player's non-allied British sensor draws
+    // nothing in the American player's view.
+    assert!(query(&sim, &rules, &[british], 0).is_empty());
+
+    rules.general.radial_indicator_visibility = AffectedHouse::ENEMIES;
+    assert!(!query(&sim, &rules, &[british], 0).is_empty());
+
+    rules.general.radial_indicator_visibility = AffectedHouse::ALLIES;
+    sim.house_alliances_mut_for_test().insert(
+        "AMERICANS".to_owned(),
+        std::collections::BTreeSet::from(["BRITISH".to_owned()]),
+    );
+    assert!(!query(&sim, &rules, &[british], 0).is_empty());
+
+    // The owner's ring is unconditional, even with an empty bucket.
+    rules.general.radial_indicator_visibility = AffectedHouse::NONE;
+    assert!(!query(&sim, &rules, &[own], 0).is_empty());
+
+    // Stock `0x00456776` calls `HouseClass::IsHumanPlayer`, not the current
+    // player: another human house's ring still draws with Phobos off.
+    rules.set_phobos_for_test(false);
+    assert!(!query(&sim, &rules, &[british], 0).is_empty());
+}
+
 fn enhancer_rules(range: &str, amount: &str, global: bool) -> RuleSet {
     RuleSet::from_ini(&IniFile::from_str(&format!(
         "[BuildingTypes]\n0=ENH\n1=GAPOWR\n2=RADAR\n\
@@ -793,7 +840,6 @@ fn enhancer_rules(range: &str, amount: &str, global: bool) -> RuleSet {
 /// Insert a finished Structure fixture with the simulation's own interned
 /// type and owner handles; unlimbo admission is not what these display tests
 /// measure.
-#[cfg(feature = "phobos")]
 fn insert_enhancer(
     sim: &mut Simulation,
     type_id: &str,
@@ -811,14 +857,16 @@ fn insert_enhancer(
     );
     entity.set_type_ref_for_test(sim.intern(type_id));
     entity.set_owner_for_test(sim.intern(owner));
-    entity.lifecycle.set_in_limbo_for_test(false);
-    entity.lifecycle.set_object_alive_for_test(true);
     entity.set_building_online_for_test(online);
     sim.entities_mut_for_test().insert(entity);
+    let status = sim.entities_mut_for_test().status_mut_for_test(1).unwrap();
+    status.lifecycle_mut_for_test().set_in_limbo_for_test(false);
+    status
+        .lifecycle_mut_for_test()
+        .set_object_alive_for_test(true);
     1
 }
 
-#[cfg(feature = "phobos")]
 fn placement_query(
     sim: &Simulation,
     rules: &RuleSet,
@@ -852,7 +900,6 @@ fn placement_query(
     .draws
 }
 
-#[cfg(feature = "phobos")]
 #[test]
 fn placement_draws_an_active_enhancers_range_at_the_enhancer_cell() {
     let rules = enhancer_rules("4", "10", true);

@@ -23,78 +23,13 @@ pub(crate) use air_support::BattlefieldAirSupport;
 mod debuffs;
 pub use debuffs::ProtectionDebuffs;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub enum BattlefieldAssistAction {
-    SetForce(bool),
-    SetBorrow(bool),
-    ToggleUnit {
-        id: u64,
-        returning: bool,
-    },
-    ToggleBuilding {
-        id: u64,
-        returning: bool,
-    },
-    ReturnAll,
-    SetProtectionEnabled(bool),
-    // Kept for old command logs.
-    SetProtectionResponse(ProtectionResponse),
-    SetUnlimitedSupers(bool),
-    // Opcode 10 remains the direct drop used by existing replays.
-    AirDrop {
-        unit: u32,
-        cell: (u16, u16),
-    },
-    TransportDrop {
-        unit: u32,
-        cell: (u16, u16),
-    },
-    SetMigStrikes(bool),
-    SetMigTarget {
-        id: u64,
-        marked: bool,
-    },
-    /// The recipient is a native House array index, independent of the sender.
-    AirDropFor {
-        unit: u32,
-        cell: (u16, u16),
-        recipient: u32,
-    },
-    SetProtectionEffect {
-        effect: ProtectionEffect,
-        enabled: bool,
-    },
-    SetStrikeAircraft(Option<u32>),
-}
-
-#[derive(
-    Debug, Clone, Copy, Default, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize,
-)]
-pub enum ProtectionResponse {
-    #[default]
-    Stop,
-    Berserk,
-    Retreat,
-}
-
+pub use crate::sim::command::{BattlefieldAssistAction, ProtectionEffect, ProtectionResponse};
 #[derive(
     Debug, Clone, Copy, Default, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize,
 )]
 pub(crate) struct LegacyPlayerProtection {
     enabled: bool,
     response: ProtectionResponse,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-#[repr(u8)]
-pub enum ProtectionEffect {
-    Berserk,
-    Retreat,
-    Neutralize,
-    // Bit 3 remains reserved for the legacy Stop command.
-    Poison = 4,
-    Weaken = 5,
-    SuperweaponImmunity = 6,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
@@ -327,14 +262,15 @@ impl Simulation {
                     .get(&status.neutral)
                     .is_some_and(|house| house.multiplay_passive())
                 && self.substrate.entities.get(id).is_some_and(|entity| {
-                    entity.owner() == status.neutral && live_assist_subject(entity)
+                    entity.owner() == status.neutral
+                        && live_assist_subject(&self.substrate.entities, entity)
                 })
         });
         protection.berserk_retreats.retain(|&id| {
-            self.substrate
-                .entities
-                .get(id)
-                .is_some_and(|entity| live_assist_subject(entity) && entity.berserk.is_active())
+            self.substrate.entities.get(id).is_some_and(|entity| {
+                live_assist_subject(&self.substrate.entities, entity)
+                    && entity.berserk().is_active()
+            })
         });
         self.session.battlefield_assist.protection = protection;
     }
@@ -365,9 +301,20 @@ impl Simulation {
         {
             return;
         }
-        let target = actor.attack_target.target();
+        let target = self.substrate.entities.attack_target_of(actor.stable_id());
         let destination = actor.navigation.nav_com().map(Into::into);
-        for mission in [actor.mission.current(), actor.mission.queued()] {
+        for mission in [
+            self.substrate
+                .entities
+                .mission(actor.stable_id())
+                .unwrap()
+                .current(),
+            self.substrate
+                .entities
+                .mission(actor.stable_id())
+                .unwrap()
+                .queued(),
+        ] {
             if let Some(mission) = mission.known()
                 && self.protect_against_order(
                     attacker,
@@ -461,7 +408,7 @@ impl Simulation {
             entity.category() == EntityCategory::Structure && entity.owner() == house
         }) || !self.substrate.entities.get(attacker).is_some_and(|actor| {
             actor.category() == EntityCategory::Infantry
-                && !actor.in_limbo()
+                && !self.substrate.entities.in_limbo(actor.stable_id())
                 && (mission == MissionType::Sabotage
                     || !self
                         .house_alliances
@@ -531,7 +478,9 @@ impl Simulation {
             return false;
         };
         if !self.substrate.entities.get(target).is_some_and(|entity| {
-            entity.owner() == house && live_assist_subject(entity) && !entity.in_limbo()
+            entity.owner() == house
+                && live_assist_subject(&self.substrate.entities, entity)
+                && !self.substrate.entities.in_limbo(entity.stable_id())
         }) || attacker == target
         {
             return false;
@@ -540,18 +489,16 @@ impl Simulation {
             .substrate
             .entities
             .get(attacker)
-            .filter(|entity| live_assist_subject(entity))
+            .filter(|entity| live_assist_subject(&self.substrate.entities, entity))
         else {
             return false;
         };
         let transport = shooter.passenger_role().open_transport_id();
         let actor = transport.unwrap_or(attacker);
-        let Some(executor) = self
-            .substrate
-            .entities
-            .get(actor)
-            .filter(|entity| live_assist_subject(entity) && !entity.in_limbo())
-        else {
+        let Some(executor) = self.substrate.entities.get(actor).filter(|entity| {
+            live_assist_subject(&self.substrate.entities, entity)
+                && !self.substrate.entities.in_limbo(entity.stable_id())
+        }) else {
             return false;
         };
         let riders = executor
@@ -580,9 +527,9 @@ impl Simulation {
                 && let Some(actor) = self
                     .substrate
                     .entities
-                    .get_mut_if(actor, |actor| !actor.berserk.is_active())
+                    .get_mut_if(actor, |actor| !actor.berserk().is_active())
             {
-                actor.berserk.start(PROTECTION_EFFECT_FRAMES as i32);
+                actor.berserk_mut().start(PROTECTION_EFFECT_FRAMES as i32);
             }
             self.apply_protection_debuffs(actor, response, rules, effects);
             if attacker != actor {
@@ -610,7 +557,7 @@ impl Simulation {
                 .entities
                 .get(rider)
                 .filter(|entity| entity.passenger_role().open_transport_id() == Some(actor))
-                .and_then(|entity| entity.attack_target.target())
+                .and_then(|entity| self.substrate.entities.attack_target_of(entity.stable_id()))
                 .and_then(TargetKind::object_id)
                 .filter(|&victim| self.substrate.entities.owner_of(victim) == Some(house))
             {
@@ -664,12 +611,10 @@ impl Simulation {
         rules: &RuleSet,
         effects: &mut FrameEffects<'_>,
     ) {
-        if self
-            .substrate
-            .entities
-            .get(attacker)
-            .is_some_and(|actor| actor.attack_target.target() == Some(TargetKind::Entity(target)))
-        {
+        if self.substrate.entities.get(attacker).is_some_and(|actor| {
+            self.substrate.entities.attack_target_of(actor.stable_id())
+                == Some(TargetKind::Entity(target))
+        }) {
             let _ = self.assign_target_represented(attacker, None, rules, effects);
         }
     }
@@ -681,12 +626,12 @@ impl Simulation {
         rules: &RuleSet,
         effects: &mut FrameEffects<'_>,
     ) {
-        crate::sim::team_script_vm::leave_team(
+        crate::sim::teams::leave_team(
             self.object_placement_scope_depth(),
             &mut self.substrate.entities,
             &mut self.substrate.call_follow_ups,
             &self.session,
-            &mut self.team_script_vm,
+            &mut *self.team_script_vm,
             &self.houses,
             &mut self.trigger_runtime,
             attacker,
@@ -705,7 +650,7 @@ impl Simulation {
         let Some(actor) = self.substrate.entities.get(attacker) else {
             return;
         };
-        let already_berserk = actor.berserk.is_active();
+        let already_berserk = actor.berserk().is_active();
         if !already_berserk {
             // The Psychedelic receiver also leaves the team before setting its
             // timer, then clears its target and queues Hunt.
@@ -715,7 +660,7 @@ impl Simulation {
             let Some(actor) = self.substrate.entities.get_mut(attacker) else {
                 return;
             };
-            actor.berserk.start(PROTECTION_EFFECT_FRAMES as i32);
+            actor.berserk_mut().start(PROTECTION_EFFECT_FRAMES as i32);
         }
         let _ = self.assign_target_represented(attacker, None, rules, effects);
         if retreating {
@@ -765,12 +710,23 @@ impl Simulation {
         let Some(actor) = self.substrate.entities.get(id) else {
             return false;
         };
-        if !actor.berserk.is_active() || actor.berserk.timer() > 1 {
+        if !actor.berserk().is_active() || actor.berserk().timer() > 1 {
             return false;
         }
         let still_moving = actor.navigation.nav_com().is_some()
-            && [actor.mission.current(), actor.mission.queued()]
-                .contains(&MissionId::from_known(MissionType::Move));
+            && [
+                self.substrate
+                    .entities
+                    .mission(actor.stable_id())
+                    .unwrap()
+                    .current(),
+                self.substrate
+                    .entities
+                    .mission(actor.stable_id())
+                    .unwrap()
+                    .queued(),
+            ]
+            .contains(&MissionId::from_known(MissionType::Move));
         self.session
             .battlefield_assist
             .protection
@@ -867,7 +823,8 @@ impl Simulation {
                     .get(&status.original)
                     .is_some_and(|house| !house.is_defeated())
                 && self.substrate.entities.get(attacker).is_some_and(|actor| {
-                    actor.owner() == status.neutral && live_assist_subject(actor)
+                    actor.owner() == status.neutral
+                        && live_assist_subject(&self.substrate.entities, actor)
                 })
             {
                 self.change_owner_impl(
@@ -908,7 +865,12 @@ impl Simulation {
             None
         } else {
             self.map.zone_grid.as_ref().and_then(|zones| {
-                zones.get_zone_id_native(terrain, from, object.movement_zone, actor.on_bridge())
+                zones.get_zone_id_native(
+                    terrain,
+                    from,
+                    object.movement_zone,
+                    self.substrate.entities.on_bridge(actor.stable_id()),
+                )
             })
         };
         let mut buildings: Vec<_> = house
@@ -918,8 +880,8 @@ impl Simulation {
             .filter_map(|&id| self.substrate.entities.get(id))
             .filter(|building| {
                 building.owner() == actor.owner()
-                    && live_assist_subject(building)
-                    && !building.in_limbo()
+                    && live_assist_subject(&self.substrate.entities, building)
+                    && !self.substrate.entities.in_limbo(building.stable_id())
             })
             .map(|building| (building.position.rx(), building.position.ry()))
             .collect();
@@ -931,7 +893,7 @@ impl Simulation {
                     speed_type: object.speed_type,
                     required_zone_id,
                     movement_zone: object.movement_zone,
-                    bridge_aware_zone: actor.on_bridge(),
+                    bridge_aware_zone: self.substrate.entities.on_bridge(actor.stable_id()),
                 },
                 NearbyFootprint::SINGLE,
             );
@@ -1041,8 +1003,8 @@ impl Simulation {
             .filter_map(|id| {
                 let entity = self.substrate.entities.get(id)?;
                 if (entity.category() == EntityCategory::Structure) != buildings
-                    || !live_assist_subject(entity)
-                    || entity.in_limbo()
+                    || !live_assist_subject(&self.substrate.entities, entity)
+                    || self.substrate.entities.in_limbo(entity.stable_id())
                     || !loan_preserves_mind_control(entity)
                 {
                     return None;
@@ -1156,8 +1118,8 @@ impl Simulation {
                     return false;
                 }
                 let Some(entity) = self.substrate.entities.get(id).filter(|entity| {
-                    live_assist_subject(entity)
-                        && !entity.in_limbo()
+                    live_assist_subject(&self.substrate.entities, entity)
+                        && !self.substrate.entities.in_limbo(entity.stable_id())
                         && (entity.category() == EntityCategory::Structure)
                             == matches!(action, BattlefieldAssistAction::ToggleBuilding { .. })
                 }) else {
@@ -1232,12 +1194,9 @@ impl Simulation {
         else {
             return false;
         };
-        if !self
-            .substrate
-            .entities
-            .get(id)
-            .is_some_and(|entity| entity.owner() == borrower && live_assist_subject(entity))
-        {
+        if !self.substrate.entities.get(id).is_some_and(|entity| {
+            entity.owner() == borrower && live_assist_subject(&self.substrate.entities, entity)
+        }) {
             self.session.battlefield_assist.forget_loan(borrower, id);
             return true;
         }
@@ -1282,7 +1241,7 @@ impl Simulation {
                 }
                 AssistTransfer::Return { borrower } => {
                     entity.owner() == borrower
-                        && live_assist_subject(entity)
+                        && live_assist_subject(&self.substrate.entities, entity)
                         && self
                             .session
                             .battlefield_assist
@@ -1292,11 +1251,12 @@ impl Simulation {
                             == Some(&new_owner)
                 }
                 AssistTransfer::Neutralize { attacker, .. } => {
-                    entity.stable_id() == attacker && live_assist_subject(entity)
+                    entity.stable_id() == attacker
+                        && live_assist_subject(&self.substrate.entities, entity)
                 }
                 AssistTransfer::RestoreNeutralized { attacker } => {
                     entity.stable_id() == attacker
-                        && live_assist_subject(entity)
+                        && live_assist_subject(&self.substrate.entities, entity)
                         && self
                             .session
                             .battlefield_assist
@@ -1338,7 +1298,7 @@ impl Simulation {
                 .substrate
                 .entities
                 .get(id)
-                .is_some_and(live_assist_subject)
+                .is_some_and(|e| live_assist_subject(&self.substrate.entities, e))
         {
             self.session
                 .battlefield_assist
@@ -1387,7 +1347,10 @@ impl Simulation {
                 .substrate
                 .entities
                 .get(destination)
-                .is_some_and(|entity| entity.owner() == borrower && live_assist_subject(entity))
+                .is_some_and(|entity| {
+                    entity.owner() == borrower
+                        && live_assist_subject(&self.substrate.entities, entity)
+                })
             && let Some(loans) = self.session.battlefield_assist.loans.get_mut(&borrower)
             && let Some(original) = loans.remove(&source)
         {
@@ -1420,7 +1383,8 @@ impl Simulation {
                     && self.houses.contains_key(original)
                     && self.interner.try_resolve(*original).is_some()
                     && self.substrate.entities.get(id).is_some_and(|entity| {
-                        entity.owner() == *borrower && live_assist_subject(entity)
+                        entity.owner() == *borrower
+                            && live_assist_subject(&self.substrate.entities, entity)
                     })
             });
             !loans.is_empty()
@@ -1434,7 +1398,7 @@ impl Simulation {
             .entities
             .values()
             .filter_map(|entity| {
-                let target = entity.attack_target;
+                let target = self.substrate.entities.attack_target(entity.stable_id())?;
                 if target.is_force_order() {
                     Some((entity.stable_id(), target.target()?.object_id()?))
                 } else {
@@ -1449,8 +1413,8 @@ impl Simulation {
             return;
         }
         for (actor, target) in targets {
-            if let Some(entity) = self.substrate.entities.get_mut(actor) {
-                entity.attack_target.mark_force_order(target);
+            if let Some((_, held)) = self.substrate.entities.get_mut_with_attack_target(actor) {
+                held.mark_force_order(target);
             }
         }
     }
@@ -1652,13 +1616,17 @@ impl Simulation {
         effects: &mut FrameEffects<'_>,
     ) -> Option<crate::sim::components::DriveCoord> {
         use crate::sim::components::DriveCoord;
-        let entity = self
-            .substrate
+        if !self.substrate.entities.in_limbo(id) {
+            return None;
+        }
+        self.substrate
             .entities
-            .get_mut(id)
-            .filter(|entity| entity.in_limbo())?;
+            .status_mut(id)?
+            .on_bridge_mut()
+            .store(false);
+        let entity = self.substrate.entities.get_mut(id)?;
         // The retail parachute call can leave this bit set on a refused drop.
-        entity.on_bridge.store(false);
+
         if let Some(locomotor) = entity.locomotor.as_mut() {
             locomotor.store_ground_layer(false);
         }
@@ -1699,11 +1667,14 @@ impl Simulation {
     }
 }
 
-fn live_assist_subject(entity: &GameEntity) -> bool {
-    entity.is_object_alive()
-        && entity.is_alive()
+fn live_assist_subject(
+    entities: &crate::sim::entity_store::EntityStore,
+    entity: &GameEntity,
+) -> bool {
+    entities.is_object_alive(entity.stable_id())
+        && entities.is_alive(entity.stable_id())
         && !entity.crash.is_crashing()
-        && !entity.sinking.is_active()
+        && !entity.sinking().is_active()
 }
 
 /// FreeUnit (0x00471FF0) still follows the live controller node after
@@ -1718,6 +1689,110 @@ fn loan_preserves_mind_control(entity: &GameEntity) -> bool {
             .is_some_and(|manager| manager.has_any())
 }
 
+use crate::util::save_codec;
+const BATTLEFIELD_ASSIST_TRAILER: &[u8] = b"VERA20K Battlefield Assist\x01";
+const LEGACY_BATTLEFIELD_PROTECTION_TRAILER: &[u8] = b"VERA20K Player Protection\x01";
+const BATTLEFIELD_PROTECTION_TRAILER: &[u8] = b"VERA20K Player Protection\x02";
+const BATTLEFIELD_UNLIMITED_SUPERS_TRAILER: &[u8] = b"VERA20K Unlimited Supers\x01";
+const BATTLEFIELD_AIR_SUPPORT_TRAILER: &[u8] = b"VERA20K Battlefield Air Support\x01";
+const BATTLEFIELD_STRIKE_AIRCRAFT_TRAILER: &[u8] = b"VERA20K Battlefield Strike Aircraft\x01";
+const BATTLEFIELD_ASSIST_ATTACK_TRAILER: &[u8] = b"VERA20K Battlefield Assist Attack\x01";
+const LEGACY_BATTLEFIELD_DEBUFFS_TRAILER: &[u8] = b"VERA20K Battlefield Debuffs\x01";
+const BATTLEFIELD_DEBUFFS_TRAILER: &[u8] = b"VERA20K Battlefield Debuffs\x02";
+const SUPERWEAPON_IMMUNITY_TRAILER: &[u8] = b"VERA20K Superweapon Immunity\x01";
+
+impl Simulation {
+    pub fn append_battlefield_snapshot(
+        &self,
+        bytes: &mut Vec<u8>,
+    ) -> Result<(), save_codec::Error> {
+        let sim = self;
+        if let Some(assist) = sim.battlefield_assist_state_for_save() {
+            bytes.extend_from_slice(BATTLEFIELD_ASSIST_TRAILER);
+            bytes.extend(save_codec::serialize(assist)?);
+        }
+        if let Some(protection) = sim.battlefield_protection_for_save() {
+            bytes.extend_from_slice(BATTLEFIELD_PROTECTION_TRAILER);
+            bytes.extend(save_codec::serialize(protection)?);
+        }
+        if let Some(house) = sim.battlefield_unlimited_supers_for_save() {
+            bytes.extend_from_slice(BATTLEFIELD_UNLIMITED_SUPERS_TRAILER);
+            bytes.extend(save_codec::serialize(&house)?);
+        }
+        if let Some(air_support) = sim.battlefield_air_support_for_save() {
+            bytes.extend_from_slice(BATTLEFIELD_AIR_SUPPORT_TRAILER);
+            bytes.extend(save_codec::serialize(air_support)?);
+        }
+        if let Some(aircraft) = sim.battlefield_strike_aircraft() {
+            bytes.extend_from_slice(BATTLEFIELD_STRIKE_AIRCRAFT_TRAILER);
+            bytes.extend(save_codec::serialize(&aircraft)?);
+        }
+        let attacks = sim.battlefield_assist_attack_targets();
+        if !attacks.is_empty() {
+            bytes.extend_from_slice(BATTLEFIELD_ASSIST_ATTACK_TRAILER);
+            bytes.extend(save_codec::serialize(&attacks)?);
+        }
+        if let Some(debuffs) = sim.battlefield_debuffs_for_save() {
+            bytes.extend_from_slice(BATTLEFIELD_DEBUFFS_TRAILER);
+            bytes.extend(save_codec::serialize(debuffs)?);
+        }
+        if let Some(immunity) = sim.battlefield_superweapon_immunity_for_save() {
+            bytes.extend_from_slice(SUPERWEAPON_IMMUNITY_TRAILER);
+            bytes.extend(save_codec::serialize(&immunity)?);
+        }
+        Ok(())
+    }
+    pub fn load_battlefield_snapshot(
+        &mut self,
+        mut trailing: &[u8],
+    ) -> Result<(), save_codec::Error> {
+        if let Some(data) = trailing.strip_prefix(BATTLEFIELD_ASSIST_TRAILER) {
+            let (assist, remainder) = save_codec::deserialize_with_remainder(data)?;
+            self.restore_battlefield_assist(assist);
+            trailing = remainder;
+        }
+        if let Some(data) = trailing.strip_prefix(LEGACY_BATTLEFIELD_PROTECTION_TRAILER) {
+            let (protection, remainder) = save_codec::deserialize_with_remainder(data)?;
+            self.restore_legacy_battlefield_protection(protection);
+            trailing = remainder;
+        } else if let Some(data) = trailing.strip_prefix(BATTLEFIELD_PROTECTION_TRAILER) {
+            let (protection, remainder) = save_codec::deserialize_with_remainder(data)?;
+            self.restore_battlefield_protection(protection);
+            trailing = remainder;
+        }
+        if let Some(data) = trailing.strip_prefix(BATTLEFIELD_UNLIMITED_SUPERS_TRAILER) {
+            let (house, remainder) = save_codec::deserialize_with_remainder(data)?;
+            self.restore_battlefield_unlimited_supers(house);
+            trailing = remainder;
+        }
+        if let Some(data) = trailing.strip_prefix(BATTLEFIELD_AIR_SUPPORT_TRAILER) {
+            let (air_support, remainder) = save_codec::deserialize_with_remainder(data)?;
+            self.restore_battlefield_air_support(air_support);
+            trailing = remainder;
+        }
+        if let Some(data) = trailing.strip_prefix(BATTLEFIELD_STRIKE_AIRCRAFT_TRAILER) {
+            let (aircraft, remainder) = save_codec::deserialize_with_remainder(data)?;
+            self.restore_battlefield_strike_aircraft(aircraft);
+            trailing = remainder;
+        }
+        if let Some(data) = trailing.strip_prefix(BATTLEFIELD_ASSIST_ATTACK_TRAILER) {
+            let (attacks, remainder) = save_codec::deserialize_with_remainder(data)?;
+            self.restore_battlefield_assist_attack_targets(attacks);
+            trailing = remainder;
+        }
+        if let Some(data) = trailing.strip_prefix(BATTLEFIELD_DEBUFFS_TRAILER) {
+            let (debuffs, remainder) = save_codec::deserialize_with_remainder(data)?;
+            self.restore_battlefield_debuffs(debuffs);
+            trailing = remainder;
+        } else if let Some(data) = trailing.strip_prefix(LEGACY_BATTLEFIELD_DEBUFFS_TRAILER) {
+            self.restore_legacy_battlefield_debuffs(data)?;
+        }
+        if let Some(data) = trailing.strip_prefix(SUPERWEAPON_IMMUNITY_TRAILER) {
+            self.restore_battlefield_superweapon_immunity(save_codec::deserialize(data)?);
+        }
+        Ok(())
+    }
+}
 #[cfg(all(test, tests_sim_world_a_b))]
 mod tests {
     use super::*;
@@ -1959,7 +2034,7 @@ mod tests {
         ))
         .unwrap();
         crate::sim::arena_fixture::flat_ground(&mut sim, &rules);
-        *sim.map.overlay_grid = Some(crate::sim::overlay_grid::OverlayGrid::new(32, 32));
+        sim.map.overlay_grid = Some(crate::sim::overlay_grid::OverlayGrid::new(32, 32));
         sim.set_playfield_bounds_for_test(Some(
             crate::map::playfield::PlayfieldBounds::from_raw_local_size(16, 16, [2, 2, 12, 12]),
         ));
@@ -2010,11 +2085,7 @@ mod tests {
             .to_vec();
         assert_eq!(riders.len(), 5);
         assert_ne!((plane.position.rx(), plane.position.ry()), cell);
-        assert!(
-            riders
-                .iter()
-                .all(|&id| sim.entities().get(id).unwrap().in_limbo())
-        );
+        assert!(riders.iter().all(|&id| sim.entities().in_limbo(id)));
         for _ in 0..8 {
             crate::sim::superweapon::chronosphere_tests::step(&mut sim, &rules);
         }
@@ -2026,11 +2097,7 @@ mod tests {
                 .nav_com()
                 .is_some()
         );
-        assert!(
-            riders
-                .iter()
-                .all(|&id| sim.entities().get(id).unwrap().in_limbo())
-        );
+        assert!(riders.iter().all(|&id| sim.entities().in_limbo(id)));
         let mut sim = restore_battlefield_air_support_scene(&sim, &rules);
         assert!(sim.is_battlefield_drop_plane(plane_id));
         for _ in 0..800 {
@@ -2038,7 +2105,7 @@ mod tests {
             if riders.iter().any(|&id| {
                 sim.entities()
                     .get(id)
-                    .is_some_and(|entity| !entity.in_limbo())
+                    .is_some_and(|entity| !sim.substrate.entities.in_limbo(entity.stable_id()))
             }) {
                 break;
             }
@@ -2048,7 +2115,10 @@ mod tests {
             .map(|&id| {
                 let passenger = sim.entities().get(id).unwrap();
                 assert_eq!(passenger.owner(), local);
-                assert!(!passenger.in_limbo() && passenger.is_falling_down());
+                assert!(
+                    !sim.substrate.entities.in_limbo(passenger.stable_id())
+                        && passenger.is_falling_down()
+                );
                 (passenger.position.rx(), passenger.position.ry())
             })
             .collect();
@@ -2085,10 +2155,17 @@ mod tests {
             .map(|entity| {
                 assert_eq!(entity.owner(), local);
                 assert_eq!(
-                    entity.attack_target.target(),
+                    sim.substrate.entities.attack_target_of(entity.stable_id()),
                     Some(TargetKind::Entity(target))
                 );
-                assert_eq!(entity.mission.current().known(), Some(MissionType::Attack));
+                assert_eq!(
+                    sim.entities()
+                        .mission(entity.stable_id())
+                        .unwrap()
+                        .current()
+                        .known(),
+                    Some(MissionType::Attack)
+                );
                 entity.stable_id()
             })
             .collect();
@@ -2104,8 +2181,21 @@ mod tests {
         assert!(!sim.battlefield_strike_is_target(target));
         for id in planes {
             let plane = sim.entities().get(id).unwrap();
-            assert_eq!(plane.attack_target.target(), None);
-            assert_eq!(plane.mission.current().known(), Some(MissionType::Retreat));
+            assert_eq!(
+                sim.entities()
+                    .attack_target(plane.stable_id())
+                    .unwrap()
+                    .target(),
+                None
+            );
+            assert_eq!(
+                sim.entities()
+                    .mission(plane.stable_id())
+                    .unwrap()
+                    .current()
+                    .known(),
+                Some(MissionType::Retreat)
+            );
         }
     }
 
@@ -2147,7 +2237,7 @@ mod tests {
         assert!(
             sim.entities()
                 .get(target)
-                .is_none_or(|entity| !live_assist_subject(entity))
+                .is_none_or(|entity| !live_assist_subject(&sim.substrate.entities, entity))
         );
     }
 
@@ -2190,7 +2280,7 @@ mod tests {
         assert!(sim.battlefield_strike_is_target(target));
         for id in migs {
             assert_eq!(
-                sim.entities().get(id).unwrap().mission.current().known(),
+                sim.entities().mission(id).unwrap().current().known(),
                 Some(MissionType::Retreat)
             );
         }
@@ -2206,14 +2296,24 @@ mod tests {
                 .values()
                 .filter(|entity| sim.interner.resolve(entity.type_ref()) == "ORCA")
             {
-                harrier_seen |= plane.attack_target.target() == Some(TargetKind::Entity(target));
-                harrier_retreating |= plane.mission.current().known() == Some(MissionType::Retreat);
+                harrier_seen |= sim
+                    .entities()
+                    .attack_target(plane.stable_id())
+                    .unwrap()
+                    .target()
+                    == Some(TargetKind::Entity(target));
+                harrier_retreating |= sim
+                    .entities()
+                    .mission(plane.stable_id())
+                    .unwrap()
+                    .current()
+                    .known()
+                    == Some(MissionType::Retreat);
             }
             if harrier_retreating
-                && sim
-                    .entities()
-                    .get(target)
-                    .is_none_or(|entity| entity.health.current() < 200)
+                && sim.entities().get(target).is_none_or(|entity| {
+                    sim.entities().health(entity.stable_id()).unwrap().current() < 200
+                })
             {
                 break;
             }
@@ -2223,11 +2323,9 @@ mod tests {
             harrier_retreating,
             "the borrowed Harrier leaves without an airfield"
         );
-        assert!(
-            sim.entities()
-                .get(target)
-                .is_none_or(|entity| entity.health.current() < 200)
-        );
+        assert!(sim.entities().get(target).is_none_or(|entity| {
+            sim.entities().health(entity.stable_id()).unwrap().current() < 200
+        }));
     }
 
     #[test]
@@ -2269,7 +2367,12 @@ mod tests {
             sim.tick_battlefield_strikes(&rules, &mut FrameEffects::default());
             assert!(sim.entities().values().any(|plane| {
                 sim.interner.resolve(plane.type_ref()) == "BPLN"
-                    && plane.attack_target.target() == Some(TargetKind::Entity(target))
+                    && sim
+                        .entities()
+                        .attack_target(plane.stable_id())
+                        .unwrap()
+                        .target()
+                        == Some(TargetKind::Entity(target))
             }));
             assert!(apply(&mut sim, &rules, SetStrikeAircraft(Some(osprey))));
             assert!(sim.battlefield_strike_is_target(target));
@@ -2280,13 +2383,16 @@ mod tests {
             crate::sim::superweapon::chronosphere_tests::step(&mut sim, &rules);
             launched |= sim.entities().values().any(|plane| {
                 sim.interner.resolve(plane.type_ref()) == "ASW"
-                    && plane.attack_target.target() == Some(TargetKind::Entity(target))
+                    && sim
+                        .entities()
+                        .attack_target(plane.stable_id())
+                        .unwrap()
+                        .target()
+                        == Some(TargetKind::Entity(target))
             });
-            if sim
-                .entities()
-                .get(target)
-                .is_none_or(|entity| entity.health.current() < 200)
-            {
+            if sim.entities().get(target).is_none_or(|entity| {
+                sim.entities().health(entity.stable_id()).unwrap().current() < 200
+            }) {
                 assert!(launched, "an Osprey must launch for {name}");
                 return;
             }
@@ -2368,11 +2474,9 @@ mod tests {
             !sim.entities().contains(id),
             "{name} must finish its flight from edge {edge}"
         );
-        assert!(
-            sim.entities()
-                .get(target)
-                .is_none_or(|entity| entity.health.current() < 200)
-        );
+        assert!(sim.entities().get(target).is_none_or(|entity| {
+            sim.entities().health(entity.stable_id()).unwrap().current() < 200
+        }));
         assert!(!sim.battlefield_strike_is_target(target));
     }
 
@@ -2406,6 +2510,7 @@ mod tests {
                 &rules,
                 local,
                 reveal,
+                None,
                 (10, 10),
                 None,
                 &mut FrameEffects::default(),
@@ -2561,16 +2666,27 @@ mod tests {
                 .navigation
                 .set_nav_com_for_test(detour);
             for id in riders {
-                let rider = sim.substrate.entities.get_mut(id).unwrap();
-                assert!(rider.in_limbo());
+                let rider = sim.entities().get(id).unwrap();
+                assert!(sim.substrate.entities.in_limbo(rider.stable_id()));
                 assert_eq!(rider.passenger_role().open_transport_id(), Some(carrier));
-                rider.attack_target.set_for_test(Some(target));
+                sim.substrate
+                    .entities
+                    .attack_target_mut_for_test(id)
+                    .unwrap()
+                    .set_for_test(Some(target));
             }
             fire(&mut sim, riders[0]);
             let vehicle = sim.entities().get(carrier).unwrap();
-            assert_eq!(vehicle.berserk.is_active(), berserk);
+            assert_eq!(vehicle.berserk().is_active(), berserk);
             if has_base {
-                assert_eq!(vehicle.mission.queued().known(), Some(MissionType::Move));
+                assert_eq!(
+                    sim.entities()
+                        .mission(vehicle.stable_id())
+                        .unwrap()
+                        .queued()
+                        .known(),
+                    Some(MissionType::Move)
+                );
                 let Some(NavTargetRef::Cell { rx, ry }) = vehicle.navigation.nav_com() else {
                     panic!("carrier must move to a retreat cell");
                 };
@@ -2580,8 +2696,12 @@ mod tests {
             }
             assert!(riders.into_iter().all(|id| {
                 let rider = sim.entities().get(id).unwrap();
-                rider.attack_target.target().is_none()
-                    && !rider.berserk.is_active()
+                sim.entities()
+                    .attack_target(rider.stable_id())
+                    .unwrap()
+                    .target()
+                    .is_none()
+                    && !rider.berserk().is_active()
                     && rider.passenger_role().open_transport_id() == Some(carrier)
             }));
             // A second FireAt may already have been aimed. Its shot stays
@@ -2649,15 +2769,14 @@ mod tests {
                     assert!(issue_attack(&mut sim, &rules, attacker, victim));
                     assert!(!sim.battlefield_assist_is_neutralized(attacker));
                     assert_eq!(
-                        sim.entities().get(attacker).unwrap().attack_target.target(),
+                        sim.entities().attack_target(attacker).unwrap().target(),
                         Some(target)
                     );
                 } else {
                     sim.substrate
                         .entities
-                        .get_mut(attacker)
+                        .attack_target_mut_for_test(attacker)
                         .unwrap()
-                        .attack_target
                         .set_for_test(Some(target));
                 }
                 sim.commit_fire_visit(
@@ -2673,7 +2792,7 @@ mod tests {
 
                 let actor = carrier.unwrap_or(attacker);
                 match effect {
-                    Berserk => assert!(sim.entities().get(actor).unwrap().berserk.is_active()),
+                    Berserk => assert!(sim.entities().get(actor).unwrap().berserk().is_active()),
                     Neutralize => assert!(sim.battlefield_assist_is_neutralized(actor)),
                     Poison => assert!(sim.battlefield_assist_debuffs(actor).unwrap().is_poisoned()),
                     Weaken => {
@@ -2711,9 +2830,8 @@ mod tests {
             .unwrap();
         sim.substrate
             .entities
-            .get_mut(building)
+            .health_mut_for_test(building)
             .unwrap()
-            .health
             .set_for_test(100);
         assert!(apply(
             &mut sim,
@@ -2818,7 +2936,7 @@ mod tests {
                 );
             }
             let actor = sim.entities().get(actor).unwrap();
-            assert!(actor.berserk.is_active(), "{kind}");
+            assert!(actor.berserk().is_active(), "{kind}");
             assert_eq!(actor.navigation.nav_com(), None);
             let building = sim.entities().get(building).unwrap();
             assert_eq!(building.owner(), local);
@@ -2923,7 +3041,7 @@ mod tests {
             hit(infantry, enemy),
             &mut FrameEffects::default(),
         );
-        assert_eq!(sim.entities().get(infantry).unwrap().health.current(), 20);
+        assert_eq!(sim.entities().health(infantry).unwrap().current(), 20);
         enable_superweapon_immunity(&mut sim, &rules);
         for (target, hp) in [(infantry, 20), (building, 200)] {
             sim.commit_direct_damage_receiver(
@@ -2933,8 +3051,11 @@ mod tests {
                 &mut FrameEffects::default(),
             );
             let entity = sim.entities().get(target).unwrap();
-            assert_eq!(entity.health.current(), hp);
-            let state = entity.invulnerability.as_ref().unwrap();
+            assert_eq!(
+                sim.entities().health(entity.stable_id()).unwrap().current(),
+                hp
+            );
+            let state = entity.invulnerability().unwrap();
             assert_eq!(state.kind(), InvulnKind::IronCurtain);
             assert!(is_invulnerable(Some(state), sim.session.binary_frame()));
         }
@@ -2944,16 +3065,12 @@ mod tests {
             hit(enemy_unit, local),
             &mut FrameEffects::default(),
         );
-        assert_eq!(sim.entities().get(enemy_unit).unwrap().health.current(), 20);
+        assert_eq!(sim.entities().health(enemy_unit).unwrap().current(), 20);
         let expiry = sim.session.binary_frame().wrapping_add(15);
         sim.session.set_binary_frame_for_test(expiry);
         sim.tick_battlefield_superweapon_curtains();
         assert!(!is_invulnerable(
-            sim.entities()
-                .get(infantry)
-                .unwrap()
-                .invulnerability
-                .as_ref(),
+            sim.entities().get(infantry).unwrap().invulnerability(),
             sim.session.binary_frame()
         ));
     }
@@ -2971,7 +3088,7 @@ mod tests {
             .spawn_object("YURI", "Local", 10, 10, 0, &rules)
             .unwrap();
         let cell = (10, 10);
-        *sim.lightning_storm = LightningStorm::raging_for_test(enemy, cell);
+        sim.lightning_storm = LightningStorm::raging_for_test(enemy, cell);
         let warhead = sim.intern("");
         let hit = EntityDamageEvent::direct_receiver(
             victim,
@@ -2995,8 +3112,11 @@ mod tests {
             sim.session.set_binary_frame_for_test(frame);
             sim.tick_battlefield_superweapon_curtains();
             let entity = sim.entities().get(victim).unwrap();
-            assert_eq!(entity.health.current(), 100);
-            assert!(is_invulnerable(entity.invulnerability.as_ref(), frame));
+            assert_eq!(
+                sim.entities().health(entity.stable_id()).unwrap().current(),
+                100
+            );
+            assert!(is_invulnerable(entity.invulnerability(), frame));
         }
         request_end(&mut sim.lightning_storm);
         for frame in 31..=32 {
@@ -3004,7 +3124,7 @@ mod tests {
             sim.tick_battlefield_superweapon_curtains();
         }
         assert!(!is_invulnerable(
-            sim.entities().get(victim).unwrap().invulnerability.as_ref(),
+            sim.entities().get(victim).unwrap().invulnerability(),
             32
         ));
     }
@@ -3057,6 +3177,7 @@ mod tests {
             &rules,
             enemy,
             nuke,
+            None,
             cell,
             None,
             &mut FrameEffects::default()
@@ -3096,16 +3217,17 @@ mod tests {
         );
         assert!(sim.radiation.site_at(cell).is_some());
         let entity = sim.entities().get(infantry).unwrap();
-        assert_eq!(entity.health.current(), 100);
+        assert_eq!(
+            sim.entities().health(entity.stable_id()).unwrap().current(),
+            100
+        );
         assert!(is_invulnerable(
-            entity.invulnerability.as_ref(),
+            entity.invulnerability(),
             sim.session.binary_frame()
         ));
-        assert!(
-            sim.entities()
-                .get(control)
-                .is_none_or(|entity| entity.health.current() < 100)
-        );
+        assert!(sim.entities().get(control).is_none_or(|entity| {
+            sim.entities().health(entity.stable_id()).unwrap().current() < 100
+        }));
     }
 
     #[test]
@@ -3143,7 +3265,7 @@ mod tests {
                 sim.session.theater(),
                 &rules,
                 sim.map.resolved_terrain.as_ref(),
-                &mut sim.lighting_sources,
+                &mut Vec::new(),
             );
         }
         let save = GameSnapshot::save(&sim, 0, 0, "Nuclear radiation", 0);
@@ -3169,8 +3291,11 @@ mod tests {
                 .is_some()
             );
             let entity = sim.entities().get(irradiated).unwrap();
-            assert_eq!(entity.health.current(), 100);
-            assert!(is_invulnerable(entity.invulnerability.as_ref(), frame));
+            assert_eq!(
+                sim.entities().health(entity.stable_id()).unwrap().current(),
+                100
+            );
+            assert!(is_invulnerable(entity.invulnerability(), frame));
         }
         assert!(
             apply_foot_radiation(
@@ -3182,13 +3307,9 @@ mod tests {
             )
             .is_some()
         );
-        assert!(sim.entities().get(ordinary).unwrap().health.current() < 100);
+        assert!(sim.entities().health(ordinary).unwrap().current() < 100);
         assert!(!is_invulnerable(
-            sim.entities()
-                .get(irradiated)
-                .unwrap()
-                .invulnerability
-                .as_ref(),
+            sim.entities().get(irradiated).unwrap().invulnerability(),
             64
         ));
     }
@@ -3222,13 +3343,13 @@ mod tests {
         for victim in [unit, building] {
             assert!(!issue_attack(&mut sim, &rules, attacker, victim));
             assert_eq!(
-                sim.entities().get(attacker).unwrap().attack_target.target(),
+                sim.entities().attack_target(attacker).unwrap().target(),
                 None
             );
         }
         assert!(issue_attack(&mut sim, &rules, attacker, ally));
         assert_eq!(
-            sim.entities().get(attacker).unwrap().attack_target.target(),
+            sim.entities().attack_target(attacker).unwrap().target(),
             Some(TargetKind::Entity(ally)),
         );
     }
@@ -3258,13 +3379,21 @@ mod tests {
         ));
 
         assert!(!issue_attack(&mut sim, &rules, attacker, target));
+        assert_eq!(
+            sim.substrate
+                .entities
+                .mission(attacker)
+                .unwrap()
+                .queued()
+                .known(),
+            Some(MissionType::Hunt)
+        );
         let actor = sim.substrate.entities.get_mut(attacker).unwrap();
-        assert_eq!(actor.mission.queued().known(), Some(MissionType::Hunt));
-        assert_eq!(actor.berserk.timer(), duration);
-        actor.berserk.count_down();
+        assert_eq!(actor.berserk().timer(), duration);
+        actor.berserk_mut().count_down();
         assert!(!issue_attack(&mut sim, &rules, attacker, target));
         assert_eq!(
-            sim.entities().get(attacker).unwrap().berserk.timer(),
+            sim.entities().get(attacker).unwrap().berserk().timer(),
             duration - 1
         );
     }
@@ -3296,8 +3425,21 @@ mod tests {
         ));
         assert!(!issue_attack(&mut sim, &rules, actor, unit));
         let attacker = sim.entities().get(actor).unwrap();
-        assert_eq!(attacker.attack_target.target(), None);
-        assert_eq!(attacker.mission.queued().known(), Some(MissionType::Move));
+        assert_eq!(
+            sim.entities()
+                .attack_target(attacker.stable_id())
+                .unwrap()
+                .target(),
+            None
+        );
+        assert_eq!(
+            sim.entities()
+                .mission(attacker.stable_id())
+                .unwrap()
+                .queued()
+                .known(),
+            Some(MissionType::Move)
+        );
         let Some(NavTargetRef::Cell { rx, ry }) = attacker.navigation.nav_com() else {
             panic!("expected a retreat destination");
         };
@@ -3344,21 +3486,32 @@ mod tests {
                 selected == Neutralize
             );
             let actor = sim.entities().get(attacker).unwrap();
-            assert_eq!(actor.attack_target.target(), None);
-            assert_eq!(actor.berserk.is_active(), selected == Berserk);
-            assert_eq!(actor.mission.queued().known(), Some(MissionType::Move));
+            assert_eq!(
+                sim.substrate.entities.attack_target_of(actor.stable_id()),
+                None
+            );
+            assert_eq!(actor.berserk().is_active(), selected == Berserk);
+            assert_eq!(
+                sim.substrate
+                    .entities
+                    .mission(actor.stable_id())
+                    .unwrap()
+                    .queued()
+                    .known(),
+                Some(MissionType::Move)
+            );
             assert!(matches!(
                 actor.navigation.nav_com(),
                 Some(NavTargetRef::Cell { .. })
             ));
 
             if selected == Berserk {
-                assert_eq!(actor.berserk.timer(), PROTECTION_EFFECT_FRAMES as i32);
+                assert_eq!(actor.berserk().timer(), PROTECTION_EFFECT_FRAMES as i32);
                 sim.substrate
                     .entities
                     .get_mut(attacker)
                     .unwrap()
-                    .berserk
+                    .berserk_mut()
                     .set_timer_for_test(1);
                 assert!(sim.expire_protection_berserk_retreat(attacker));
                 assert!(!sim.expire_protection_berserk_retreat(attacker));
@@ -3499,7 +3652,7 @@ mod tests {
         assert!(!issue_attack(&mut sim, &rules, attacker, target));
         assert_eq!(sim.entities().owner_of(attacker), Some(neutral));
         assert_eq!(
-            sim.entities().get(attacker).unwrap().attack_target.target(),
+            sim.entities().attack_target(attacker).unwrap().target(),
             None
         );
         assert!(sim.battlefield_assist_is_neutralized(attacker));
@@ -3507,7 +3660,8 @@ mod tests {
         let save = GameSnapshot::save(&sim, 0, 0, "Neutralized attacker", 0);
         let mut sim = GameSnapshot::load(&save)
             .unwrap()
-            .into_simulation_for_test();
+            .restore_references_for_test()
+            .unwrap();
         assert!(sim.battlefield_assist_is_neutralized(attacker));
         assert_eq!(sim.entities().owner_of(attacker), Some(neutral));
 
@@ -3559,7 +3713,7 @@ mod tests {
             sim.session.set_binary_frame_for_test(frame);
             sim.tick_protection_debuffs(&rules, None, &mut FrameEffects::default());
         };
-        let health = |sim: &Simulation| sim.entities().get(attacker).unwrap().health.current();
+        let health = |sim: &Simulation| sim.entities().health(attacker).unwrap().current();
         assert_eq!(health(&sim), 100);
         tick(&mut sim, 51);
         assert_eq!(health(&sim), 100);
@@ -3567,7 +3721,8 @@ mod tests {
         let save = GameSnapshot::save(&sim, 0, 0, "Player Protection debuffs", 0);
         let mut sim = GameSnapshot::load(&save)
             .unwrap()
-            .into_simulation_for_test();
+            .restore_references_for_test()
+            .unwrap();
         let status = sim.battlefield_assist_debuffs(attacker).unwrap();
         assert!(status.is_poisoned() && status.is_weakened());
         let actor = sim.entities().get(attacker).unwrap();
@@ -3584,6 +3739,7 @@ mod tests {
         assert_eq!(
             crate::sim::vision::entity_sight_geometry(
                 actor,
+                sim.entities().on_bridge(attacker),
                 enemy,
                 &sight_config,
                 None,
@@ -3681,8 +3837,12 @@ mod tests {
 
         let mut spawn_wounded = |kind, x, y| {
             let id = sim.spawn_object(kind, "Enemy", x, y, 0, &rules).unwrap();
+            sim.substrate
+                .entities
+                .health_mut_for_test(id)
+                .unwrap()
+                .set_for_test(80);
             let unit = sim.substrate.entities.get_mut(id).unwrap();
-            unit.health.set_for_test(80);
             if kind == "TANK" {
                 unit.veterancy.set_elite();
             }
@@ -3703,7 +3863,7 @@ mod tests {
             sim.session.set_binary_frame_for_test(frame);
             sim.advance_tick(&[], Some(&rules), None, Some(rules.overlay_registry()), 33);
         };
-        let health = |sim: &Simulation, id| sim.entities().get(id).unwrap().health.current();
+        let health = |sim: &Simulation, id| sim.entities().health(id).unwrap().current();
         tick(&mut sim, 112);
         assert_eq!(health(&sim, friendly_tank), 84);
         assert_eq!(health(&sim, friendly_infantry), 85);
@@ -3798,9 +3958,8 @@ mod tests {
         for attacker in [infantry, vehicle] {
             sim.substrate
                 .entities
-                .get_mut(attacker)
+                .health_mut_for_test(attacker)
                 .unwrap()
-                .health
                 .set_for_test(2);
             assert!(issue_attack(&mut sim, &rules, attacker, target));
         }
@@ -3808,7 +3967,7 @@ mod tests {
         sim.session.set_binary_frame_for_test(52);
         sim.tick_protection_debuffs(&rules, None, &mut FrameEffects::default());
         for attacker in [infantry, vehicle] {
-            assert_eq!(sim.entities().get(attacker).unwrap().health.current(), 1);
+            assert_eq!(sim.entities().health(attacker).unwrap().current(), 1);
         }
         assert_eq!(sim.anims().count(), 0);
 
@@ -3818,7 +3977,7 @@ mod tests {
             assert!(
                 sim.entities()
                     .get(attacker)
-                    .is_none_or(|actor| !actor.is_alive())
+                    .is_none_or(|actor| !sim.entities().is_alive(actor.stable_id()))
             );
         }
         let animations: Vec<_> = sim
@@ -3860,7 +4019,7 @@ mod tests {
         sim.session
             .set_binary_frame_for_test(frame.wrapping_add(300 * RA2_LOGIC_FRAMES_PER_SECOND));
         sim.tick_protection_debuffs(&rules, None, &mut FrameEffects::default());
-        assert_eq!(sim.entities().get(actor).unwrap().health.current(), 30);
+        assert_eq!(sim.entities().health(actor).unwrap().current(), 30);
         assert!(sim.battlefield_assist_debuffs(actor).is_none());
     }
 
@@ -3886,8 +4045,21 @@ mod tests {
         ));
         assert!(!issue_attack(&mut sim, &rules, actor, unit));
         let attacker = sim.entities().get(actor).unwrap();
-        assert_eq!(attacker.attack_target.target(), None);
-        assert_ne!(attacker.mission.queued().known(), Some(MissionType::Move));
+        assert_eq!(
+            sim.entities()
+                .attack_target(attacker.stable_id())
+                .unwrap()
+                .target(),
+            None
+        );
+        assert_ne!(
+            sim.entities()
+                .mission(attacker.stable_id())
+                .unwrap()
+                .queued()
+                .known(),
+            Some(MissionType::Move)
+        );
 
         let save = GameSnapshot::save(&sim, 0, 0, "Player protection", 0);
         let restored = GameSnapshot::load(&save)
@@ -4186,7 +4358,11 @@ mod tests {
         let target = sim
             .spawn_object("TANK", "Enemy", 11, 10, 0, &rules)
             .unwrap();
-        let held = &mut sim.substrate.entities.get_mut(actor).unwrap().attack_target;
+        let held = sim
+            .substrate
+            .entities
+            .attack_target_mut_for_test(actor)
+            .unwrap();
         held.set_for_test(Some(TargetKind::Entity(target)));
         held.mark_force_order(target);
         assert!(apply(&mut sim, &rules, SetBorrow(true)));
@@ -4203,9 +4379,8 @@ mod tests {
         let held = &mut loaded
             .substrate
             .entities
-            .get_mut(actor)
-            .unwrap()
-            .attack_target;
+            .attack_target_mut_for_test(actor)
+            .unwrap();
         held.set_for_test(Some(TargetKind::Cell(10, 11)));
         assert!(loaded.battlefield_assist_attack_targets().is_empty());
     }

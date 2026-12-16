@@ -29,8 +29,8 @@ const ART: &str = "[TOWER]\nFoundation=1x1\n[GATE]\nFoundation=1x1\n[POST]\nFoun
      [FENCE]\nFoundation=1x1\n[GAWALL]\nFoundation=1x1\nToOverlay=GAWALL\n\
      [MODWALL]\nFoundation=1x1\nToOverlay=MODWALL\n";
 
-const GAWALL: u8 = 2;
-const MODWALL: u8 = 3;
+const GAWALL: crate::rules::overlay_types::OverlayId = 2;
+const MODWALL: crate::rules::overlay_types::OverlayId = 3;
 
 fn arena() -> (Simulation, RuleSet, OverlayTypeRegistry) {
     arena_from(RULES)
@@ -47,7 +47,7 @@ fn arena_with_art(rules: &str, art: &str) -> (Simulation, RuleSet, OverlayTypeRe
     rules.install_art_data(ArtRegistry::from_ini(&art));
     let registry = OverlayTypeRegistry::from_ini(&ini, None);
     let mut sim = crate::sim::arena_fixture::rival_arena(&rules, 7);
-    *sim.map.overlay_grid = Some(OverlayGrid::new(32, 32));
+    sim.map.overlay_grid = Some(OverlayGrid::new(32, 32));
     (sim, rules, registry)
 }
 
@@ -185,9 +185,8 @@ fn damaged_wall_keeps_its_gate_connection_until_the_gate_is_destroyed() {
 
     sim.substrate
         .entities
-        .get_mut(gate)
+        .health_mut_for_test(gate)
         .unwrap()
-        .health
         .set_for_test(0);
     sim.techno_limbo_with_rules(gate, &rules);
     assert_eq!(
@@ -214,9 +213,8 @@ fn wall_connections_walk_past_dead_buildings_and_skip_the_bridge_deck() {
     let (dead, deck, live) = (spawn(10), spawn(12), spawn(14));
     sim.substrate
         .entities
-        .get_mut(dead)
+        .health_mut_for_test(dead)
         .unwrap()
-        .health
         .set_for_test(0);
     let at = (17, 12);
     let connects = |sim: &Simulation| {
@@ -263,9 +261,8 @@ fn destroying_the_only_supporting_tower_disconnects_a_damaged_wall() {
     grid.place_owned_wall(9, 10, GAWALL, 0x22, owner);
     sim.substrate
         .entities
-        .get_mut(tower)
+        .health_mut_for_test(tower)
         .unwrap()
-        .health
         .set_for_test(0);
     sim.techno_limbo_with_rules(tower, &rules);
     assert_eq!(
@@ -281,7 +278,9 @@ fn destroying_the_only_supporting_tower_disconnects_a_damaged_wall() {
 
 /// Places `ty` for the human house on its own GAWALL at (10, 10), beside a
 /// second own wall at (11, 10), and returns the two cells' overlays.
-fn overlays_after_placing_on_own_wall(ty: &str) -> [Option<u8>; 2] {
+fn overlays_after_placing_on_own_wall(
+    ty: &str,
+) -> [Option<crate::rules::overlay_types::OverlayId>; 2] {
     let (mut sim, rules, registry) = arena();
     let owner = sim.interner.get("Americans").unwrap();
     let grid = sim.map.overlay_grid.as_mut().unwrap();

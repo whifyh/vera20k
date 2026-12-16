@@ -2,8 +2,8 @@
 
 use super::combos::apply_combo_selection as apply_combo_selection_for_test;
 use super::*;
-use crate::app::loading::init::MapMenuEntry;
 use crate::map::preview::PreviewSection;
+use crate::map::scenario_menu::MapMenuEntry;
 use crate::map::skirmish_scenarios::{SkirmishScenarioRecord, SkirmishScenarioSource};
 use crate::map::waypoints::Waypoint;
 use crate::rules::ini_parser::IniFile;
@@ -100,7 +100,11 @@ fn country_catalog_uses_registered_identity_and_shared_native_eligibility() {
     assert_eq!(country_choices(&rules), expected);
     let mut shell = SkirmishShellState::default();
     shell.refresh_country_catalog(&rules);
-    assert_eq!(combo_items(&shell, &[], SkirmishComboId::Side(0)), expected);
+    assert_eq!(combo_items(&shell, &[], SkirmishComboId::Side(1)), expected);
+    // VERA: the player's own list ends with Observer.
+    let mut player = expected;
+    player.push(SkirmishComboItem::Country(SkirmishCountryChoice::Observer));
+    assert_eq!(combo_items(&shell, &[], SkirmishComboId::Side(0)), player);
 }
 
 #[test]
@@ -353,6 +357,309 @@ fn ares_country_catalog_sorts_hides_and_exposes_flag_and_status() {
     );
 }
 
+#[test]
+fn quick_teams_and_seat_choices_share_the_map_limit() {
+    use crate::ui::team_tools::TeamPreset;
+
+    for (starts, has_team_e) in [(8, false), (9, true)] {
+        let maps = [test_map_entry_with_starts("teams.map", starts)];
+        let mut shell = controlled_country_shell();
+        initialize_rows_for_selected_map(&mut shell, &maps);
+        for row in 0..5 {
+            apply_combo_selection_for_test(
+                &mut shell,
+                SkirmishComboId::AiType(row),
+                SkirmishComboItem::AiType(SkirmishAiRowType::Easy),
+            );
+        }
+        assert_eq!(
+            team_items(&shell, &maps).contains(&SkirmishComboItem::Team(4)),
+            has_team_e
+        );
+        assert_eq!(
+            apply_team_preset(&mut shell, &maps, TeamPreset::AiTeams(5)),
+            has_team_e
+        );
+        if has_team_e {
+            assert_eq!(shell.opponents()[4].team, 4);
+        }
+    }
+}
+
+/// Quick Team Setup's Skirmish-only start action fills the working computer
+/// rows in their own order, around the player's pick, and leaves the player
+/// row itself alone.
+#[test]
+fn ordered_computer_starts_skip_the_players_start() {
+    let maps = [test_map_entry_with_starts("ordered.map", 5)];
+    let mut shell = controlled_country_shell();
+    initialize_rows_for_selected_map(&mut shell, &maps);
+    for row in 0..4 {
+        apply_combo_selection_for_test(
+            &mut shell,
+            SkirmishComboId::AiType(row),
+            SkirmishComboItem::AiType(SkirmishAiRowType::Hard),
+        );
+    }
+    apply_combo_selection_for_test(
+        &mut shell,
+        SkirmishComboId::Start(0),
+        SkirmishComboItem::Start(LaunchStartPosition::Position(0)),
+    );
+
+    assert!(fill_computer_starts(&mut shell, &maps));
+    assert_eq!(
+        shell.player_start_position(),
+        LaunchStartPosition::Position(0)
+    );
+    assert_eq!(
+        shell
+            .opponents()
+            .iter()
+            .take(4)
+            .map(|opponent| opponent.start_position)
+            .collect::<Vec<_>>(),
+        (1u8..=4)
+            .map(LaunchStartPosition::Position)
+            .collect::<Vec<_>>()
+    );
+
+    // The player's new pick is still the one left alone; the computers take
+    // the free starts in order, around it.
+    apply_combo_selection_for_test(
+        &mut shell,
+        SkirmishComboId::Start(0),
+        SkirmishComboItem::Start(LaunchStartPosition::Position(2)),
+    );
+    assert!(fill_computer_starts(&mut shell, &maps));
+    assert_eq!(
+        shell.player_start_position(),
+        LaunchStartPosition::Position(2)
+    );
+    assert_eq!(
+        shell
+            .opponents()
+            .iter()
+            .take(4)
+            .map(|opponent| opponent.start_position)
+            .collect::<Vec<_>>(),
+        vec![
+            LaunchStartPosition::Position(0),
+            LaunchStartPosition::Position(1),
+            LaunchStartPosition::Position(3),
+            LaunchStartPosition::Position(4),
+        ]
+    );
+}
+
+/// A computer row that is not playing neither takes a start nor moves its
+/// own.
+#[test]
+fn ordered_computer_starts_leave_closed_rows_alone() {
+    let maps = [test_map_entry_with_starts("ordered-gap.map", 5)];
+    let mut shell = controlled_country_shell();
+    initialize_rows_for_selected_map(&mut shell, &maps);
+    for row in 0..4 {
+        apply_combo_selection_for_test(
+            &mut shell,
+            SkirmishComboId::AiType(row),
+            SkirmishComboItem::AiType(SkirmishAiRowType::None),
+        );
+    }
+    for row in [0, 2] {
+        apply_combo_selection_for_test(
+            &mut shell,
+            SkirmishComboId::AiType(row),
+            SkirmishComboItem::AiType(SkirmishAiRowType::Hard),
+        );
+    }
+    apply_combo_selection_for_test(
+        &mut shell,
+        SkirmishComboId::Start(0),
+        SkirmishComboItem::Start(LaunchStartPosition::Position(0)),
+    );
+
+    assert!(fill_computer_starts(&mut shell, &maps));
+    let opponents = shell.opponents();
+    assert_eq!(
+        opponents[0].start_position,
+        LaunchStartPosition::Position(1)
+    );
+    assert_eq!(opponents[1].start_position, LaunchStartPosition::Auto);
+    assert_eq!(
+        opponents[2].start_position,
+        LaunchStartPosition::Position(2)
+    );
+}
+
+#[test]
+fn ordered_computer_starts_use_the_start_list_even_without_waypoint_zero() {
+    use LaunchStartPosition::{Auto, Position};
+
+    let map = SkirmishScenarioRecord::concrete_from_ini(
+        0,
+        SkirmishScenarioSource::Synthetic,
+        "sparse.map",
+        &IniFile::from_str("[Waypoints]\n1=100100\n2=120120\n"),
+    );
+    let maps = [map.to_map_menu_entry()];
+    let mut shell = controlled_country_shell();
+    initialize_rows_for_selected_map(&mut shell, &maps);
+    let choices = combo_items(&shell, &maps, SkirmishComboId::Start(1));
+    assert!(choices.contains(&SkirmishComboItem::Start(Position(0))));
+    assert!(fill_computer_starts(&mut shell, &maps));
+    assert_eq!(shell.player_start_position(), Auto);
+    assert_eq!(shell.opponents()[0].start_position, Position(0));
+}
+
+#[test]
+fn ordered_computer_starts_release_the_observers_saved_pick() {
+    use LaunchStartPosition::{Auto, Position};
+
+    let maps = [test_map_entry_with_starts("watch.map", 2)];
+    let mut shell = controlled_country_shell();
+    initialize_rows_for_selected_map(&mut shell, &maps);
+    shell.set_player_start_position(Position(0));
+    apply_combo_selection_for_test(
+        &mut shell,
+        SkirmishComboId::Side(0),
+        SkirmishComboItem::Country(SkirmishCountryChoice::Observer),
+    );
+    apply_combo_selection_for_test(
+        &mut shell,
+        SkirmishComboId::AiType(1),
+        SkirmishComboItem::AiType(SkirmishAiRowType::Hard),
+    );
+    assert!(fill_computer_starts(&mut shell, &maps));
+    assert_eq!(shell.player_start_position(), Position(0));
+    let session = launch_session(&shell, &maps, &stock_skirmish_modes(), false).unwrap();
+    assert_eq!(session.local_slot().start_position, Auto);
+    assert_eq!(session.opponents[0].start_position, Position(0));
+    assert_eq!(session.opponents[1].start_position, Position(1));
+}
+
+#[test]
+fn ordered_computer_starts_reach_all_119_opponents_at_launch() {
+    use crate::skirmish_launch::{AiDifficulty, LaunchStartPosition::Position};
+    use crate::ui::team_tools::{SeatAction, TeamPreset};
+
+    let maps = [test_map_entry_with_starts("wide.map", 120)];
+    let mut shell = controlled_country_shell();
+    initialize_rows_for_selected_map(&mut shell, &maps);
+    shell.set_player_start_position(Position(0));
+    apply_seat_action(&mut shell, &maps, SeatAction::FillAi(None), || {
+        AiDifficulty::Hard
+    });
+    assert!(apply_team_preset(&mut shell, &maps, TeamPreset::AiTeams(3)));
+    let modes = stock_skirmish_modes();
+    let before = launch_session(&shell, &maps, &modes, false).unwrap();
+    assert!(fill_computer_starts(&mut shell, &maps));
+    let after = launch_session(&shell, &maps, &modes, false).unwrap();
+    assert_eq!(after.local_slot().start_position, Position(0));
+    assert_eq!(after.opponents.len(), 119);
+    for (index, ai) in after.opponents.iter().enumerate() {
+        assert_eq!(ai.start_position, Position((index + 1) as u8));
+        assert_eq!(ai.team, before.opponents[index].team);
+    }
+}
+
+/// The new action sits next to Team Starts, and says why it cannot run when
+/// there is no computer to fill.
+#[test]
+fn quick_team_setup_offers_ordered_computer_starts_next_to_team_starts() {
+    use crate::ui::team_tools::{TeamTool, ToolRefusal};
+
+    let maps = [test_map_entry_with_starts("ordered-menu.map", 4)];
+    let mut shell = controlled_country_shell();
+    initialize_rows_for_selected_map(&mut shell, &maps);
+    let items = combo_items(&shell, &maps, SkirmishComboId::TeamMenu);
+    let starts = items
+        .iter()
+        .position(|item| {
+            *item
+                == SkirmishComboItem::TeamTool {
+                    tool: TeamTool::Starts,
+                    refusal: None,
+                }
+        })
+        .expect("Team Starts is offered");
+    let ordered = items
+        .iter()
+        .position(|item| {
+            *item
+                == SkirmishComboItem::TeamTool {
+                    tool: TeamTool::AiStartsInOrder,
+                    refusal: None,
+                }
+        })
+        .expect("Assign AI starts in order is offered beside Team Starts");
+    assert_eq!(ordered, starts + 1);
+
+    for row in 0..3 {
+        apply_combo_selection_for_test(
+            &mut shell,
+            SkirmishComboId::AiType(row),
+            SkirmishComboItem::AiType(SkirmishAiRowType::None),
+        );
+    }
+    let items = combo_items(&shell, &maps, SkirmishComboId::TeamMenu);
+    assert!(items.contains(&SkirmishComboItem::TeamTool {
+        tool: TeamTool::AiStartsInOrder,
+        refusal: Some(ToolRefusal::NoAi),
+    }));
+    assert!(!fill_computer_starts(&mut shell, &maps));
+}
+
+#[test]
+fn vera_seat_can_share_a_team_with_brutal_and_load_back_into_skirmish() {
+    use crate::skirmish_launch::AiDifficulty;
+    let maps = [test_map_entry_with_starts("four.map", 4)];
+    let modes = stock_skirmish_modes();
+    let mut shell = controlled_country_shell();
+    repair_teams_for_selected_mode(&mut shell, &modes);
+    initialize_rows_for_selected_map(&mut shell, &maps);
+    let kinds = [
+        SkirmishAiRowType::None,
+        SkirmishAiRowType::Easy,
+        SkirmishAiRowType::Normal,
+        SkirmishAiRowType::Hard,
+        SkirmishAiRowType::Vera,
+    ];
+    let choices = combo_items(&shell, &maps, SkirmishComboId::AiType(0));
+    assert!(choices.starts_with(&kinds.map(SkirmishComboItem::AiType)));
+    assert_eq!(SkirmishAiRowType::Vera.label().1, "VERA AI");
+    for (row, kind) in [SkirmishAiRowType::Hard, SkirmishAiRowType::Vera]
+        .into_iter()
+        .enumerate()
+    {
+        apply_combo_selection_for_test(
+            &mut shell,
+            SkirmishComboId::AiType(row),
+            SkirmishComboItem::AiType(kind),
+        );
+        apply_combo_selection_for_test(
+            &mut shell,
+            SkirmishComboId::Team(row + 1),
+            SkirmishComboItem::Team(1),
+        );
+    }
+    let saved = SkirmishSavedSetup::capture(&shell, &maps);
+    apply_combo_selection_for_test(
+        &mut shell,
+        SkirmishComboId::AiType(1),
+        SkirmishComboItem::AiType(SkirmishAiRowType::Easy),
+    );
+    saved.apply(&mut shell, &maps);
+    let session = launch_session(&shell, &maps, &modes, false).unwrap();
+    assert_eq!(session.opponents[0].difficulty, AiDifficulty::Hard);
+    assert_eq!(session.opponents[1].difficulty, AiDifficulty::Vera);
+    assert_eq!(
+        session.opponents[1].team,
+        crate::skirmish_launch::LaunchTeam::Team(1)
+    );
+    assert_eq!(session.opponents[0].team, session.opponents[1].team);
+}
+
 /// VERA's last setup goes back on the page as it was kept, clearing the
 /// page's own claims first; a saved choice the page does not offer leaves
 /// Random.
@@ -472,4 +779,188 @@ fn ra2_mode_computers_start_on_no_team() {
             "RA2 Mode {ra2}"
         );
     }
+}
+
+/// VERA's Observer, the last item of the player's own Side list: the player
+/// watches, so a two-start map seats two computers, which leave the team the
+/// mode gives them against the player. Start asks for two computer players
+/// or more, not all on one team, whatever `SoloSkirmish` admits, and packs
+/// the player as an observer with no start; playing again closes the
+/// computer row the map has no start for.
+#[test]
+fn observer_watches_two_computers_on_a_two_start_map() {
+    use crate::skirmish_launch::{LaunchTeam, LaunchValidationError};
+    use SkirmishComboId as Id;
+    use SkirmishComboItem as Item;
+    let maps = [test_map_entry_with_starts("duel.map", 2)];
+    let modes = stock_skirmish_modes();
+    let mut shell = controlled_country_shell();
+    repair_teams_for_selected_mode(&mut shell, &modes);
+    initialize_rows_for_selected_map(&mut shell, &maps);
+    let observer = Item::Country(SkirmishCountryChoice::Observer);
+    assert!(combo_items(&shell, &maps, Id::Side(0)).contains(&observer));
+    assert!(!combo_items(&shell, &maps, Id::Side(1)).contains(&observer));
+    assert_eq!(selected_player_rows(&shell, &maps), 2);
+    assert_eq!(
+        shell.opponents[0].team, 3,
+        "Battle's computers start on Team D"
+    );
+
+    apply_combo_selection_for_test(&mut shell, Id::Side(0), observer);
+    assert_eq!(selected_combo_item(&shell, Id::Side(0)), Some(observer));
+    assert_eq!(selected_player_rows(&shell, &maps), 3);
+    assert!(player_row_visible(&shell, &maps, 2));
+    assert!(!combo_open(&shell, Id::Color(0)));
+    assert!(!combo_open(&shell, Id::Start(0)));
+    assert!(!combo_open(&shell, Id::Team(0)));
+    assert_eq!(shell.opponents[0].team, -2);
+    assert!(matches!(
+        launch_session(&shell, &maps, &modes, true),
+        Err(LaunchValidationError::NoEnabledOpponent)
+    ));
+
+    apply_combo_selection_for_test(
+        &mut shell,
+        Id::AiType(1),
+        Item::AiType(SkirmishAiRowType::Hard),
+    );
+    assert_eq!(shell.opponents[1].team, -2, "a row added while watching");
+    let session = launch_session(&shell, &maps, &modes, false).expect("two computers");
+    assert!(session.local_player().is_observer());
+    assert_eq!(
+        session.local_slot().start_position,
+        LaunchStartPosition::Auto
+    );
+    assert_eq!(session.opponents.len(), 2);
+
+    for row in [1, 2] {
+        apply_combo_selection_for_test(&mut shell, Id::Team(row), Item::Team(0));
+    }
+    assert!(matches!(
+        launch_session(&shell, &maps, &modes, true),
+        Err(LaunchValidationError::SameExplicitTeam { team: 0 })
+    ));
+    assert_eq!(session.local_slot().team, LaunchTeam::None);
+
+    // Playing again: the second computer row has no start on this map.
+    apply_combo_selection_for_test(
+        &mut shell,
+        Id::Side(0),
+        Item::Country(SkirmishCountryChoice::Random),
+    );
+    fit_rows_to_selected_map(&mut shell, &maps);
+    assert!(!shell.player_observer);
+    assert_eq!(selected_player_rows(&shell, &maps), 2);
+    assert!(!shell.opponents[1].is_active());
+    assert!(combo_open(&shell, Id::Color(0)));
+}
+
+/// The last setup keeps that the player watched, the extra computer row the
+/// map gave them, and the colour, start and team the player plays with
+/// again, though the page shows none of those three while they watch.
+#[test]
+fn saved_setup_brings_observer_back_with_the_players_own_picks() {
+    use SkirmishComboId as Id;
+    use SkirmishComboItem as Item;
+    let maps = [test_map_entry_with_starts("duel.map", 2)];
+    let modes = stock_skirmish_modes();
+    let page = || {
+        let mut shell = controlled_country_shell();
+        repair_teams_for_selected_mode(&mut shell, &modes);
+        initialize_rows_for_selected_map(&mut shell, &maps);
+        shell
+    };
+    let observer = Item::Country(SkirmishCountryChoice::Observer);
+    let mut shell = page();
+    for (id, item) in [
+        (Id::Color(0), Item::Color(2)),
+        (Id::Side(0), observer),
+        (Id::AiType(1), Item::AiType(SkirmishAiRowType::Hard)),
+    ] {
+        apply_combo_selection_for_test(&mut shell, id, item);
+    }
+    let saved = SkirmishSavedSetup::capture(&shell, &maps);
+    assert_eq!(saved.player.country, SkirmishCountryChoice::Observer);
+    assert_eq!(saved.player.color, Some(2));
+    assert_eq!(saved.computers.len(), 2);
+
+    let mut loaded = page();
+    saved.apply(&mut loaded, &maps);
+    assert!(loaded.player_observer);
+    assert!(loaded.opponents[1].is_active());
+    assert_eq!(SkirmishSavedSetup::capture(&loaded, &maps), saved);
+    // Loading it again over the watching page changes nothing.
+    saved.apply(&mut loaded, &maps);
+    assert_eq!(SkirmishSavedSetup::capture(&loaded, &maps), saved);
+
+    apply_combo_selection_for_test(
+        &mut loaded,
+        Id::Side(0),
+        Item::Country(SkirmishCountryChoice::Random),
+    );
+    assert_eq!(
+        selected_combo_item(&loaded, Id::Color(0)),
+        Some(Item::Color(2))
+    );
+}
+
+/// The user's colour list, through the page's own widgets: the face's
+/// press opens it, and the shell wheel (`ui::shell::page::wheel_popup`,
+/// which the app gives every page's open list first) moves its rows three
+/// a notch within them. The computer rows under it stay, the pick stays,
+/// and a closed list takes no wheel.
+#[test]
+fn the_wheel_scrolls_the_open_colour_list_and_leaves_a_closed_one_alone() {
+    use crate::ui::shell::page::wheel_popup;
+    use crate::ui::skirmish_shell::page::{self, Pointer, SkirmishLabels};
+    let mut shell = SkirmishShellState::default();
+    shell.lobby_colors = crate::rules::skirmish_colors::SkirmishColorMode::with_extra_entries(
+        &(16..38).collect::<Vec<u8>>(),
+    );
+    let layout = super::super::layout::compute_layout(800, 600);
+    let labels = SkirmishLabels::default();
+    let mut controller = crate::ui::shell::controller::DialogController::default();
+    let face = layout.color_combos[0];
+    let (x, y) = (face.x + 5, face.y + 5);
+    let picked = selected_combo_item(&shell, SkirmishComboId::Color(0));
+    let first_opponent = shell.first_opponent();
+    page::pointer(
+        &mut controller,
+        &mut shell,
+        &layout,
+        &[],
+        &labels,
+        Pointer::Move,
+        x,
+        y,
+    );
+    assert!(!wheel_popup(controller.gui_mut(), -1.0, x, y, 0), "closed");
+    for at in [Pointer::Down, Pointer::Up] {
+        page::pointer(&mut controller, &mut shell, &layout, &[], &labels, at, x, y);
+    }
+    let node = controller.gui().popup().expect("the colour list is open");
+    let first = |controller: &crate::ui::shell::controller::DialogController| {
+        controller.gui().combo_drop_down(node).expect("open").popup
+    };
+    let list = first(&controller);
+    assert!(list.total > list.visible_rows, "the list scrolls");
+    let (lx, ly) = (list.rect.x + 5, list.rect.y + 5);
+    assert!(wheel_popup(controller.gui_mut(), -1.0, lx, ly, 0));
+    assert_eq!(first(&controller).first, 3);
+    assert!(wheel_popup(controller.gui_mut(), -100.0, lx, ly, 0));
+    assert_eq!(first(&controller).first, list.total - list.visible_rows);
+    assert!(!page::wheel(
+        &mut controller,
+        &mut shell,
+        &layout,
+        &[],
+        &labels,
+        -1.0
+    ));
+    assert_eq!(shell.first_opponent(), first_opponent);
+    assert_eq!(controller.gui().popup(), Some(node), "still open");
+    assert_eq!(
+        selected_combo_item(&shell, SkirmishComboId::Color(0)),
+        picked
+    );
 }

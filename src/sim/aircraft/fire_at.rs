@@ -4,7 +4,10 @@
 //!
 //! - With a first passenger (`+0x118`) it drops one (`Drop_Payload @
 //!   0x00415C60`) and returns NULL (`0x00415EEE..0x00415F05`), before
-//!   anything else.
+//!   anything else. Phobos `KickOutPassengers` (hook `0x415EEE`,
+//!   `Ext/Aircraft/Hooks.cpp:455-473`) skips that branch when the weapon at
+//!   Fire_At's weapon index sets `KickOutPassengers=no`: the shot then fires
+//!   normally with the passenger aboard.
 //! - Otherwise `TechnoClass::FireAt @ 0x006FDD50` fires. When it answers a
 //!   bullet, Fire_At sets that bullet's course by its type's `ROT=`
 //!   (`+0xAC`, `+0x2DC`; [`AircraftBulletCourse`]): ROT 0 flies level along
@@ -26,7 +29,9 @@
 //!   (`MapClass::RevealArea @ 0x005678E0` by height, final 0 then final 1),
 //!   which maps those cells for good. RevealArea's house gate
 //!   (`0x00567AB0..0x00567B12`) writes that client's map for the owner
-//!   itself or, under `AllyReveal=`, an ally.
+//!   itself or, under `AllyReveal=`, an ally. VERA-only: a Wasm module
+//!   seat's map is a client of its own house's shots; its questions leave
+//!   the shared Dummy cell alone (`FireAtHost::seat_map_walk`).
 //! - Last, with or without a bullet, an aircraft with `+0x6CA` is removed
 //!   (UnInit, vt+0xF8 = `FootClass::UnInit @ 0x004DE5D0`). Only the kamikaze
 //!   tracker's Push sets it (`crate::sim::kamikaze`), on a missile whose
@@ -89,6 +94,16 @@ impl AircraftShot {
 pub(crate) trait FireAtHost {
     /// `+0x118`: the aircraft carries a first passenger.
     fn carries_passenger(&mut self) -> bool;
+    /// Phobos `KickOutPassengers` (`Ext/Aircraft/Hooks.cpp:455-473`, hook
+    /// `0x415EEE`): whether the weapon at `weapon_index` drops the passenger
+    /// before firing. `weapon_index` is the shot's own `SelectWeapon(Target)`
+    /// weapon index (`Fire_At`'s `wpIdx`), the one its emission uses. The
+    /// stock answer is yes; a weapon whose `KickOutPassengers=` (or the
+    /// global default) is `no` skips the drop and fires with the passenger
+    /// still aboard.
+    fn kicks_out_passengers(&mut self, _weapon_index: Option<i32>) -> bool {
+        true
+    }
     /// `AircraftClass::Drop_Payload @ 0x00415C60`.
     fn drop_payload(&mut self);
     /// `TechnoClass::FireAt @ 0x006FDD50` with Fire_At's target and weapon.
@@ -115,6 +130,15 @@ pub(crate) trait FireAtHost {
     /// `MapClass::RevealArea(Location, AttackingAircraftSightRange, owner, 0,
     /// 0, 0, 1, final)` on `client`'s map.
     fn reveal_area(&mut self, client: InternedId, final_pass: bool);
+    /// VERA-only: held across `client`'s questions and reveal when its map
+    /// is a Wasm module seat's, whose lookups must leave the shared Dummy
+    /// alone (`crate::sim::world::seat_map_walk`).
+    fn seat_map_walk(
+        &mut self,
+        _client: InternedId,
+    ) -> Option<crate::map::resolved_terrain::DetachedRun> {
+        None
+    }
     /// `+0x6CA`.
     fn destroy_after_firing(&mut self) -> bool;
     /// UnInit (vt+0xF8).
@@ -122,8 +146,11 @@ pub(crate) trait FireAtHost {
 }
 
 /// `AircraftClass::Fire_At @ 0x00415EE0`: see the module doc.
-pub(crate) fn fire_at(host: &mut impl FireAtHost) {
-    if host.carries_passenger() {
+/// `weapon_index` is the `SelectWeapon(Target)` weapon index the shot was
+/// given (`wpIdx`), which the `0x415EEE` hook reads (`None` when the
+/// selection resolved to no weapon).
+pub(crate) fn fire_at(host: &mut impl FireAtHost, weapon_index: Option<i32>) {
+    if host.carries_passenger() && host.kicks_out_passengers(weapon_index) {
         host.drop_payload();
         return;
     }
@@ -144,6 +171,7 @@ pub(crate) fn fire_at(host: &mut impl FireAtHost) {
             host.set_velocity(aircraft_bullet_velocity(shot.velocity, course));
         }
         for &client in host.player_clients().iter() {
+            let _seat = host.seat_map_walk(client);
             let location = host.location();
             let shrouded = SHROUD_PROBES.iter().any(|&(dx, dy)| {
                 host.is_shrouded(

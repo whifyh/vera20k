@@ -40,16 +40,22 @@ fn wave_pointer_expiry_target_survives_dying_then_uninit_starts_decay_tail() {
         let owner = sim.substrate.entities.get_mut(owner_id).unwrap();
         owner.position.set_rx_for_test(0);
         owner.position.set_ry_for_test(0);
-        owner
-            .attack_target
+        sim.substrate
+            .entities
+            .attack_target_mut_for_test(owner_id)
+            .unwrap()
             .set_for_test(Some(TargetKind::Entity(target_id)));
     }
     {
-        let target = sim.substrate.entities.get_mut(target_id).unwrap();
+        let (target, mut hot) = sim
+            .substrate
+            .entities
+            .hot_slot_mut_for_test(target_id)
+            .unwrap();
         target.position.set_rx_for_test(4);
         target.position.set_ry_for_test(0);
-        target.health.set_for_test(0);
-        target.death.set_dying_for_test(true);
+        hot.health_mut().set_for_test(0);
+        hot.status_mut().death_mut_for_test().set_dying_for_test(true);
     }
 
     let wave_id = sim.substrate.allocate_stable_id();
@@ -153,9 +159,8 @@ fn wave_pointer_expiry_ignores_unrelated_object_and_preserves_owner_link() {
     }
     sim.substrate
         .entities
-        .get_mut(owner_id)
+        .attack_target_mut_for_test(owner_id)
         .unwrap()
-        .attack_target
         .set_for_test(Some(TargetKind::Entity(target_id)));
     let wave_id = sim.substrate.allocate_stable_id();
     admit_wave(
@@ -193,8 +198,10 @@ fn terminal_type_zero_wave_with_empty_recorded_vector_has_no_damage_area_tail() 
     {
         let firer = sim.substrate.entities.get_mut(firer_id).unwrap();
         firer.set_type_ref_for_test(sim.interner.intern("FIRER"));
-        firer
-            .attack_target
+        sim.substrate
+            .entities
+            .attack_target_mut_for_test(firer_id)
+            .unwrap()
             .set_for_test(Some(TargetKind::Cell(4, 5)));
     }
     let wave_id = sim.substrate.allocate_stable_id();
@@ -220,7 +227,7 @@ fn terminal_type_zero_wave_with_empty_recorded_vector_has_no_damage_area_tail() 
         wave,
     );
     sim.active_wave_links.link(firer_id, wave_id);
-    *sim.scenario_rng = crate::sim::rng::SimRng::new(0x45_4d_50_54_59);
+    sim.scenario_rng = crate::sim::rng::SimRng::new(0x45_4d_50_54_59);
     let expected_rng = sim.scenario_rng.logical_state();
 
     assert!(sim.object_ai_visit_one(wave_id, Some(&rules), &mut ObjectAiCtx::default()));
@@ -293,8 +300,10 @@ fn wave_elite_ambient_damage_carries_within_cell_and_resets_on_next_cell() {
         let firer = sim.substrate.entities.get_mut(firer_id).unwrap();
         firer.set_type_ref_for_test(sim.interner.intern("FIRER"));
         firer.veterancy.set_rank_for_test(200);
-        firer
-            .attack_target
+        sim.substrate
+            .entities
+            .attack_target_mut_for_test(firer_id)
+            .unwrap()
             .set_for_test(Some(TargetKind::Entity(next_id)));
     }
 
@@ -332,18 +341,16 @@ fn wave_elite_ambient_damage_carries_within_cell_and_resets_on_next_cell() {
     assert_eq!(
         sim.substrate
             .entities
-            .get(first_id)
+            .health(first_id)
             .unwrap()
-            .health
             .current(),
         93
     );
     assert_eq!(
         sim.substrate
             .entities
-            .get(second_id)
+            .health(second_id)
             .unwrap()
-            .health
             .current(),
         93,
         "second occupant receives the first callback's 7-point mutable value",
@@ -351,9 +358,8 @@ fn wave_elite_ambient_damage_carries_within_cell_and_resets_on_next_cell() {
     assert_eq!(
         sim.substrate
             .entities
-            .get(next_id)
+            .health(next_id)
             .unwrap()
-            .health
             .current(),
         85,
         "the next recorded cell reloads elite AmbientDamage=15, never Damage=8",
@@ -439,8 +445,10 @@ fn wave_shared_damage_passes_a_unit_inside_its_war_factory() {
     {
         let firer = sim.substrate.entities.get_mut(firer_id).unwrap();
         firer.set_type_ref_for_test(sim.interner.intern("FIRER"));
-        firer
-            .attack_target
+        sim.substrate
+            .entities
+            .attack_target_mut_for_test(firer_id)
+            .unwrap()
             .set_for_test(Some(TargetKind::Entity(second_id)));
     }
     let wave_id = sim.substrate.allocate_stable_id();
@@ -468,13 +476,30 @@ fn wave_shared_damage_passes_a_unit_inside_its_war_factory() {
     );
 
     assert!(sim.object_ai_visit_one(wave_id, Some(&rules), &mut ObjectAiCtx::default()));
-    let health = |id: u64| sim.substrate.entities.get(id).unwrap().health.current();
+    let health = |id: u64| sim.substrate.entities.health(id).unwrap().current();
     assert_eq!(health(first_id), 100);
     assert_eq!(health(second_id), 90);
 }
 
 #[test]
 fn wave_tail_consumes_wall_roll_before_mandatory_cliff_chance_roll() {
+    wave_tail_consumes_wall_roll_before_mandatory_cliff_chance_roll_with(false, false);
+}
+
+/// Fix Original Gameplay Bugs leaves Ares's `0x75F46E` out: a wave still
+/// rolls for a wall under a non-`Wall=` warhead, as the original does.
+#[test]
+fn fix_original_bugs_wave_tail_keeps_the_wall_roll_of_a_non_wall_warhead() {
+    wave_tail_consumes_wall_roll_before_mandatory_cliff_chance_roll_with(true, false);
+}
+
+/// Ares leaves the wall to a `Wall=yes` warhead: no wall roll.
+#[test]
+fn ares_wave_tail_skips_the_wall_roll_of_a_non_wall_warhead() {
+    wave_tail_consumes_wall_roll_before_mandatory_cliff_chance_roll_with(false, true);
+}
+
+fn wave_tail_consumes_wall_roll_before_mandatory_cliff_chance_roll_with(fix: bool, ares: bool) {
     let ini = crate::rules::ini_parser::IniFile::from_str(
         "[CombatDamage]\nCollapseChance=0\n\
          [InfantryTypes]\n\
@@ -486,7 +511,9 @@ fn wave_tail_consumes_wall_roll_before_mandatory_cliff_chance_roll() {
          [WH]\nVerses=100%,100%,100%,100%,100%,100%,100%,100%,100%,100%,100%\n\
          [WALLX]\nWall=yes\nChainReaction=yes\nStrength=100\nDamageLevels=4\n",
     );
-    let rules = crate::rules::ruleset::RuleSet::from_ini(&ini).expect("wall+cliff rules");
+    let mut rules = crate::rules::ruleset::RuleSet::from_ini(&ini).expect("wall+cliff rules");
+    rules.general.fix_original_bugs = fix;
+    rules.set_ares_for_test(ares);
     let registry = crate::rules::overlay_types::OverlayTypeRegistry::from_ini(&ini, None);
     let mut sim = Simulation::new();
     let firer_id = sim.substrate.allocate_stable_id();
@@ -494,8 +521,10 @@ fn wave_tail_consumes_wall_roll_before_mandatory_cliff_chance_roll() {
     {
         let firer = sim.substrate.entities.get_mut(firer_id).unwrap();
         firer.set_type_ref_for_test(sim.interner.intern("FIRER"));
-        firer
-            .attack_target
+        sim.substrate
+            .entities
+            .attack_target_mut_for_test(firer_id)
+            .unwrap()
             .set_for_test(Some(TargetKind::Cell(4, 1)));
     }
 
@@ -513,7 +542,7 @@ fn wave_tail_consumes_wall_roll_before_mandatory_cliff_chance_roll() {
     }
     let mut terrain = ResolvedTerrainGrid::from_cells(6, 4, cells);
     terrain.test_install_destroyable_cliff_catalog(100);
-    *sim.map.resolved_terrain = Some(terrain);
+    sim.map.resolved_terrain = Some(terrain);
     let mut overlay = crate::sim::overlay_grid::OverlayGrid::new(6, 4);
     overlay.place_overlay(
         4,
@@ -521,7 +550,116 @@ fn wave_tail_consumes_wall_roll_before_mandatory_cliff_chance_roll() {
         registry.id_for_name("WALLX").expect("wall overlay"),
         0,
     );
-    *sim.map.overlay_grid = Some(overlay);
+    sim.map.overlay_grid = Some(overlay);
+
+    let wave_id = sim.substrate.allocate_stable_id();
+    let mut wave = Wave::new_owned(
+        0,
+        firer_id,
+        TargetKind::Cell(4, 1),
+        ProjectileCoord::new(0, 0, 0),
+        ProjectileCoord::new(4 * 256, 256, 50),
+    );
+    if ares {
+        // CreateWave registers the firing weapon, so the wave runs Ares's order.
+        wave = wave.with_ares_weapon(sim.interner.intern("SONIC"));
+    }
+    wave.set_active_geometry_for_test(false);
+    wave.set_decaying_for_test(true);
+    wave.set_fade_in_for_test(NativeF64Bits::from_bits(0x3fa9_9999_a000_0000));
+    wave.set_fade_out_for_test(NativeF64Bits::from_bits(0x3fa9_9999_a000_0000));
+    wave.replace_recorded_cells(vec![WaveRecordedCell::real(4, 1)]);
+    admit_wave(
+        &mut sim.substrate,
+        &mut sim.terrain_objects,
+        &mut sim.lifecycle_test_events,
+        &mut sim.projectiles,
+        &mut sim.waves,
+        sim.map.smudge_grid.as_ref(),
+        wave_id,
+        wave,
+    );
+
+    sim.scenario_rng = crate::sim::rng::SimRng::new(0x57_41_4c_4c);
+    let mut expected = sim.scenario_rng.clone();
+    // Ares WaveClass_DamageCell_Wall (1005D7A0, hook 0x75F46E) leaves the
+    // wall to a `Wall=yes` warhead; WH is not one, so no wall roll.
+    assert_eq!(rules.wave_wall_needs_wall_warhead(), ares);
+    if !ares {
+        let _wall_roll = expected.next_range_u32_inclusive(0, 100);
+    }
+    let _cliff_chance_roll = expected.next_range_u32_inclusive(0, 99);
+
+    assert!(sim.object_ai_visit_one(
+        wave_id,
+        Some(&rules),
+        &mut ObjectAiCtx {
+            overlay_registry: Some(&registry),
+            ..ObjectAiCtx::default()
+        },
+    ));
+
+    assert_eq!(sim.scenario_rng.logical_state(), expected.logical_state());
+    assert!(
+        sim.map
+            .resolved_terrain
+            .as_ref()
+            .unwrap()
+            .is_destroyable_cliff(4, 1)
+    );
+    assert!(sim.map.dynamic_terrain_cells.is_empty());
+}
+
+/// A sonic wave's wall damage (`WaveClass::DamageArea`, `0x0075F46E`) has no
+/// cell-target detach sweep, so its firer keeps the destroyed wall's Cell as
+/// its target; Fix Original Gameplay Bugs sweeps it (Phobos `0x480EF6`).
+#[test]
+fn wave_destroyed_wall_keeps_its_attacker_on_the_ground_natively() {
+    wave_destroyed_wall_detaches_its_attacker_with(false);
+}
+
+#[test]
+fn fix_original_bugs_detaches_the_attacker_of_a_wave_destroyed_wall() {
+    wave_destroyed_wall_detaches_its_attacker_with(true);
+}
+
+fn wave_destroyed_wall_detaches_its_attacker_with(fix: bool) {
+    // AmbientDamage 10 is not below the wall's Strength 1, so DestroyOverlay
+    // skips its roll, and one level destroys a DamageLevels=1 wall.
+    let ini = crate::rules::ini_parser::IniFile::from_str(
+        "[CombatDamage]\nCollapseChance=0\n\
+         [InfantryTypes]\n\
+         [VehicleTypes]\n0=FIRER\n\
+         [AircraftTypes]\n[BuildingTypes]\n\
+         [OverlayTypes]\n0=WALLX\n\
+         [FIRER]\nStrength=100\nArmor=light\nPrimary=SONIC\n\
+         [SONIC]\nDamage=4\nAmbientDamage=10\nWarhead=WH\nIsSonic=yes\n\
+         [WH]\nVerses=100%,100%,100%,100%,100%,100%,100%,100%,100%,100%,100%\n\
+         [WALLX]\nWall=yes\nStrength=1\nDamageLevels=1\n",
+    );
+    let mut rules = crate::rules::ruleset::RuleSet::from_ini(&ini).expect("wall rules");
+    rules.general.fix_original_bugs = fix;
+    assert_eq!(rules.detaches_destroyed_wall_targets(), fix);
+    let registry = crate::rules::overlay_types::OverlayTypeRegistry::from_ini(&ini, None);
+    let mut sim = Simulation::new();
+    let firer_id = sim.substrate.allocate_stable_id();
+    insert_entity(&mut sim, firer_id, EntityCategory::Unit);
+    {
+        let firer = sim.substrate.entities.get_mut(firer_id).unwrap();
+        firer.set_type_ref_for_test(sim.interner.intern("FIRER"));
+        sim.substrate
+            .entities
+            .attack_target_mut_for_test(firer_id)
+            .unwrap()
+            .set_for_test(Some(TargetKind::Cell(4, 1)));
+    }
+    let cells = (0..4)
+        .flat_map(|ry| (0..6).map(move |rx| common_raw_terrain_cell(rx, ry, 1, false)))
+        .collect();
+    sim.map.resolved_terrain = Some(ResolvedTerrainGrid::from_cells(6, 4, cells));
+    let mut overlay = crate::sim::overlay_grid::OverlayGrid::new(6, 4);
+    overlay.place_overlay(4, 1, registry.id_for_name("WALLX").unwrap(), 0);
+    sim.map.overlay_grid = Some(overlay);
 
     let wave_id = sim.substrate.allocate_stable_id();
     let mut wave = Wave::new_owned(
@@ -547,15 +685,6 @@ fn wave_tail_consumes_wall_roll_before_mandatory_cliff_chance_roll() {
         wave,
     );
 
-    *sim.scenario_rng = crate::sim::rng::SimRng::new(0x57_41_4c_4c);
-    let mut expected = sim.scenario_rng.clone();
-    // Ares WaveClass_DamageCell_Wall (1005D7A0, hook 0x75F46E) leaves the
-    // wall to a `Wall=yes` warhead; WH is not one, so no wall roll.
-    if !rules.ares() {
-        let _wall_roll = expected.next_range_u32_inclusive(0, 100);
-    }
-    let _cliff_chance_roll = expected.next_range_u32_inclusive(0, 99);
-
     assert!(sim.object_ai_visit_one(
         wave_id,
         Some(&rules),
@@ -565,15 +694,22 @@ fn wave_tail_consumes_wall_roll_before_mandatory_cliff_chance_roll() {
         },
     ));
 
-    assert_eq!(sim.scenario_rng.logical_state(), expected.logical_state());
-    assert!(
-        sim.map
-            .resolved_terrain
-            .as_ref()
-            .unwrap()
-            .is_destroyable_cliff(4, 1)
+    assert_eq!(
+        sim.map.overlay_grid.as_ref().unwrap().cell(4, 1).overlay_id,
+        None,
+        "the wave destroyed the wall"
     );
-    assert!(sim.map.dynamic_terrain_cells.is_empty());
+    let target = sim
+        .substrate
+        .entities
+        .attack_target(firer_id)
+        .unwrap()
+        .target();
+    if fix {
+        assert_eq!(target, None, "the sweep drops the vanished wall");
+    } else {
+        assert_eq!(target, Some(TargetKind::Cell(4, 1)));
+    }
 }
 
 #[test]
@@ -616,15 +752,15 @@ fn assert_direct_fatal_death_weapon_starts_crater(bridge: bool) {
             cells.push(cell);
         }
     }
-    *sim.map.resolved_terrain = Some(ResolvedTerrainGrid::from_cells(10, 10, cells));
-    *sim.map.overlay_grid = Some(crate::sim::overlay_grid::OverlayGrid::new(10, 10));
-    *sim.map.smudge_grid = Some(crate::sim::smudge_grid::SmudgeGrid::new(10, 10));
-    *sim.ore_growth_state = crate::sim::ore_growth::OreGrowthState::new(10, 10);
+    sim.map.resolved_terrain = Some(ResolvedTerrainGrid::from_cells(10, 10, cells));
+    sim.map.overlay_grid = Some(crate::sim::overlay_grid::OverlayGrid::new(10, 10));
+    sim.map.smudge_grid = Some(crate::sim::smudge_grid::SmudgeGrid::new(10, 10));
+    sim.ore_growth_state = crate::sim::ore_growth::OreGrowthState::new(10, 10);
     let victim_id = sim.substrate.allocate_stable_id();
     insert_entity(&mut sim, victim_id, EntityCategory::Unit);
-    let victim = sim.substrate.entities.get_mut(victim_id).unwrap();
+    let (victim, health) = sim.substrate.entities.get_mut_with_health(victim_id).unwrap();
     victim.set_type_ref_for_test(sim.interner.intern("VICTIM"));
-    victim.health = Health::new(1);
+    *health = Health::new(1);
     assert!(matches!(
         sim.try_reveal_entity(victim_id, common_raw_request(4, 5, 0, 128, 128)),
         RevealOutcome::Revealed { .. }
@@ -643,8 +779,10 @@ fn assert_direct_fatal_death_weapon_starts_crater(bridge: bool) {
         insert_entity(&mut sim, firer_id, EntityCategory::Unit);
         let firer = sim.substrate.entities.get_mut(firer_id).unwrap();
         firer.set_type_ref_for_test(sim.interner.intern("FIRER"));
-        firer
-            .attack_target
+        sim.substrate
+            .entities
+            .attack_target_mut_for_test(firer_id)
+            .unwrap()
             .set_for_test(Some(TargetKind::Entity(victim_id)));
         let wave_id = sim.substrate.allocate_stable_id();
         let mut wave = Wave::new_owned(
@@ -685,11 +823,256 @@ fn assert_direct_fatal_death_weapon_starts_crater(bridge: bool) {
             },
         ));
     }
-    assert!(!sim.substrate.entities.get(victim_id).unwrap().is_alive());
+    assert!(!sim.substrate.entities.is_alive(victim_id));
     let crater = rules.smudge_types.find_by_name("CR1").unwrap();
     assert_eq!(
         sim.map.smudge_grid.as_ref().unwrap().cell(4, 5).type_id,
         Some(crater),
         "nested DeathWeapon starts its crater before direct caller returns, without a later effects drain",
+    );
+}
+
+/// Phobos `WaveClass_DamageAI_AmbientDamageWarhead` (`0x75F39D`) and
+/// `WaveClass_DamageAI_AmbientDamageIgnoreTarget` (`0x75F415`):
+/// `AmbientDamage.Warhead=` replaces `Warhead=` for every receiver of the
+/// cell, `AmbientDamage.IgnoreTarget=` (weapon, else `[General]`) keeps the
+/// wave's own target out of the ambient damage, and Phobos off leaves both
+/// keys dormant. Returns `(FIRST, SECOND, TARGET)` damage taken.
+#[test]
+fn wave_ambient_damage_warhead_and_ignore_target_follow_the_phobos_keys() {
+    let wave_damage = |general: &str, weapon_extra: &str| {
+        let rules = crate::rules::ruleset::RuleSet::from_ini(
+            &crate::rules::ini_parser::IniFile::from_str(&format!(
+                "{general}[InfantryTypes]\n\
+                     [VehicleTypes]\n0=FIRST\n1=SECOND\n2=TARGET\n3=FIRER\n\
+                     [AircraftTypes]\n[BuildingTypes]\n\
+                     [Warheads]\n0=WH\n1=WH2\n\
+                     [FIRST]\nStrength=100\nArmor=flak\n\
+                     [SECOND]\nStrength=100\nArmor=none\n\
+                     [TARGET]\nStrength=100\nArmor=none\n\
+                     [FIRER]\nStrength=100\nArmor=light\nPrimary=SONIC\n\
+                     [SONIC]\nDamage=4\nAmbientDamage=10\nWarhead=WH\nIsSonic=yes\n\
+                     {weapon_extra}\
+                     [WH]\nCellSpread=0\nPercentAtMax=1\n\
+                     Verses=100%,100%,100%,100%,100%,100%,100%,100%,100%,100%,100%\n\
+                     [WH2]\nCellSpread=0\nPercentAtMax=1\n\
+                     Verses=0%,0%,0%,0%,0%,0%,0%,0%,0%,0%,0%\n"
+            )),
+        )
+        .expect("Wave ambient damage fixture");
+
+        let mut sim = Simulation::new();
+        let mut place = |name: &str, cell: (u16, u16)| {
+            let id = sim.substrate.allocate_stable_id();
+            insert_entity(&mut sim, id, EntityCategory::Unit);
+            sim.substrate
+                .entities
+                .get_mut(id)
+                .unwrap()
+                .set_type_ref_for_test(sim.interner.intern(name));
+            assert!(matches!(
+                sim.try_reveal_entity(id, common_raw_request(cell.0, cell.1, 0, 128, 128)),
+                RevealOutcome::Revealed { .. }
+            ));
+            id
+        };
+        let second_id = place("SECOND", (4, 5));
+        let first_id = place("FIRST", (4, 5));
+        let target_id = place("TARGET", (5, 5));
+        let firer_id = sim.substrate.allocate_stable_id();
+        insert_entity(&mut sim, firer_id, EntityCategory::Unit);
+        {
+            let firer = sim.substrate.entities.get_mut(firer_id).unwrap();
+            firer.set_type_ref_for_test(sim.interner.intern("FIRER"));
+            sim.substrate
+                .entities
+                .attack_target_mut_for_test(firer_id)
+                .unwrap()
+                .set_for_test(Some(TargetKind::Entity(target_id)));
+        }
+        let wave_id = sim.substrate.allocate_stable_id();
+        let mut wave = Wave::new_owned(
+            0,
+            firer_id,
+            TargetKind::Entity(target_id),
+            ProjectileCoord::new(4 * 256, 5 * 256, 0),
+            ProjectileCoord::new(6 * 256, 5 * 256, 0),
+        );
+        wave.set_active_geometry_for_test(false);
+        wave.set_decaying_for_test(true);
+        wave.set_fade_in_for_test(NativeF64Bits::from_bits(0x3fa9_9999_a000_0000));
+        wave.set_fade_out_for_test(NativeF64Bits::from_bits(0x3fa9_9999_a000_0000));
+        wave.replace_recorded_cells(vec![
+            WaveRecordedCell::real(4, 5),
+            WaveRecordedCell::real(5, 5),
+        ]);
+        admit_wave(
+            &mut sim.substrate,
+            &mut sim.terrain_objects,
+            &mut sim.lifecycle_test_events,
+            &mut sim.projectiles,
+            &mut sim.waves,
+            sim.map.smudge_grid.as_ref(),
+            wave_id,
+            wave,
+        );
+        sim.active_wave_links.link(firer_id, wave_id);
+        sim.lifecycle_test_events.clear();
+        assert!(sim.object_ai_visit_one(wave_id, Some(&rules), &mut ObjectAiCtx::default()));
+        let damage = |id| 100 - sim.substrate.entities.health(id).unwrap().current();
+        (damage(first_id), damage(second_id), damage(target_id))
+    };
+
+    let stock = wave_damage("[General]\nPhobos=no\n", "");
+    assert!(
+        stock.0 > 0 && stock.1 > 0 && stock.2 > 0,
+        "stock damages both cells: {stock:?}"
+    );
+    let warhead = wave_damage("[General]\nPhobos=yes\n", "AmbientDamage.Warhead=WH2\n");
+    assert_eq!(
+        warhead,
+        (0, 0, 0),
+        "AmbientDamage.Warhead=WH2 (0% verses) replaces WH on every receiver"
+    );
+    assert_eq!(
+        wave_damage("[General]\nPhobos=no\n", "AmbientDamage.Warhead=WH2\n",),
+        stock,
+        "Phobos=no keeps AmbientDamage.Warhead dormant"
+    );
+
+    let ignored = wave_damage(
+        "[General]\nPhobos=yes\n",
+        "AmbientDamage.IgnoreTarget=yes\n",
+    );
+    assert_eq!(
+        (ignored.0 > 0, ignored.1 > 0, ignored.2),
+        (true, true, 0),
+        "the weapon's IgnoreTarget skips the wave's own target"
+    );
+    assert_eq!(
+        wave_damage("[General]\nPhobos=no\n", "AmbientDamage.IgnoreTarget=yes\n",),
+        stock,
+        "Phobos=no keeps AmbientDamage.IgnoreTarget dormant"
+    );
+
+    let global = wave_damage(
+        "[General]\nPhobos=yes\nAmbientDamage.IgnoreTarget=yes\n",
+        "",
+    );
+    assert_eq!(
+        (global.0 > 0, global.1 > 0, global.2),
+        (true, true, 0),
+        "[General] AmbientDamage.IgnoreTarget is the inherited default"
+    );
+    let overridden = wave_damage(
+        "[General]\nPhobos=yes\nAmbientDamage.IgnoreTarget=yes\n",
+        "AmbientDamage.IgnoreTarget=no\n",
+    );
+    assert!(
+        overridden.2 > 0,
+        "a weapon's own IgnoreTarget=no overrides the global yes"
+    );
+}
+
+/// `WaveClass_DamageAI_AmbientDamageIgnoreTarget` (`0x75F415`) compares the
+/// wave's `Target` against every `ObjectClass*` receiver, TerrainObject
+/// included, so a terrain target stays undamaged while other cell receivers
+/// still take ambient damage.
+#[test]
+fn wave_ignore_target_skips_terrain_receiver() {
+    let wave_hits = |general: &str| {
+        let rules = crate::rules::ruleset::RuleSet::from_ini(
+            &crate::rules::ini_parser::IniFile::from_str(&format!(
+                "{general}[InfantryTypes]\n\
+                 [VehicleTypes]\n0=UNIT\n1=FIRER\n\
+                 [TerrainTypes]\n0=TREE\n\
+                 [Warheads]\n0=WH\n\
+                 [UNIT]\nStrength=100\nArmor=none\n\
+                 [FIRER]\nStrength=100\nArmor=light\nPrimary=SONIC\n\
+                 [TREE]\nStrength=100\nArmor=wood\n\
+                 [SONIC]\nDamage=4\nAmbientDamage=10\nWarhead=WH\nIsSonic=yes\n\
+                 [WH]\nCellSpread=0\nPercentAtMax=1\nWood=yes\n\
+                 Verses=100%,100%,100%,100%,100%,100%,100%,100%,100%,100%,100%\n"
+            )),
+        )
+        .expect("Wave terrain target fixture");
+
+        let mut sim = Simulation::new();
+        let tree_id = sim.substrate.allocate_stable_id();
+        sim.terrain_objects.insert_constructed(
+            crate::sim::terrain_object::TerrainObjectState::for_test(
+                tree_id,
+                sim.interner.intern("TREE"),
+                5,
+                5,
+            ),
+            false,
+        );
+        sim.terrain_objects.add_to_cell(tree_id, (5, 5));
+        let unit_id = sim.substrate.allocate_stable_id();
+        insert_entity(&mut sim, unit_id, EntityCategory::Unit);
+        sim.substrate
+            .entities
+            .get_mut(unit_id)
+            .unwrap()
+            .set_type_ref_for_test(sim.interner.intern("UNIT"));
+        assert!(matches!(
+            sim.try_reveal_entity(unit_id, common_raw_request(4, 5, 0, 128, 128)),
+            RevealOutcome::Revealed { .. }
+        ));
+        let firer_id = sim.substrate.allocate_stable_id();
+        insert_entity(&mut sim, firer_id, EntityCategory::Unit);
+        {
+            let firer = sim.substrate.entities.get_mut(firer_id).unwrap();
+            firer.set_type_ref_for_test(sim.interner.intern("FIRER"));
+            sim.substrate
+                .entities
+                .attack_target_mut_for_test(firer_id)
+                .unwrap()
+                .set_for_test(Some(TargetKind::Entity(tree_id)));
+        }
+        let wave_id = sim.substrate.allocate_stable_id();
+        let mut wave = Wave::new_owned(
+            0,
+            firer_id,
+            TargetKind::Entity(tree_id),
+            ProjectileCoord::new(4 * 256, 5 * 256, 0),
+            ProjectileCoord::new(6 * 256, 5 * 256, 0),
+        );
+        wave.set_active_geometry_for_test(false);
+        wave.set_decaying_for_test(true);
+        wave.set_fade_in_for_test(NativeF64Bits::from_bits(0x3fa9_9999_a000_0000));
+        wave.set_fade_out_for_test(NativeF64Bits::from_bits(0x3fa9_9999_a000_0000));
+        wave.replace_recorded_cells(vec![
+            WaveRecordedCell::real(4, 5),
+            WaveRecordedCell::real(5, 5),
+        ]);
+        admit_wave(
+            &mut sim.substrate,
+            &mut sim.terrain_objects,
+            &mut sim.lifecycle_test_events,
+            &mut sim.projectiles,
+            &mut sim.waves,
+            sim.map.smudge_grid.as_ref(),
+            wave_id,
+            wave,
+        );
+        sim.active_wave_links.link(firer_id, wave_id);
+        sim.lifecycle_test_events.clear();
+        assert!(sim.object_ai_visit_one(wave_id, Some(&rules), &mut ObjectAiCtx::default()));
+        let unit_damage = 100 - sim.substrate.entities.health(unit_id).unwrap().current();
+        let tree_damage = 100 - sim.terrain_objects.get(tree_id).unwrap().health();
+        (unit_damage > 0, tree_damage > 0)
+    };
+
+    assert_eq!(
+        wave_hits("[General]\nPhobos=yes\nAmbientDamage.IgnoreTarget=yes\n"),
+        (true, false),
+        "a terrain target is skipped by IgnoreTarget while other receivers are hit"
+    );
+    assert_eq!(
+        wave_hits("[General]\nPhobos=yes\nAmbientDamage.IgnoreTarget=no\n"),
+        (true, true),
+        "IgnoreTarget=no still damages the terrain target"
     );
 }

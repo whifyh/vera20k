@@ -12,33 +12,9 @@ use crate::sim::scenario_session::ScenarioSession;
 use crate::sim::superweapon::invulnerability::{InvulnKind, InvulnerabilityState};
 use crate::sim::timer::CdTimer;
 
-const IMPACT_CURTAIN_FRAMES: i32 = 15;
-
 pub(crate) use super::battlefield_assist::battlefield_assist_mode as assist_mode;
 
-/// A weather-control storm can keep striking until its last cloud manifests.
-#[derive(
-    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize,
-)]
-pub(crate) struct StormSource(pub InternedId, pub i32, pub (i16, i16));
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct SuperweaponDamage {
-    pub(crate) owner: InternedId,
-    pub(crate) frames: i32,
-    pub(crate) storm: Option<StormSource>,
-}
-
-impl SuperweaponDamage {
-    pub(crate) fn impact(owner: InternedId) -> Self {
-        Self {
-            owner,
-            frames: IMPACT_CURTAIN_FRAMES,
-            storm: None,
-        }
-    }
-}
-
+pub(crate) use vera20k_sim_world::sim::combat::damage_event::{StormSource, SuperweaponDamage};
 #[derive(Debug, Clone, Hash, serde::Serialize, serde::Deserialize)]
 pub(super) struct SuperweaponCurtain {
     start: i32,
@@ -95,7 +71,7 @@ pub(crate) fn protect_from_superweapon(
     let frames = damage.frames.max(1);
     let curtains = &mut assist.superweapon_curtains;
     if let Some(entry) = curtains.get_mut(&victim)
-        && let Some(state) = target.invulnerability.as_mut()
+        && let Some(state) = target.invulnerability_mut()
         && entry.owns(Some(state))
     {
         entry.storms.extend(damage.storm);
@@ -103,8 +79,7 @@ pub(crate) fn protect_from_superweapon(
         entry.start = state.timer().start_frame();
         entry.frames = state.timer().duration();
     } else if !target
-        .invulnerability
-        .as_ref()
+        .invulnerability()
         .is_some_and(|state| state.is_active(frame))
     {
         let entry = SuperweaponCurtain {
@@ -112,7 +87,7 @@ pub(crate) fn protect_from_superweapon(
             frames,
             storms: damage.storm.into_iter().collect(),
         };
-        target.invulnerability = Some(InvulnerabilityState::new(
+        *target.invulnerability_slot_mut() = Some(InvulnerabilityState::new(
             entry.timer(),
             InvulnKind::IronCurtain,
         ));
@@ -126,7 +101,7 @@ impl super::BattlefieldAssist {
     pub(crate) fn has_superweapon_curtain(&self, target: &GameEntity) -> bool {
         self.superweapon_curtains
             .get(&target.stable_id())
-            .is_some_and(|entry| entry.owns(target.invulnerability.as_ref()))
+            .is_some_and(|entry| entry.owns(target.invulnerability()))
     }
 }
 
@@ -155,20 +130,17 @@ impl Simulation {
                 let Some(entity) = entities.get_mut(*id) else {
                     return false;
                 };
-                if !entry.owns(entity.invulnerability.as_ref()) {
+                if !entry.owns(entity.invulnerability()) {
                     return false;
                 }
                 if protected != Some(entity.owner()) {
-                    entity.invulnerability = None;
+                    entity.set_invulnerability(None);
                     return false;
                 }
                 entry
                     .storms
                     .retain(|source| storms.has_pending_damage(*source));
-                let state = entity
-                    .invulnerability
-                    .as_mut()
-                    .expect("owned curtain exists");
+                let state = entity.invulnerability_mut().expect("owned curtain exists");
                 if !entry.storms.is_empty() {
                     state.extend_assisted_curtain(frame, 2);
                     entry.start = state.timer().start_frame();
@@ -178,9 +150,7 @@ impl Simulation {
             });
     }
 
-    pub(crate) fn battlefield_superweapon_immunity_for_save(
-        &self,
-    ) -> Option<SavedSuperweaponImmunity> {
+    pub(crate) fn battlefield_superweapon_immunity_for_save(&self) -> Option<SavedSuperweaponImmunity> {
         if !self.battlefield_assist_mode() {
             return None;
         }
@@ -219,10 +189,7 @@ impl Simulation {
         })
     }
 
-    pub(crate) fn restore_battlefield_superweapon_immunity(
-        &mut self,
-        saved: SavedSuperweaponImmunity,
-    ) {
+    pub(crate) fn restore_battlefield_superweapon_immunity(&mut self, saved: SavedSuperweaponImmunity) {
         if !self.battlefield_assist_mode() {
             return;
         }

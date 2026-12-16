@@ -286,7 +286,16 @@ pub(super) fn register_logic_object(
     if !kind.joins_logic() {
         return false;
     }
-    if substrate.logic.try_push(stable_id, kind).is_err() {
+    let entity_slot = if kind == ObjectKind::Entity {
+        substrate.entities.slot_of(stable_id)
+    } else {
+        None
+    };
+    if substrate
+        .logic
+        .try_push_with_slot(stable_id, kind, entity_slot)
+        .is_err()
+    {
         return false;
     }
     #[cfg(any(test, feature = "test-support"))]
@@ -358,6 +367,50 @@ pub(super) fn unregister_logic_object(
         kind,
         false,
     );
+    true
+}
+
+/// Phobos `TerrainClass_FireOut_Crumbling`/`TakeDamage_NowDead_Add`
+/// (`0x71C6EE`/`0x71BB2C`): keep the zero-health object in Logic, play
+/// `CrumblingSound` once and let `tick_terrain_object_ai` run the native
+/// two-frame Stage timer to `Frames / 2`.
+pub(crate) fn begin_terrain_crumbling(
+    session: &ScenarioSession,
+    interner: &StringInterner,
+    terrain_objects: &mut TerrainObjectStore,
+    substrate: &mut ObjectSubstrate,
+    lifecycle_test_events: &mut LifecycleTestEvents,
+    projectiles: &mut ProjectileStore,
+    waves: &mut WaveStore,
+    smudge_grid: Option<&SmudgeGrid>,
+    sound_events: &mut FrameChannel<SimSoundEvent>,
+    rules: &RuleSet,
+    stable_id: u64,
+) -> bool {
+    let now = session.binary_frame() as i32;
+    let Some((type_ref, coordinate)) = terrain_objects.begin_crumbling(stable_id, now) else {
+        return false;
+    };
+    let registered = register_logic_object(
+        substrate,
+        terrain_objects,
+        lifecycle_test_events,
+        projectiles,
+        waves,
+        smudge_grid,
+        stable_id,
+    );
+    if !registered {
+        return false;
+    }
+    if let Some(terrain_type) = rules.terrain_object_type_case_insensitive(interner.resolve(type_ref))
+        && let Some(sound) = terrain_type.crumbling_sound()
+    {
+        sound_events.emit(crate::sim::world::SimSoundEvent::voc_at_world_coord(
+            rules.sound_name(sound),
+            coordinate.into(),
+        ));
+    }
     true
 }
 
@@ -517,6 +570,18 @@ pub(crate) fn conceal_anim(
     smudge_grid: Option<&SmudgeGrid>,
     stable_id: u64,
 ) -> bool {
+    // `AnimClass::Limbo` clears `Map[PositionCoord].IsAnimAttached` only for
+    // an `IsVeins` type. The flag is one bit on the cell, so any such
+    // animation leaving clears it even when another vein attack remains.
+    if let Some(anim) = substrate.anims.get(stable_id)
+        && anim.runtime().is_veins
+    {
+        let cell = (
+            crate::util::lepton::lepton_to_cell_packed(anim.world_coord().x) as u16,
+            crate::util::lepton::lepton_to_cell_packed(anim.world_coord().y) as u16,
+        );
+        terrain_objects.detach_vein_anim(cell);
+    }
     substrate.display.remove(stable_id);
     substrate.anims.conceal_presentation(stable_id);
     substrate.mark_anim_display(stable_id, false);
@@ -762,7 +827,12 @@ pub(crate) fn register_terrain_object(
     let joins_logic = rules
         .terrain_object_type_case_insensitive(interner.resolve(terrain.type_ref()))
         .is_some_and(|terrain_type| {
-            terrain.joins_logic_on_unlimbo(terrain_type, session.rule_policy(), rules.ares_form())
+            terrain.joins_logic_on_unlimbo(
+                terrain_type,
+                session.rule_policy(),
+                rules.ares_form(),
+                rules.phobos(),
+            )
         });
     // Terrain ctor71BC76 reveals at the retained type-adjusted coordinate;
     // Object5F4260 selects Ground even on elevated cells.
@@ -1064,29 +1134,30 @@ impl Simulation {
         stable_id: u64,
         mut context: UninitContext<'_>,
     ) -> bool {
-        let represented = matches!(
-            classify_object(
-                &self.substrate.logic,
-                &self.substrate.entities,
-                &self.substrate.anims,
-                &self.substrate.voxel_anims,
-                &self.substrate.spotlights,
-                &self.substrate.particle_systems,
-                &self.terrain_objects,
-                &self.projectiles,
-                &self.waves,
-                self.map.smudge_grid.as_ref(),
-                stable_id
-            ),
-            Some(ObjectKind::Terrain | ObjectKind::Projectile | ObjectKind::Wave)
+        let kind = classify_object(
+            &self.substrate.logic,
+            &self.substrate.entities,
+            &self.substrate.anims,
+            &self.substrate.voxel_anims,
+            &self.substrate.spotlights,
+            &self.substrate.particle_systems,
+            &self.terrain_objects,
+            &self.projectiles,
+            &self.waves,
+            self.map.smudge_grid.as_ref(),
+            stable_id,
         );
-        if !represented {
+        if !matches!(
+            kind,
+            Some(ObjectKind::Terrain | ObjectKind::Projectile | ObjectKind::Wave)
+        ) {
             return false;
         }
-        if self
-            .terrain_objects
-            .get(stable_id)
-            .is_some_and(|terrain| terrain.object_alive())
+        if kind == Some(ObjectKind::Terrain)
+            && self
+                .terrain_objects
+                .get(stable_id)
+                .is_some_and(|terrain| terrain.object_alive())
         {
             // ObjectUnInit5F6616 and ObjectLimbo5F4D61 announce while this
             // instance is retained. TerrainLimbo71C930 unlinks only its ID;
@@ -1125,42 +1196,11 @@ impl Simulation {
             }
             self.terrain_objects.finish_uninit(stable_id);
         }
-        if classify_object(
-            &self.substrate.logic,
-            &self.substrate.entities,
-            &self.substrate.anims,
-            &self.substrate.voxel_anims,
-            &self.substrate.spotlights,
-            &self.substrate.particle_systems,
-            &self.terrain_objects,
-            &self.projectiles,
-            &self.waves,
-            self.map.smudge_grid.as_ref(),
-            stable_id,
-        ) == Some(ObjectKind::Projectile)
-        {
-            // `ObjectClass::UnInit @ 0x005F65F0` broadcasts the bullet's
-            // expiry before it leaves Logic; an anim riding it ends
-            // (`AnimClass::PointerExpired @ 0x00425150`, `+0x17C`).
+        if kind == Some(ObjectKind::Projectile) {
             self.notify_pointer_expired(stable_id, context.reborrow());
-            // ObjectLimbo5F4D61 repeats DetachAll before removing the fired
-            // Bullet's membership. The later scalar destructor repeats once.
             self.notify_pointer_expired(stable_id, context);
         }
-        if classify_object(
-            &self.substrate.logic,
-            &self.substrate.entities,
-            &self.substrate.anims,
-            &self.substrate.voxel_anims,
-            &self.substrate.spotlights,
-            &self.substrate.particle_systems,
-            &self.terrain_objects,
-            &self.projectiles,
-            &self.waves,
-            self.map.smudge_grid.as_ref(),
-            stable_id,
-        ) != Some(ObjectKind::Terrain)
-        {
+        if kind != Some(ObjectKind::Terrain) {
             detach_custom_sound(
                 &mut self.sound_events,
                 &self.object_custom_sounds,
@@ -1195,6 +1235,50 @@ impl Simulation {
     ) -> bool {
         if !finalizing.contains(&lethal.stable_id) {
             return false;
+        }
+        // Phobos `TerrainTypeExt::PlayDestroyEffects` runs from the lethal
+        // `TerrainClass::Take_Damage` arm (`0x0071BB2C`) while the object and
+        // its type are still retained, before the UnInit announcements below.
+        let destroy_effect = self.terrain_objects.get(lethal.stable_id).map(|terrain| {
+            let coord = terrain.world_coord();
+            (
+                self.interner.resolve(terrain.type_ref()).to_string(),
+                crate::sim::anim_class::AnimWorldCoord {
+                    x: coord.x,
+                    y: coord.y,
+                    z: coord.z,
+                },
+            )
+        });
+        if let Some((type_name, coord)) = destroy_effect {
+            let object_placement_scope_depth = self.object_placement_scope_depth();
+            crate::sim::combat::destruction_effects::play_terrain_destroy_effects(
+                object_placement_scope_depth,
+                &mut self.substrate,
+                &mut self.interner,
+                &mut self.terrain_objects,
+                &self.ore_growth_config,
+                &mut self.ore_growth_state,
+                &self.session,
+                &mut self.scenario_rng,
+                &mut self.native_unique_ids,
+                &mut self.lifecycle_test_events,
+                &self.receiver_fixture,
+                &mut self.sound_events,
+                &mut self.projectiles,
+                &mut self.waves,
+                &mut self.houses,
+                &self.effect_anims,
+                &mut self.map.resolved_terrain,
+                &self.map.shared_cell_dummy,
+                &mut self.map.overlay_grid,
+                &mut self.map.smudge_grid,
+                &mut self.dirty_cells,
+                &mut self.alpha_shapes,
+                context.rules(),
+                &type_name,
+                coord,
+            );
         }
         // 71BB69->5F5311 precedes ordinary UnInit's5F6616/5F4D61.
         // Repeated announcements do not rematch a repaired Bullet.

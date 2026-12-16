@@ -198,7 +198,7 @@ fn a_temporal_warp_start_on_a_building_raises_event6_on_its_house_tags() {
             .entities
             .get(tank)
             .unwrap()
-            .temporal
+            .temporal()
             .chain_head(),
         Some(first)
     );
@@ -216,7 +216,7 @@ fn a_temporal_warp_start_on_a_building_raises_event6_on_its_house_tags() {
             .entities
             .get(hq)
             .unwrap()
-            .temporal
+            .temporal()
             .chain_head(),
         Some(second)
     );
@@ -285,7 +285,7 @@ fn warning_precedes_house_tag_alliance_change(temporal: bool) {
         &mut sim.house_alliances,
         &mut sim.sound_events,
         &sim.projectiles,
-        &sim.team_script_vm,
+        &*sim.team_script_vm,
         &mut sim.houses,
         &mut sim.reveal_viewers,
         &sim.map,

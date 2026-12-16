@@ -12,19 +12,19 @@ use crate::render::surface_line::{
 /// A frame-local range in the shared line upload. Display parents and the
 /// later Tactical effects pass replay their own ranges against the live Z.
 #[derive(Debug, Default, Clone, Copy)]
-pub(crate) struct SurfaceLineBatch {
+pub struct SurfaceLineBatch {
     start: usize,
     end: usize,
 }
 
 impl SurfaceLineBatch {
-    pub(crate) fn is_empty(self) -> bool {
+    pub fn is_empty(self) -> bool {
         self.start == self.end
     }
 }
 
-/// One ordered store. `a_sample` addresses the logical pixel whose tactical
-/// A the GPU reads ([`a_sample`]); a point (mode 6) carries its signed
+/// Whole-map views can span more than 32767 world pixels. Keep both A
+/// coordinates intact. A point (mode 6) carries its signed
 /// channels in `strength`, `destination_weight` and `source_x`.
 #[repr(C)]
 #[derive(Clone, Copy, Default, bytemuck::Pod, bytemuck::Zeroable)]
@@ -32,7 +32,7 @@ struct Operation {
     z: u32,
     strength: i32,
     rgb: u32,
-    a_sample: u32,
+    a_sample: [i32; 2],
     mode: u32,
     destination_weight: i32,
     gate_x: i32,
@@ -41,19 +41,12 @@ struct Operation {
     source_y: i32,
 }
 
-// Ten scalars:40-byte storage-array stride in Rust and WGSL, without hidden
+// Eleven scalars: 44-byte storage-array stride in Rust and WGSL, without hidden
 // vec2 padding. https://www.w3.org/TR/WGSL/#alignment-and-size
-const _: () = assert!(std::mem::size_of::<Operation>() == 40);
+const _: () = assert!(std::mem::size_of::<Operation>() == 44);
 
 fn packed_rgb(rgb: [u8; 3]) -> u32 {
     u32::from(rgb[0]) | (u32::from(rgb[1]) << 8) | (u32::from(rgb[2]) << 16)
-}
-
-/// A logical pixel as the shader's A address, two i16. Pixels beyond i16
-/// clamp to pixels that are still off the plane, which read 127.
-fn a_sample(point: [i32; 2]) -> u32 {
-    let [x, y] = point.map(|v| v.clamp(i16::MIN.into(), i16::MAX.into()) as i16 as u16);
-    u32::from(x) | (u32::from(y) << 16)
 }
 
 /// Opaque stores over a rectangle clipped to the logical surface; with an A
@@ -71,8 +64,8 @@ fn opaque_rect(
     for py in y..y + h {
         for px in x..x + w {
             let (mode, sample) = match a_offset {
-                Some([dx, dy]) => (10, a_sample([px + dx, py + dy])),
-                None => (4, 0),
+                Some([dx, dy]) => (10, [px + dx, py + dy]),
+                None => (4, [0; 2]),
             };
             emit(&[(
                 [px, py],
@@ -141,7 +134,7 @@ fn raster_draw(
                         Operation {
                             mode: 11,
                             rgb: added[0] as u32,
-                            a_sample: added[1] as u32,
+                            a_sample: [added[1], 0],
                             gate_y: added[2],
                             strength: scale[0],
                             destination_weight: scale[1],
@@ -178,7 +171,7 @@ fn raster_draw(
                     strength: point.rgb[0],
                     destination_weight: point.rgb[1],
                     source_x: point.rgb[2],
-                    a_sample: a_sample(screen),
+                    a_sample: screen,
                     mode: 6,
                     ..Default::default()
                 },
@@ -218,7 +211,7 @@ fn raster_draw(
             viewport.z_origin_y,
             |pair| {
                 // Both stores read the primary's A, and skip together on 0.
-                let sample = a_sample(pair[0].primary);
+                let sample = pair[0].primary;
                 // A pair must use the SAME primary depth sample. Sample the
                 // logical primary's center after presentation zoom, never the
                 // secondary output's depth. Native parity is zoom1.
@@ -274,7 +267,7 @@ fn raster_draw(
                 z: u32::from(pixel.z),
                 rgb,
                 strength,
-                a_sample: a_sample(sample),
+                a_sample: sample,
                 mode,
                 ..Default::default()
             },
@@ -348,12 +341,13 @@ fn operation_word(index: u32) -> u32 {
     return textureLoad(operation_table, fallback_table_texel(index), 0).r;
 }
 fn operation_at(index: u32) -> Operation {
-    let base = index * 10u;
+    let base = index * 11u;
     return Operation(operation_word(base), bitcast<i32>(operation_word(base + 1u)),
-        operation_word(base + 2u), operation_word(base + 3u), operation_word(base + 4u),
-        bitcast<i32>(operation_word(base + 5u)), bitcast<i32>(operation_word(base + 6u)),
-        bitcast<i32>(operation_word(base + 7u)), bitcast<i32>(operation_word(base + 8u)),
-        bitcast<i32>(operation_word(base + 9u)));
+        operation_word(base + 2u), bitcast<i32>(operation_word(base + 3u)),
+        bitcast<i32>(operation_word(base + 4u)), operation_word(base + 5u),
+        bitcast<i32>(operation_word(base + 6u)), bitcast<i32>(operation_word(base + 7u)),
+        bitcast<i32>(operation_word(base + 8u)), bitcast<i32>(operation_word(base + 9u)),
+        bitcast<i32>(operation_word(base + 10u)));
 }",
     );
     // GLSL ES 3.00 has no integer mix(), naga's lowering of vector select.
@@ -488,7 +482,7 @@ pub(super) struct SurfaceLineGpu {
     bound_a_view: Option<wgpu::TextureView>,
     batches: Vec<Prepared>,
     active: usize,
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     test_operation_limit: Option<usize>,
     work: Vec<([i32; 2], Operation)>,
     /// Derived solely from work's output points; clear on every upload,
@@ -627,7 +621,7 @@ impl SurfaceLineGpu {
             bound_a_view: None,
             batches: Vec::new(),
             active: 0,
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-support"))]
             test_operation_limit: None,
             work: Vec::new(),
             written: Default::default(),
@@ -787,15 +781,15 @@ impl SurfaceLineGpu {
 }
 
 impl TerrainDrawRenderer {
-    #[cfg(test)]
-    pub(crate) fn set_surface_line_operation_limit(&mut self, limit: Option<usize>) {
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn set_surface_line_operation_limit(&mut self, limit: Option<usize>) {
         self.surface_lines.test_operation_limit = limit;
     }
 
     /// Bind the A plane later surface-line draws read, or the neutral 127
     /// without one (sandbox, no world). Cached by the plane's view, which
     /// stays the same until a resize.
-    pub(crate) fn bind_surface_line_a(
+    pub fn bind_surface_line_a(
         &mut self,
         device: &wgpu::Device,
         source: Option<&crate::render::shroud_buffer::ShroudBuffer>,
@@ -812,8 +806,8 @@ impl TerrainDrawRenderer {
 
     /// Bind an A plane of `size` logical pixels holding `a` at each, for
     /// tests that drive surface lines without a world.
-    #[cfg(test)]
-    pub(crate) fn bind_surface_line_a_fixture(
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn bind_surface_line_a_fixture(
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
@@ -831,7 +825,7 @@ impl TerrainDrawRenderer {
     }
 
     /// Recycle the derived upload ranges before preparing this composite.
-    pub(crate) fn begin_surface_lines(&mut self) {
+    pub fn begin_surface_lines(&mut self) {
         self.surface_lines.active = 0;
         self.surface_lines.work.clear();
         self.surface_lines.written.clear();
@@ -839,7 +833,7 @@ impl TerrainDrawRenderer {
 
     /// Prepare only actual raster operations; empty frames allocate/upload nothing.
     /// Native exactness is zoom1. Other zooms expand the same logical pixels.
-    pub(crate) fn prepare_surface_lines(
+    pub fn prepare_surface_lines(
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
@@ -860,7 +854,7 @@ impl TerrainDrawRenderer {
         let size = [targets.source_color.width(), targets.source_color.height()];
         let limit = operation_limit(device).min(1_048_576);
         assert!(limit >= 2, "the native pair must fit one storage binding");
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-support"))]
         let limit = self
             .surface_lines
             .test_operation_limit
@@ -987,7 +981,7 @@ impl TerrainDrawRenderer {
     /// its chunks' scissors, which hold each output pixel and the gate and
     /// displaced-source pixels its snapshot covers. `None` when it draws no
     /// pixel.
-    pub(crate) fn surface_line_footprint(&self, range: SurfaceLineBatch) -> Option<[u32; 4]> {
+    pub fn surface_line_footprint(&self, range: SurfaceLineBatch) -> Option<[u32; 4]> {
         self.surface_lines.batches[range.start..range.end]
             .iter()
             .map(|chunk| chunk.scissor)
@@ -1004,7 +998,7 @@ impl TerrainDrawRenderer {
     /// each chunk still observes its own range's earlier chunks. Ranges drawn
     /// together must have pairwise disjoint [`Self::surface_line_footprint`]s:
     /// none may read another's output in the same pair.
-    pub(crate) fn draw_surface_lines(
+    pub fn draw_surface_lines(
         &mut self,
         encoder: &mut wgpu::CommandEncoder,
         color: &wgpu::TextureView,
@@ -1092,10 +1086,6 @@ impl TerrainDrawRenderer {
 mod tests;
 
 #[cfg(all(test, tests_render_s_z))]
-#[path = "laser_tests.rs"]
-mod laser_tests;
-
-#[cfg(all(test, tests_render_s_z))]
 #[path = "electric_bolt_tests.rs"]
 mod electric_bolt_tests;
 
@@ -1107,9 +1097,9 @@ mod radiation_beam_tests;
 #[path = "radial_indicator_gpu_tests.rs"]
 mod radial_indicator_tests;
 
-#[cfg(all(test, tests_render_s_z))]
+#[cfg(any(test, feature = "test-support"))]
 #[path = "welding_gpu_tests.rs"]
-mod welding_tests;
+pub mod welding_tests;
 
 #[cfg(all(test, tests_render_s_z))]
 #[path = "spotlight_tests.rs"]

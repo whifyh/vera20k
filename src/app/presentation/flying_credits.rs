@@ -13,6 +13,8 @@ use crate::{
 
 struct CreditText {
     coord: ProjectileCoord,
+    /// Screen pixels added after the centred anchor.
+    pixel_offset: [i32; 2],
     text: String,
     rgb: [u8; 3],
     life: i32,
@@ -21,32 +23,54 @@ struct CreditText {
 }
 
 #[derive(Default)]
-pub(crate) struct FlyingCredits {
+pub struct FlyingCredits {
     live: Vec<CreditText>,
 }
 
 impl FlyingCredits {
     ///10044497..1004459D has already consumed the pending sum/deadline.
     /// Test visibility at GetCoords BEFORE adding the text's height lift.
-    pub(crate) fn admit(&mut self, sim: ClientWorld<'_>, rules: &RuleSet, event: BountyText) {
-        let Some(viewer) = sim.session().current_house() else {
+    pub fn admit(&mut self, sim: ClientWorld<'_>, rules: &RuleSet, event: BountyText) {
+        let observer_view = sim.session().is_observer_view();
+        let viewer = sim.session().active_player_view_house();
+        if !observer_view && viewer.is_none() {
             return;
-        };
+        }
         let Some(terrain) = sim.resolved_terrain() else {
             return;
         };
-        let cells = crate::map::resolved_terrain::NativeCellQuery::isolated(terrain);
-        if crate::sim::vision::point_is_shrouded(
-            sim.fog(),
-            &cells,
-            viewer,
-            DriveCoord {
-                x: event.coord.x,
-                y: event.coord.y,
-                z: event.coord.z,
-            },
-        ) {
-            return;
+        if let Some(viewer) = viewer {
+            let cells = crate::map::resolved_terrain::NativeCellQuery::isolated(terrain);
+            if crate::sim::vision::point_is_shrouded(
+                sim.fog(),
+                &cells,
+                viewer,
+                DriveCoord {
+                    x: event.coord.x,
+                    y: event.coord.y,
+                    z: event.coord.z,
+                },
+            ) {
+                return;
+            }
+            if let Some(display_to) = event.display_to {
+                let source = event
+                    .display_owner
+                    .or_else(|| sim.entities().get(event.entity_id).map(|actor| actor.owner()));
+                let Some(source) = source else {
+                    return;
+                };
+                if !crate::sim::combat::can_target_house(
+                    display_to,
+                    source,
+                    viewer,
+                    sim.houses(),
+                    sim.house_alliances(),
+                    sim.interner(),
+                ) {
+                    return;
+                }
+            }
         }
         let Some(actor) = sim.entities().get(event.entity_id) else {
             return;
@@ -54,14 +78,14 @@ impl FlyingCredits {
         let observer = super::instances::observer_draw_context(
             sim,
             actor,
-            Some(sim.interner().resolve(viewer)),
-            Some(viewer),
+            viewer.map(|v| sim.interner().resolve(v)),
+            viewer,
             Some(rules),
         );
         if actor.visual_character(
             observer.cloaking_stages,
             observer.invisible,
-            actor.seldom.discovery.owned_by_current_house(),
+            !observer_view && actor.seldom.discovery.owned_by_current_house(),
             VisualCharacterQuery::screen(
                 true,
                 observer.observer_present,
@@ -86,6 +110,7 @@ impl FlyingCredits {
         coord.z = coord.z.wrapping_add(event.z_offset);
         self.live.push(CreditText {
             coord,
+            pixel_offset: event.pixel_offset,
             text,
             // Native RGB literals1009E814/1009E810, packed by10015830.
             rgb: if positive { [0, 255, 0] } else { [255, 0, 0] },
@@ -142,6 +167,10 @@ impl FlyingCredits {
             // before Tactical's text pass. Keep glyph size/rise in frame pixels
             // while placing the anchor on the same zoomed map point.
             let (x, y) = shifted(((x - camera[0]) * zoom, (y - camera[1]) * zoom), offset);
+            let (x, y) = (
+                x + record.pixel_offset[0] as f32,
+                y + record.pixel_offset[1] as f32,
+            );
             let [left, top, width, height] = viewport.map(|side| side as f32);
             if x >= left && y >= top && x < left + width && y < top + height {
                 let rise = (record.life - 70).min(0);
@@ -194,6 +223,9 @@ mod tests {
                 z: 0,
             },
             z_offset: 256,
+            display_to: None,
+            display_owner: None,
+            pixel_offset: [0, 0],
         };
         let mut credits = FlyingCredits::default();
         credits.admit(sim.client_world(), &rules, event);

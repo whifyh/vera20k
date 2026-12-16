@@ -48,8 +48,8 @@ fn fire_admission_preserves_flat_projectile_layer_through_save_and_retirement() 
         ).unwrap();
         assert_eq!(rules.projectile("TESTPROJ").unwrap().flat, flat);
         let mut entities = EntityStore::new();
-        entities.insert(make_entity(1, "SHOOTER", 5, 5, 300));
-        entities.insert(make_entity(2, "TARGET", 8, 5, 500));
+        insert_live(&mut entities, make_entity(1, "SHOOTER", 5, 5, 300));
+        insert_live(&mut entities, make_entity(2, "TARGET", 8, 5, 500));
         let mut interner = test_interner();
         install_entity_attack_target_for_test(&mut entities, 1, 2);
         align_attackers_to_targets(&mut entities);
@@ -57,11 +57,11 @@ fn fire_admission_preserves_flat_projectile_layer_through_save_and_retirement() 
         assert_eq!(fire.projectile_spawns.len(), 1);
         assert_eq!(fire.projectile_spawns[0].flat, flat);
         let mut sim = crate::sim::world::Simulation::new();
-        *sim.interner = interner;
+        sim.interner = interner;
         // Preserve the real firer and target identities across the save.
         assert_eq!(sim.substrate.allocate_stable_id(), 1);
         assert_eq!(sim.substrate.allocate_stable_id(), 2);
-        *sim.substrate.entities = entities;
+        sim.substrate.entities = entities;
         let id = sim.substrate.allocate_stable_id();
         sim.admit_projectile(id, fire.projectile_spawns[0]);
         let layer = if flat {
@@ -95,15 +95,15 @@ fn persistent_projectile_delays_damage_across_save_load_continuation() {
         ProjectileDelivery { .. }
     ));
     let mut entities = EntityStore::new();
-    entities.insert(make_entity(1, "SHOOTER", 5, 5, 300));
-    entities.insert(make_entity(2, "TARGET", 8, 5, 500));
+    insert_live(&mut entities, make_entity(1, "SHOOTER", 5, 5, 300));
+    insert_live(&mut entities, make_entity(2, "TARGET", 8, 5, 500));
     let mut interner = test_interner();
     install_entity_attack_target_for_test(&mut entities, 1, 2);
 
     let mut scenario_rng = SimRng::new(1);
     align_attackers_to_targets(&mut entities);
     let fire = tick(&mut entities, &rules, &mut interner, 0, &mut scenario_rng);
-    assert_eq!(entities.get(2).unwrap().health.current(), 500);
+    assert_eq!(entities.health(2).unwrap().current(), 500);
     assert_eq!(fire.projectile_spawns.len(), 1);
 
     let mut sim = crate::sim::world::Simulation::new();
@@ -173,7 +173,7 @@ fn persistent_projectile_delays_damage_across_save_load_continuation() {
         &mut scenario_rng,
         &mut SimRng::new(1),
     );
-    assert_eq!(entities.get(2).unwrap().health.current(), 490);
+    assert_eq!(entities.health(2).unwrap().current(), 490);
 }
 
 /// One Inviso bullet's detonation draws in the frame's tail: the anim
@@ -195,6 +195,8 @@ fn inviso_detonation_draws(
     let _ = crate::sim::projectile::projectile_next_cluster_coord(
         crate::map::cell_index::CellGrid::Retail,
         ProjectileCoord::new(0, 0, 0),
+        0x100,
+        0x200,
         rng,
     );
     effect
@@ -223,12 +225,12 @@ fn a_flak_burst_goes_off_where_fire_moved_it() {
     initialize_fixture_anim_types(&mut rules);
     let altitude = 1_177;
     let mut store = EntityStore::new();
-    store.insert(make_entity(1, "SHOOTER", 5, 5, 300));
+    insert_live(&mut store, make_entity(1, "SHOOTER", 5, 5, 300));
     let mut aircraft = make_entity(2, "TARGET", 8, 5, 500);
     aircraft
         .position
         .set_exact_z_leptons_for_test(Some(altitude));
-    store.insert(aircraft);
+    insert_live(&mut store, aircraft);
     let mut interner = test_interner();
     install_entity_attack_target_for_test(&mut store, 1, 2);
     let centre = |cell: i32| cell * 256 + 128;
@@ -237,6 +239,7 @@ fn a_flak_burst_goes_off_where_fire_moved_it() {
         crate::sim::projectile::launch::bullet_fire_flak_placement(
             ProjectileCoord::new(centre(5), centre(5), 0),
             target,
+            0,
             rules.combat_damage.ballistic_scatter,
             rules.weapon("GUN").unwrap().range_leptons,
             rng,
@@ -294,13 +297,16 @@ fn gsi_08_06_homing_launch_uses_one_lepton_and_stores_speed_as_the_ceiling() {
 
     let mut store = EntityStore::new();
     let mut shooter = make_entity_owned(1, "LNCHR", 5, 5, 300, "Soviet");
-    shooter.body_facing.snap(0x0000, 0);
     shooter.barrel_facing = Some(crate::sim::movement::facing_class::FacingClass::new(
         0x4000, 0,
     ));
-    store.insert(shooter);
+    insert_live(&mut store, shooter);
+    store.body_facing_mut_for_test(1).unwrap().snap(0x0000, 0);
     let _ = test_intern("HTNK");
-    store.insert(make_entity_owned(2, "HTNK", 8, 5, 2000, "Americans"));
+    insert_live(
+        &mut store,
+        make_entity_owned(2, "HTNK", 8, 5, 2000, "Americans"),
+    );
     let mut interner = test_interner();
     install_entity_attack_target_for_test(&mut store, 1, 2);
 
@@ -366,7 +372,7 @@ fn gsi_08_08_special_arm_suppresses_damage_but_keeps_the_detonation_tail() {
     fn run(rules: &RuleSet, warhead_name: &str) -> TailOutcome {
         let mut interner = test_interner();
         let mut entities = EntityStore::new();
-        entities.insert(make_entity(10, "TARGET", 8, 5, 200));
+        insert_live(&mut entities, make_entity(10, "TARGET", 8, 5, 200));
         let warhead_ref = interner.intern(warhead_name);
         let detonation = ProjectileDetonation {
             projectile_id: 1,
@@ -496,6 +502,121 @@ fn clusters_scatter_around_the_impact() {
     }
 }
 
+/// Phobos `0x4687F8`: the Inviso flak placement reads its own
+/// `Nullable<Leptons>` scatter bounds and takes the hook's third Scenario
+/// draw plus float magnitude calculation.
+#[test]
+fn phobos_inviso_flak_scatter_uses_phobos_bounds_and_draws() {
+    let rules = RuleSet::from_ini(&IniFile::from_str(
+        "[General]\nPhobos=yes\n\
+         [InfantryTypes]\n\
+         [VehicleTypes]\n0=ART\n\
+         [AircraftTypes]\n\
+         [BuildingTypes]\n\
+         [ART]\nStrength=100\nPrimary=GUN\n\
+         [GUN]\nDamage=10\nRange=4\nProjectile=FlakP\nWarhead=Blast\n\
+         [FlakP]\nFlakScatter=yes\nInviso=yes\n\
+         BallisticScatter.Min=1\nBallisticScatter.Max=2\n\
+         [Warheads]\n0=Blast\n[Animations]\n\
+         [Blast]\nVerses=100%,100%,100%,100%,100%,100%,100%,100%,100%,100%,100%\n",
+    ))
+    .expect("Phobos flak rules");
+    assert!(rules.phobos(), "Phobos=yes switches the extension on");
+    let weapon = rules.weapon("GUN").expect("GUN");
+    let projectile = rules.projectile("FlakP").expect("FlakP");
+    let default_max = rules.combat_damage.ballistic_scatter;
+    assert_eq!(
+        projectile.phobos_flak_scatter_bounds(default_max),
+        (256, 512),
+        "the Phobos bounds are the parsed keys, not the stock defaults"
+    );
+    let origin = ProjectileCoord::new(0, 0, 0);
+    let target = ProjectileCoord::new(1, 1, 0);
+    let mut rng = SimRng::new(97_531);
+    let mut expected_rng = rng.clone();
+    let placement = super::projectile_delivery::inviso_fire_placement(
+        &mut rng, &rules, true, weapon, projectile, origin, target,
+    );
+    let expected = crate::sim::projectile::launch::bullet_fire_flak_placement_phobos(
+        origin,
+        target,
+        256,
+        512,
+        default_max,
+        weapon.range_leptons,
+        &mut expected_rng,
+    );
+    assert_eq!(placement, expected);
+    assert_eq!(rng.logical_state(), expected_rng.logical_state());
+}
+
+/// Phobos `ClusterScatter.Min/Max` reach the runtime cluster loop, not only
+/// the ProjectileType parser.
+#[test]
+fn phobos_cluster_scatter_reads_custom_bounds() {
+    let mut rules = RuleSet::from_ini(&IniFile::from_str(
+        "[General]\nPhobos=yes\n\
+         [InfantryTypes]\n\
+         [VehicleTypes]\n0=LAUNCHER\n\
+         [AircraftTypes]\n\
+         [BuildingTypes]\n\
+         [LAUNCHER]\nStrength=100\nPrimary=ClusterGun\n\
+         [ClusterGun]\nDamage=10\nProjectile=ClusterP\nWarhead=Blast\n\
+         [ClusterP]\nCluster=5\nClusterScatter.Min=3\nClusterScatter.Max=4\n\
+         [Warheads]\n0=Blast\n[Animations]\n0=EXPLOSML\n\
+         [Blast]\nAnimList=EXPLOSML\n\
+         Verses=100%,100%,100%,100%,100%,100%,100%,100%,100%,100%,100%\n",
+    ))
+    .expect("custom cluster rules");
+    initialize_fixture_anim_types(&mut rules);
+    assert_eq!(
+        rules.projectile("ClusterP").unwrap().cluster_scatter_min,
+        3 * 256
+    );
+    let mut interner = test_interner();
+    let mut entities = EntityStore::new();
+    let impact = ProjectileCoord::new(40 * 256 + 64, 50 * 256 + 200, 0);
+    let detonation = ProjectileDetonation {
+        projectile_id: 1,
+        source_id: 77,
+        target: ProjectileTarget::Cell { rx: 40, ry: 50 },
+        impact,
+        payload: payload_from_weapon(
+            10,
+            interner.intern("Blast"),
+            interner.intern("ClusterGun"),
+            &rules,
+            &mut interner,
+        ),
+        reason: ProjectileDetonationReason::ReachedTarget,
+    };
+    let mut trace = FixtureTrace::default();
+    emit_detonations(
+        &[detonation],
+        &mut entities,
+        &rules,
+        &mut interner,
+        false,
+        &mut SimRng::new(11),
+        Some(&mut trace),
+    );
+    let points: Vec<(i32, i32)> = trace
+        .constructed_anims
+        .iter()
+        .map(|effect| (effect.world_coord.x, effect.world_coord.y))
+        .collect();
+    assert_eq!(points.len(), 5);
+    assert_eq!(points[0], (impact.x, impact.y));
+    for &(x, y) in &points[1..] {
+        let (dx, dy) = (f64::from(x - impact.x), f64::from(y - impact.y));
+        let distance = dx.hypot(dy);
+        assert!(
+            (767.0..=1026.0).contains(&distance),
+            "each later cluster lies 3..4 cells (768..1024 leptons) from the impact, got {distance}"
+        );
+    }
+}
+
 /// GSI-08.33 — `DirectRocker` is the chain's only conditional arm.
 ///
 /// `BulletClass::DetonateAtCoord @ 0x0046978e` tests the flag, then
@@ -529,7 +650,7 @@ fn gsi_08_33_direct_rocker_only_claims_a_vehicle_target() {
         let mut entities = EntityStore::new();
         let mut target = make_entity(10, type_ref, 8, 5, 200);
         target.set_category_for_test(category);
-        entities.insert(target);
+        insert_live(&mut entities, target);
         let detonation = ProjectileDetonation {
             projectile_id: 1,
             source_id: 77,

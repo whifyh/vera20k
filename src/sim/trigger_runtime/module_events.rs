@@ -16,7 +16,7 @@
 //! stock repeat behavior: a repeating trigger fires on every check its
 //! condition holds.
 
-use vera20k_wasm_ext::triggers::EventDef;
+use vera20k_wasm_ext_abi::triggers::EventDef;
 
 use super::{AresEventSource, TagEventInput};
 use crate::map::events::EventCondition;
@@ -27,7 +27,7 @@ use crate::sim::houses::Houses;
 use crate::sim::intern::StringInterner;
 use crate::sim::power_system::PowerStates;
 use crate::sim::scenario_session::ScenarioSession;
-use crate::sim::team_script_vm::TeamScriptVm;
+use crate::sim::teams::TeamRoster;
 use crate::sim::trigger_runtime::TriggerRuntime;
 use crate::sim::trigger_runtime::ares::ares_has_occurred;
 use crate::sim::trigger_runtime::events::house_event_holds;
@@ -36,10 +36,11 @@ use crate::sim::trigger_runtime::untriggered::stock_team_type_name;
 
 /// How a stock event reaches module triggers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum StockClass {
+pub enum StockClass {
     /// Delivered on a bound object through the object Tag funnel.
     Object,
-    /// Delivered on a bound cell by the foot's per-cell Tag raise.
+    /// Delivered on a bound cell by its cell Tag raise: the foot's
+    /// per-cell arrival (25, 26) or a bridge collapse's span walk (31).
     Cell,
     /// Raised with no object at its site, to global triggers.
     Global,
@@ -53,12 +54,12 @@ pub(crate) enum StockClass {
 /// (62..88) only when Ares plays, which `trigger_create` checks. The others
 /// answer `Unsupported` at `trigger_create`; `sim::ext_modules::events`
 /// lists them and why.
-pub(crate) const fn stock_class(kind: i32) -> Option<StockClass> {
+pub const fn stock_class(kind: i32) -> Option<StockClass> {
     use StockClass::*;
     Some(match kind {
         1..=4 | 6 | 7 | 29 | 34 | 35 | 38..=44 | 48 | 49 => Object,
         62..=74 | 79 | 80 | 83..=85 => Object,
-        25 | 26 => Cell,
+        25 | 26 | 31 => Cell,
         23 | 50 | 75..=77 => Global,
         5 | 8..=12 | 15..=22 | 30 | 32 | 52 | 55..=58 | 78 | 81 | 82 => House,
         13 | 14 | 27 | 28 | 36 | 37 | 45..=47 | 60 | 61 | 86 => Logic,
@@ -70,7 +71,7 @@ pub(crate) const fn stock_class(kind: i32) -> Option<StockClass> {
 /// source, and the non-Techno source Ares passes), which the Ares
 /// predicates read.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct StockInput {
+pub struct StockInput {
     pub(crate) actor: Option<u64>,
     pub(crate) source: Option<u64>,
     pub(crate) ares_source: Option<AresEventSource>,
@@ -86,20 +87,20 @@ impl StockInput {
 
 /// Stock events whose `value` is a house array index, read as the house the
 /// condition is about (appendix 4.1 "value house").
-pub(crate) const fn value_names_house(kind: i32) -> bool {
+pub const fn value_names_house(kind: i32) -> bool {
     matches!(kind, 5 | 9 | 10 | 11 | 30 | 44 | 55 | 56 | 58)
 }
 
 /// Stock events whose `value` is a house index or −1 for any, compared with
 /// the acting object's house, which the record retains (1, 25, 26).
-pub(crate) const fn value_filters_actor_house(kind: i32) -> bool {
+pub const fn value_filters_actor_house(kind: i32) -> bool {
     matches!(kind, 1 | 25 | 26)
 }
 
 /// Whether a polled stock event is checked on `frame`: House Tags poll on
 /// signed `Frame % 8 == 0` (HouseClass::Update `0x004F8F87`), Logic Tags
 /// every frame (Logic55AFB0).
-pub(crate) fn stock_poll_due(kind: i32, frame: u32) -> bool {
+pub fn stock_poll_due(kind: i32, frame: u32) -> bool {
     match stock_class(kind) {
         Some(StockClass::House) => (frame as i32) % 8 == 0,
         Some(StockClass::Logic) => true,
@@ -108,30 +109,30 @@ pub(crate) fn stock_poll_due(kind: i32, frame: u32) -> bool {
 }
 
 /// What a stock event reads for one module trigger firing.
-pub(crate) struct StockReading<'a> {
-    pub(crate) def: &'a EventDef,
+pub struct StockReading<'a> {
+    pub def: &'a EventDef,
     /// The event's subject and other object (creation serials, 0 for none).
-    pub(crate) subject: u64,
-    pub(crate) other: u64,
+    pub subject: u64,
+    pub other: u64,
     /// What the raise handed the Tag funnel.
-    pub(crate) input: StockInput,
+    pub input: StockInput,
     /// The trigger's house for this firing (array index).
-    pub(crate) trigger_house: Option<u32>,
+    pub trigger_house: Option<u32>,
     /// The frame polling counts from (`ElapsedTime`).
-    pub(crate) poll_start: u32,
+    pub poll_start: u32,
     /// The name of the type `def.id` names: a TechnoType for 60, 61 and
     /// Ares' typed events, a SuperWeaponType for Ares 77.
-    pub(crate) type_name: Option<&'a str>,
+    pub type_name: Option<&'a str>,
 }
 
 /// Whether stock event `reading.def` holds, and the house the record
 /// carries for it (`Hs` in appendix 4.1; `None` keeps the trigger's
 /// house). The caller has matched the raised kind.
-pub(crate) fn module_stock_event_holds(
+pub fn module_stock_event_holds(
     entities: &EntityStore,
     interner: &StringInterner,
     session: &ScenarioSession,
-    teams: &TeamScriptVm,
+    teams: &dyn TeamRoster,
     houses: &Houses,
     terrain: Option<&ResolvedTerrainGrid>,
     power_states: &PowerStates,
@@ -218,6 +219,9 @@ pub(crate) fn module_stock_event_holds(
         // the Scenario crate byte, which is cleared before the module
         // phase).
         50 => (true, None),
+        // The collapse reaching the bound cell is the condition
+        // (HasOccurred's event-31 arm only matches the raised kind).
+        31 => (true, None),
         8 => (true, reading.trigger_house),
         _ if stock_class(kind) == Some(StockClass::Object) => (true, None),
         _ if stock_class(kind) == Some(StockClass::House) => {

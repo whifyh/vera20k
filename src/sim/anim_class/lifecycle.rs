@@ -97,7 +97,7 @@ pub(crate) fn destroy_anim(
 
 impl Simulation {
     /// [`destroy_anim_with_context`] on the world's owners, for callers that hold the world.
-    pub(crate) fn destroy_anim_with_context(&mut self, id: AnimId, rules: &RuleSet) {
+    pub fn destroy_anim_with_context(&mut self, id: AnimId, rules: &RuleSet) {
         destroy_anim_with_context(
             self.object_placement_scope_depth(),
             &mut self.substrate,
@@ -126,9 +126,88 @@ impl Simulation {
             rules,
         )
     }
+
+    /// [`scalar_delete_anim`] on the world's owners, for a synchronous
+    /// `UnInit` a shield's `KillAnim` reaches.
+    pub(crate) fn scalar_delete_anim(&mut self, id: AnimId) {
+        scalar_delete_anim(
+            &mut self.substrate,
+            &mut self.terrain_objects,
+            &mut self.fog,
+            &mut self.sound_events,
+            &mut self.projectiles,
+            &mut self.waves,
+            &mut self.expiry_listeners,
+            self.map.smudge_grid.as_ref(),
+            &mut self.alpha_shapes,
+            id,
+        );
+    }
 }
 
-pub(crate) fn destroy_anim_with_context(
+/// Fast retirement for pure presentation local animations that have no shared
+/// holders, slots, terrain owners, or Ares alpha lights. Returns `true` when
+/// handled (including already-queued or missing local ids).
+pub(super) fn try_destroy_presentation_anim(
+    substrate: &mut ObjectSubstrate,
+    interner: &StringInterner,
+    sounds: &mut FrameChannel<SimSoundEvent>,
+    resolved_terrain: Option<&ResolvedTerrainGrid>,
+    id: AnimId,
+    rules: &RuleSet,
+    mark_completed: bool,
+) -> bool {
+    if !is_local_anim_id(id) {
+        return false;
+    }
+    if substrate.anims.local_delete_queued(id) {
+        return true;
+    }
+    let Some(anim) = substrate.anims.get(id) else {
+        return true;
+    };
+    if !anim.is_presentation()
+        || anim.owner_terrain.is_some()
+        || anim.attached_bullet.is_some()
+        || anim.building_slot.is_some()
+        || anim.damage_fire_slot.is_some()
+        || anim.in_logic_vector
+        || (rules.ares()
+            && interner
+                .anim_type_config(anim.type_id, rules)
+                .is_some_and(|config| !config.alpha_image.is_empty()))
+    {
+        return false;
+    }
+    let world = if anim.owner_entity.is_some() {
+        anim_world_coords(anim, &substrate.entities, resolved_terrain)
+    } else {
+        anim.world_coord
+    };
+    let stop_sound = (!anim.no_effects()).then_some(anim.stop_sound_id).flatten();
+    let detached = anim.owner_entity.map(|_| {
+        (
+            world,
+            anim.display
+                .marked_on_map
+                .then(|| substrate.display.unshared_order()),
+        )
+    });
+    substrate
+        .anims
+        .retire_presentation(id, detached, mark_completed);
+    sounds.emit(SimSoundEvent::ObjectSoundReleased { owner: id });
+    if let Some(stop_sound_id) = stop_sound {
+        sounds.emit(SimSoundEvent::AnimationStopped {
+            anim_id: id,
+            stop_sound_id: Some(stop_sound_id),
+            world,
+        });
+    }
+    true
+}
+
+pub fn destroy_anim_with_context(
     object_placement_scope_depth: u32,
     substrate: &mut ObjectSubstrate,
     interner: &mut StringInterner,
@@ -155,7 +234,19 @@ pub(crate) fn destroy_anim_with_context(
     id: AnimId,
     rules: &RuleSet,
 ) {
-    if substrate.pending_delete.contains_object(&id) || substrate.anims.local_delete_queued(id) {
+    if is_local_anim_id(id) {
+        if try_destroy_presentation_anim(
+            substrate,
+            interner,
+            sounds,
+            resolved_terrain.as_ref(),
+            id,
+            rules,
+            false,
+        ) {
+            return;
+        }
+    } else if substrate.pending_delete.contains_object(&id) {
         return;
     }
     // `AnimClass::GetCoords @ 0x00422BE0` — the sound plays at the anim's
@@ -403,6 +494,7 @@ pub(crate) fn set_anim_owner_object(
         substrate.anims.set_owner_entity(id, None);
         let anim = substrate.anims.get_mut(id).expect("live Anim");
         anim.world_coord = absolute;
+        anim.owner_dead_on_attach = false;
         if marked {
             submit_anim_display(substrate, interner, id, rules);
         }
@@ -428,23 +520,25 @@ pub(crate) fn set_anim_owner_object(
         substrate.display.remove(id);
         // A presentation anim leaves the owner's flag alone
         // (`AnimConstructorInput::Presentation`).
-        if !substrate
+        let presentation = substrate
             .anims
             .get(id)
-            .is_some_and(AnimObject::is_presentation)
-        {
+            .is_some_and(AnimObject::is_presentation);
+        if !presentation {
             substrate
                 .entities
                 .get_mut(owner_id)
                 .expect("the resolved Anim owner remains stored")
                 .set_attached_anim_flag(true);
         }
+        let owner_dead_on_attach = presentation && !substrate.entities.is_object_alive(owner_id);
         let anim = substrate.anims.get_mut(id).expect("live Anim");
         anim.world_coord = AnimWorldCoord {
             x: anim.world_coord.x.wrapping_sub(owner_coord.x),
             y: anim.world_coord.y.wrapping_sub(owner_coord.y),
             z: anim.world_coord.z.wrapping_sub(owner_coord.z),
         };
+        anim.owner_dead_on_attach = owner_dead_on_attach;
         substrate.anims.set_owner_entity(id, Some(owner_id));
         submit_anim_display(substrate, interner, id, rules);
     }
@@ -481,8 +575,8 @@ pub(crate) fn submit_anim_display(
 }
 
 impl Simulation {
-    #[cfg(test)]
-    pub(crate) fn anim_display_layer(
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn anim_display_layer(
         &self,
         id: AnimId,
         rules: &RuleSet,
@@ -612,21 +706,19 @@ pub(super) fn intern_presentation_chain<'r>(
     }
 }
 
-/// Whether presentation anim `id` rides an owner its UnInit has ended.
+/// Whether a presentation anim lost its owner or the owner no longer exists.
 pub(crate) fn presentation_anim_orphaned(
     entities: &EntityStore,
     anims: &AnimStore,
     id: AnimId,
 ) -> bool {
-    anims
-        .get(id)
-        .filter(|anim| anim.is_presentation())
-        .and_then(|anim| anim.owner_entity)
-        .is_some_and(|owner| {
-            entities
-                .get(owner)
-                .is_none_or(|entity| !entity.lifecycle.object_alive())
-        })
+    anims.get(id).is_some_and(|anim| {
+        anim.is_presentation()
+            && (anim.runtime.inactive
+                || anim
+                    .owner_entity
+                    .is_some_and(|owner| !entities.is_object_alive(owner)))
+    })
 }
 
 impl Simulation {
@@ -697,7 +789,12 @@ pub(crate) fn anim_owner_coords(
             z: centre.z,
         });
     }
-    Some(anim_owner_world_coords(entities.get(owner_id)?, terrain))
+    let (owner, owner_status) = entities.get_with_status(owner_id)?;
+    Some(anim_owner_world_coords(
+        owner,
+        owner_status.on_bridge(),
+        terrain,
+    ))
 }
 
 /// Anim Destroy's owner callback (Techno710410 -> Object5F6DA0) clears
@@ -907,9 +1004,9 @@ impl crate::sim::world::ObjectSubstrate {
             .and_then(|anim| anim.damage_fire_slot.take());
         if let Some((owner, slot)) = link
             && let Some(entity) = self.entities.get_mut(owner)
-            && entity.damage_fires.anim_ids[usize::from(slot)] == Some(id)
+            && entity.damage_fires().anim_ids[usize::from(slot)] == Some(id)
         {
-            entity.damage_fires.anim_ids[usize::from(slot)] = None;
+            entity.damage_fires_mut().anim_ids[usize::from(slot)] = None;
         }
     }
     pub(crate) fn mark_anim_display(&mut self, id: AnimId, marked: bool) {
@@ -1019,8 +1116,54 @@ impl crate::sim::world::ObjectSubstrate {
         anim.owner_house = Some(house);
         true
     }
+    /// `Phobos AnimExt::SetInvoker` (`Ext/Anim/Body.cpp:28-45`): store the
+    /// invoker Techno and its House together.
+    pub(crate) fn set_anim_invoker(
+        &mut self,
+        id: AnimId,
+        invoker: Option<u64>,
+        house: Option<InternedId>,
+    ) -> bool {
+        let Some(anim) = self.anims.get_mut(id) else {
+            return false;
+        };
+        anim.invoker = invoker;
+        anim.invoker_house = house;
+        true
+    }
+
+    /// Phobos `AnimTypeExt::ProcessDestroyAnims`' death-unit facts
+    /// (`Ext/AnimType/Body.cpp:55-70`): `FromDeathUnit` and the inherited
+    /// facing/turret facts a `CreateUnit` anim consumes.
+    pub(crate) fn set_anim_death_facts(
+        &mut self,
+        id: AnimId,
+        from_death_unit: bool,
+        facing: Option<u8>,
+        has_turret: bool,
+        turret_facing: Option<u16>,
+    ) -> bool {
+        let Some(anim) = self.anims.get_mut(id) else {
+            return false;
+        };
+        anim.from_death_unit = from_death_unit;
+        anim.death_unit_facing = facing;
+        anim.death_unit_has_turret = has_turret;
+        anim.death_unit_turret_facing = turret_facing;
+        true
+    }
+
     /// `0x00424C90`: store `+0x17C`, the bullet whose expiry ends the anim.
     pub(crate) fn set_anim_attached_bullet(&mut self, id: AnimId, bullet: Option<u64>) -> bool {
         self.anims.set_attached_bullet(id, bullet)
+    }
+
+    /// Kratos `SetAnimCreater`: store the anim's creator Techno id.
+    pub(crate) fn set_anim_kratos_creator(&mut self, id: AnimId, creator: Option<u64>) -> bool {
+        let Some(anim) = self.anims.get_mut(id) else {
+            return false;
+        };
+        anim.kratos_creator = creator;
+        true
     }
 }

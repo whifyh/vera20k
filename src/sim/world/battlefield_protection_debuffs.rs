@@ -127,10 +127,7 @@ impl Simulation {
         Ok(())
     }
 
-    pub(crate) fn restore_battlefield_debuffs(
-        &mut self,
-        mut debuffs: BTreeMap<u64, ProtectionDebuffs>,
-    ) {
+    pub(crate) fn restore_battlefield_debuffs(&mut self, mut debuffs: BTreeMap<u64, ProtectionDebuffs>) {
         if !self.battlefield_assist_mode() {
             return;
         }
@@ -144,7 +141,14 @@ impl Simulation {
             status.weakened_until = status
                 .weakened_until
                 .filter(|until| until.wrapping_sub(frame) <= super::PROTECTION_EFFECT_FRAMES);
-            let Some(actor) = self.substrate.entities.get_mut_if(id, live_assist_subject) else {
+            let Some(actor) = self
+                .substrate
+                .entities
+                .get(id)
+                .filter(|a| live_assist_subject(&self.substrate.entities, a))
+                .map(|_| ())
+                .and_then(|_| self.substrate.entities.get_mut(id))
+            else {
                 return false;
             };
             actor.set_battlefield_weakened(status.is_weakened());
@@ -169,7 +173,7 @@ impl Simulation {
             .substrate
             .entities
             .get(attacker)
-            .filter(|actor| live_assist_subject(actor))
+            .filter(|actor| live_assist_subject(&self.substrate.entities, actor))
         else {
             return;
         };
@@ -221,16 +225,17 @@ impl Simulation {
             .battlefield_assist
             .debuffs
             .retain(|&id, status| {
-                let Some(actor) = self
+                let Some(_) = self
                     .substrate
                     .entities
                     .get(id)
-                    .filter(|actor| live_assist_subject(actor))
+                    .filter(|actor| live_assist_subject(&self.substrate.entities, actor))
                 else {
                     return false;
                 };
                 if let Some(poison) = &mut status.poison {
-                    let damage = poison.damage(frame, actor.health.current());
+                    let damage =
+                        poison.damage(frame, self.substrate.entities.health(id).unwrap().current());
                     if damage > 0 {
                         hits.push((id, damage));
                     }
@@ -266,7 +271,7 @@ impl Simulation {
                     .substrate
                     .entities
                     .get(id)
-                    .filter(|actor| live_assist_subject(actor))
+                    .filter(|actor| live_assist_subject(&self.substrate.entities, actor))
                 else {
                     continue;
                 };

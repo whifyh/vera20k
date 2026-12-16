@@ -59,15 +59,32 @@ impl Simulation {
         rules: &RuleSet,
         owner: InternedId,
         sw_type_id: InternedId,
+        preferred_building: Option<u64>,
         cell: (u16, u16),
         overlays: Option<&OverlayTypeRegistry>,
         effects: &mut FrameEffects<'_>,
     ) -> bool {
+        // The building chosen on the left support powers bar may be lost or
+        // have fired by the time its launch runs (another launch inside the
+        // command delay): the order runs as a stock SPECIAL_PLACE, which
+        // launches the next charged shot. With none charged that is the stock
+        // click on an uncharged Super, refusal and defense alerts included.
+        let preferred_building = preferred_building.filter(|&bid| {
+            super_instance(&mut self.super_weapons, owner, sw_type_id)
+                .is_some_and(|instance| instance.is_building_ready(bid))
+        });
         if rules.ares_form()
             && rules.super_weapon_uses_ai_targeting(self.interner.resolve(sw_type_id))
         {
             let launched = super::ai_fire::fire_extension_automatic(
-                self, rules, owner, sw_type_id, overlays, effects, true,
+                self,
+                rules,
+                owner,
+                sw_type_id,
+                preferred_building,
+                overlays,
+                effects,
+                true,
             );
             if !launched {
                 // Ares SPECIAL_PLACE10038ECA..10038EE0 prints CannotFire
@@ -80,7 +97,17 @@ impl Simulation {
             }
             return launched;
         }
-        self.fire_super_weapon(rules, owner, sw_type_id, cell, overlays, effects, false)
+        self.fire_super_weapon_selected(
+            rules,
+            owner,
+            sw_type_id,
+            preferred_building,
+            cell,
+            overlays,
+            effects,
+            super::SuperWeaponTargetSource::Manual,
+            None,
+        )
     }
 
     /// `HouseClass::Fire_SW @ 0x004FAE50` for `owner`'s Super of type
@@ -88,7 +115,7 @@ impl Simulation {
     /// VERA answer: native Fire_SW returns 1 either way.
     /// Manual commands and AI share this transaction; `automatic` selects
     /// the extension target requirements before any charge is consumed.
-    pub(crate) fn fire_super_weapon(
+    pub fn fire_super_weapon(
         &mut self,
         rules: &RuleSet,
         owner: InternedId,
@@ -102,6 +129,7 @@ impl Simulation {
             rules,
             owner,
             sw_type_id,
+            None,
             cell,
             overlay_registry,
             frame_effects,
@@ -114,11 +142,12 @@ impl Simulation {
         )
     }
 
-    pub(crate) fn fire_super_weapon_selected(
+    pub fn fire_super_weapon_selected(
         &mut self,
         rules: &RuleSet,
         owner: InternedId,
         sw_type_id: InternedId,
+        preferred_building: Option<u64>,
         cell: (u16, u16),
         overlay_registry: Option<&OverlayTypeRegistry>,
         frame_effects: &mut FrameEffects<'_>,
@@ -134,7 +163,12 @@ impl Simulation {
         let Some(sw) = rules.super_weapon(self.interner.resolve(sw_type_id)) else {
             return false;
         };
-        if super_instance(&mut self.super_weapons, owner, sw_type_id).is_none() {
+        let Some(inst) = super_instance(&mut self.super_weapons, owner, sw_type_id) else {
+            return false;
+        };
+        if let Some(bid) = preferred_building
+            && !inst.is_building_ready(bid)
+        {
             return false;
         }
         // Without Ares, refuse extension identities before any paired-state,
@@ -172,8 +206,34 @@ impl Simulation {
         // defense alerts and charge consumption. Stock-only commands retain
         // their native behavior, including native refused-click side effects.
         let unlimited = self.battlefield_unlimited_supers(owner);
-        if !unlimited
-            && (ares || cfg!(feature = "phobos"))
+        let trainer_allowed = unlimited
+            || crate::sim::cheats::trainer_allows_superweapon(
+                &self.session,
+                &self.debug_tools,
+                &self.houses,
+                owner,
+                sw_type_id,
+            )
+            || (sw.post_click
+                && super::paired_pre_click_source(
+                    &self.interner,
+                    &self.houses,
+                    &self.super_weapons,
+                    rules,
+                    owner,
+                    sw,
+                )
+                .is_some_and(|pre_id| {
+                    crate::sim::cheats::trainer_allows_superweapon(
+                        &self.session,
+                        &self.debug_tools,
+                        &self.houses,
+                        owner,
+                        pre_id,
+                    )
+                }));
+        if (ares || cfg!(feature = "phobos"))
+            && !trainer_allowed
             && !super::super_weapon_available(
                 &self.substrate.entities,
                 &self.interner,
@@ -248,7 +308,7 @@ impl Simulation {
         // Update_Owned_Supers 0x0050AF10 sets on an IsPowered Super for low
         // power or no online provider. Under NPatch a held Sphere refuses the
         // warp click before any write: no launch, pairing, timer or alert.
-        if rules.npatch_fixes()
+        if rules.refuses_warp_of_held_chronosphere()
             && !unlimited
             && let Some((pre_type, _)) = paired
             && super_instance(&mut self.super_weapons, owner, pre_type)
@@ -344,8 +404,8 @@ impl Simulation {
         // PostClick takes SOURCE settings (Ares SWTypeExt::Launch), even when
         // the destination has a different fee or grant. No second wallet exists.
         let payment = paid_final.unwrap_or((sw_type_id, sw));
-        let guarded =
-            ares && (paid_source.is_some() || paid_final.is_some() || sw.money_amount != 0);
+        let guarded = (ares || rules.phobos())
+            && (paid_source.is_some() || paid_final.is_some() || sw.money_amount != 0);
         // Explicit extension only: all admission precedes paired-Super writes.
         // Stock zero-cost Fire_SW retains its native refused-click tail.
         if guarded
@@ -400,13 +460,14 @@ impl Simulation {
                 .expect("retained fired Super")
                 .chrono_cell = cell;
         }
-        let click_payment = (ares && paid_source.is_none()).then_some(payment);
+        let click_payment = ((ares || rules.phobos()) && paid_source.is_none()).then_some(payment);
         let selecting_paid_source = paid_source.is_some();
         let called_launch = click_fire(
             self,
             rules,
             owner,
             sw_type_id,
+            preferred_building,
             sw,
             cell,
             overlay_registry,
@@ -502,6 +563,7 @@ fn click_fire(
     rules: &RuleSet,
     owner: InternedId,
     sw_type_id: InternedId,
+    preferred_building: Option<u64>,
     sw: &SuperWeaponType,
     cell: (u16, u16),
     overlay_registry: Option<&OverlayTypeRegistry>,
@@ -545,7 +607,16 @@ fn click_fire(
         };
         // 10035130's draining arm calls SWTypeExt::Deactivate after the timer.
         if was_draining && !called_launch {
-            super::deactivate_ares_handler(sim, rules, owner, sw_type_id, sw, human, frame_effects);
+            super::deactivate_ares_handler(
+                &mut sim.substrate.call_follow_ups,
+                &mut sim.power_states,
+                rules,
+                owner,
+                sw_type_id,
+                sw,
+                human,
+            );
+            sim.apply_call_follow_ups(rules, frame_effects);
         }
         if called_launch {
             let launched_by = launch(
@@ -653,6 +724,16 @@ fn click_fire(
         )
     {
         return false;
+    }
+    if let Some(bid) = preferred_building {
+        let frame = sim.session.binary_frame() as i32;
+        if !sim
+            .super_weapons
+            .instance_mut(&owner, &sw_type_id)
+            .is_some_and(|instance| instance.focus_ready_building_for_fire(bid, frame))
+        {
+            return false;
+        }
     }
     let launched_by = launch(
         sim,
@@ -901,7 +982,48 @@ fn launch(
                 frame_effects,
             ),
             SuperWeaponKind::MultiMissile => {
-                super::nuke::ares_launch(sim, rules, owner, sw_type_id, sw, (rx, ry), frame_effects)
+                if let Some(launch) = super::nuke::begin_ares_launch(
+                    &mut sim.substrate,
+                    &mut sim.interner,
+                    &mut sim.terrain_objects,
+                    &sim.ore_growth_config,
+                    &mut sim.ore_growth_state,
+                    &sim.session,
+                    &sim.object_placement_scope,
+                    &mut sim.scenario_rng,
+                    &mut sim.native_unique_ids,
+                    &mut sim.lifecycle_test_events,
+                    &mut sim.sound_events,
+                    &mut sim.projectiles,
+                    &mut sim.waves,
+                    &mut sim.houses,
+                    &mut sim.map,
+                    &mut sim.dirty_cells,
+                    &sim.power_states,
+                    &sim.super_weapons,
+                    &mut sim.alpha_shapes,
+                    rules,
+                    owner,
+                    sw_type_id,
+                    sw,
+                    (rx, ry),
+                ) {
+                    if launch.needs_drain {
+                        sim.apply_call_follow_ups(rules, frame_effects);
+                    }
+                    super::nuke::finish_ares_launch(
+                        &mut sim.sound_events,
+                        &mut sim.houses,
+                        rules,
+                        owner,
+                        sw,
+                        (rx, ry),
+                        launch,
+                    );
+                    true
+                } else {
+                    false
+                }
             }
             SuperWeaponKind::PsychicReveal => {
                 super::psychic_reveal::ares_launch(
@@ -1146,6 +1268,13 @@ fn launch(
         }
         SuperWeaponKind::MultiMissile => {
             // 6CDD44 reaches local cleanup without launching a missile.
+            let trainer_bypass_silo = crate::sim::cheats::trainer_allows_superweapon(
+                &sim.session,
+                &sim.debug_tools,
+                &sim.houses,
+                owner,
+                sw_type_id,
+            );
             let launched = super::nuke::launch(
                 &mut sim.substrate,
                 &mut sim.interner,
@@ -1170,6 +1299,7 @@ fn launch(
                 sw_type_id,
                 sw,
                 (rx, ry),
+                trainer_bypass_silo,
             );
             // The one-time payload's Fire (`0x006CDA72..0x006CDC85`).
             sim.apply_call_follow_ups(rules, &mut FrameEffects::empty());
@@ -1198,7 +1328,43 @@ fn launch(
             );
         }
         SuperWeaponKind::IronCurtain => {
-            super::iron_curtain::launch(sim, rules, owner, rx, ry, sw_type_id, frame_effects);
+            // Test composite: `superweapon::iron_curtain::launch`.
+            if let Some(mut walk) = super::iron_curtain::begin_launch(
+                &mut sim.substrate,
+                &mut sim.interner,
+                &mut sim.terrain_objects,
+                &sim.ore_growth_config,
+                &mut sim.ore_growth_state,
+                &sim.session,
+                &sim.object_placement_scope,
+                &mut sim.scenario_rng,
+                &mut sim.native_unique_ids,
+                &mut sim.lifecycle_test_events,
+                &mut sim.sound_events,
+                &mut sim.projectiles,
+                &mut sim.waves,
+                &mut sim.map,
+                &mut sim.dirty_cells,
+                &sim.super_weapons,
+                &mut sim.alpha_shapes,
+                rules,
+                owner,
+                rx,
+                ry,
+                sw_type_id,
+            ) {
+                while super::iron_curtain::step_launch(
+                    &mut sim.substrate,
+                    &mut sim.interner,
+                    &sim.map,
+                    sim.session.binary_frame(),
+                    &mut walk,
+                    rules,
+                ) {
+                    sim.apply_call_follow_ups(rules, frame_effects);
+                }
+                super::iron_curtain::finish_launch(&sim.interner, walk);
+            }
         }
         SuperWeaponKind::ForceShield => {
             super::force_shield::launch(
@@ -1454,6 +1620,7 @@ fn launch(
                 &sim.session,
                 &sim.object_placement_scope,
                 &mut sim.scenario_rng,
+                &mut sim.main_rng,
                 &mut sim.native_unique_ids,
                 &mut sim.lifecycle_test_events,
                 &mut sim.sound_events,
@@ -1485,7 +1652,37 @@ fn launch(
             return Some(LaunchRoute::Ares);
         }
         SuperWeaponKind::Protect => {
-            super::protect::launch(sim, rules, owner, sw_type_id, sw, (rx, ry), frame_effects);
+            if let Some(launch) = super::protect::begin_launch(
+                &sim.substrate.occupancy,
+                &sim.substrate.entities,
+                &sim.terrain_objects,
+                &mut sim.sound_events,
+                &sim.houses,
+                &sim.map,
+                &mut sim.power_states,
+                &mut sim.super_weapons,
+                sim.session.binary_frame(),
+                rules,
+                owner,
+                sw_type_id,
+                sw,
+                (rx, ry),
+            ) {
+                for &id in launch.targets() {
+                    if super::protect::step_target(
+                        &mut sim.substrate,
+                        &mut sim.interner,
+                        &sim.house_alliances,
+                        &sim.map,
+                        sim.session.binary_frame(),
+                        &launch,
+                        id,
+                        rules,
+                    ) {
+                        sim.apply_call_follow_ups(rules, frame_effects);
+                    }
+                }
+            }
             super::finish_ares_launch(
                 &sim.interner,
                 &mut sim.sound_events,
@@ -1573,16 +1770,31 @@ fn launch(
             return Some(LaunchRoute::Ares);
         }
         SuperWeaponKind::EMPulse => {
-            super::emp_pulse::launch(
-                sim,
+            if let Some(mut walk) = super::emp_pulse::begin_launch(
+                &mut sim.houses,
+                &sim.map,
                 rules,
                 owner,
                 sw_type_id,
                 sw,
                 (rx, ry),
-                overlay_registry,
-                frame_effects,
-            );
+                overlay_registry.is_some(),
+            ) {
+                while super::emp_pulse::step_launch(
+                    &mut sim.substrate,
+                    &mut sim.interner,
+                    &sim.session,
+                    &sim.houses,
+                    &sim.map,
+                    &sim.power_states,
+                    &sim.super_weapons,
+                    &mut walk,
+                    rules,
+                    sw,
+                ) {
+                    sim.apply_call_follow_ups(rules, frame_effects);
+                }
+            }
             super::finish_ares_launch(
                 &sim.interner,
                 &mut sim.sound_events,
@@ -1666,10 +1878,11 @@ fn alert_super_weapon_defense(
         return;
     }
     let defended = first_yard
-        .and_then(|yard| substrate.entities.get(yard))
-        .map(|yard| {
+        .and_then(|yard| substrate.entities.get_with_status(yard))
+        .map(|(yard, status)| {
             let coords = crate::sim::movement::ground_pose::object_get_coords(
                 yard,
+                status.on_bridge(),
                 resolved_terrain.as_ref(),
             );
             ((coords.x / 256) as u16, (coords.y / 256) as u16)

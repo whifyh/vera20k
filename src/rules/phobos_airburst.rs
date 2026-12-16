@@ -99,7 +99,10 @@ impl PhobosAirburstType {
     /// The keys `BulletTypeExt::LoadFromINIFile` reads for this feature, in
     /// its source order.
     pub fn from_section(section: &IniSection) -> Self {
-        let _phobos = crate::rules::ares_switch::not_ares_reads();
+        crate::rules::phobos_switch::phobos_read(|| Self::read_keys(section))
+    }
+
+    fn read_keys(section: &IniSection) -> Self {
         let mut value = Self::default();
         value.splits = section.read_ares_bool("Splits", value.splits);
         value.airburst_spread = section.read_phobos_double("AirburstSpread", value.airburst_spread);
@@ -226,7 +229,10 @@ pub struct PhobosAirburstGlobals {
 impl PhobosAirburstGlobals {
     /// `RulesExt::LoadFromINIFile` reads each key from `[CombatDamage]`.
     pub fn from_ini(ini: &IniFile) -> Self {
-        let _phobos = crate::rules::ares_switch::not_ares_reads();
+        crate::rules::phobos_switch::phobos_read(|| Self::read_ini(ini))
+    }
+
+    fn read_ini(ini: &IniFile) -> Self {
         let Some(section) = ini.section("CombatDamage") else {
             return Self::default();
         };
@@ -270,7 +276,7 @@ impl AffectedVeterancy {
     }
 
     /// `read<AffectedVeterancy>`: `None` keeps the caller's current value.
-    pub(crate) fn parse(raw: &str) -> Option<Self> {
+    pub fn parse(raw: &str) -> Option<Self> {
         let mut parsed = Self::NONE;
         for part in raw.split(',') {
             let token = part.trim_matches(|c| matches!(c, ' ' | '\t' | '\r'));
@@ -292,6 +298,15 @@ impl Default for AffectedVeterancy {
     fn default() -> Self {
         Self::ALL
     }
+}
+
+/// `read<AffectedVeterancy>` for a named key, keeping `ALL` when absent.
+/// Folds every retained Rules pass: an empty, invalid or unknown token keeps
+/// the value from the previous pass, as Phobos' `Valueable` read does.
+pub(crate) fn read_affected_veterancy(key: &str, section: &IniSection) -> AffectedVeterancy {
+    section.read_string_with(key, 2048, AffectedVeterancy::default(), |current, raw| {
+        AffectedVeterancy::parse(raw).unwrap_or(current)
+    })
 }
 
 /// Phobos `WeaponTypeExt`'s target filters (`CanTarget`, its health range

@@ -88,7 +88,7 @@ pub enum CommandDispatchMode {
 impl CommandDispatchMode {
     /// Execute_DoList `0x0064C579..0x0064C5A9`: a network game consumes a
     /// late event without executing it, except FRAMEINFO.
-    pub(crate) fn skips_late(self, opcode: Option<u8>) -> bool {
+    pub fn skips_late(self, opcode: Option<u8>) -> bool {
         self == Self::Network && opcode != Some(FRAMEINFO_EVENT_OPCODE)
     }
 }
@@ -202,6 +202,19 @@ pub trait DoListHost<T: DoListEvent> {
 
     fn house_is_eligible(&self, house: CommandDispatchHouse) -> bool {
         house.dispatch_eligible
+    }
+
+    /// Fast path to skip scanning `DoList` for an ineligible House when no
+    /// extension can admit any entry for it.
+    fn may_admit_ineligible(&self, _house: CommandDispatchHouse) -> bool {
+        false
+    }
+
+    /// Whether `entry` of a House that is not eligible runs all the same
+    /// (VERA extension; natively none does): a Wasm module's computer
+    /// House, whose planned paths dispatch through this list.
+    fn admits_ineligible(&self, _house: CommandDispatchHouse, _entry: &T) -> bool {
+        false
     }
 
     fn before_entry(&mut self, _house: CommandDispatchHouse, _entry: &T, _is_late: bool) {}
@@ -492,7 +505,8 @@ impl<T: DoListEvent, const CAPACITY: usize> DoList<T, CAPACITY> {
         }
 
         for &house in houses {
-            if !host.house_is_eligible(house) {
+            let eligible = host.house_is_eligible(house);
+            if !eligible && !host.may_admit_ineligible(house) {
                 continue;
             }
             let mut staged = Vec::new();
@@ -513,6 +527,7 @@ impl<T: DoListEvent, const CAPACITY: usize> DoList<T, CAPACITY> {
                 let (opcode, is_late) = if let Some(record) = entry.native_record() {
                     if record.house_id() != house.house_id
                         || record.frame_stamp() > clock.native_frame
+                        || !eligible && !host.admits_ineligible(house, entry)
                     {
                         continue;
                     }
@@ -524,7 +539,10 @@ impl<T: DoListEvent, const CAPACITY: usize> DoList<T, CAPACITY> {
                     let header = entry
                         .semantic_header()
                         .expect("a semantic queue entry must provide its scheduling header");
-                    if header.owner != house.owner || header.execute_tick > clock.execute_tick {
+                    if !eligible
+                        || header.owner != house.owner
+                        || header.execute_tick > clock.execute_tick
+                    {
                         continue;
                     }
                     // A semantic fallback has no native Event+3 stamp. Keep its
@@ -549,7 +567,7 @@ impl<T: DoListEvent, const CAPACITY: usize> DoList<T, CAPACITY> {
                     }
                     Some(PAGE_USER_OPCODE) => {}
                     Some(OPTIONS_OPCODE) if !house.current_player => {}
-                    Some(MEGAMISSION_OPCODE) => {
+                    Some(MEGAMISSION_OPCODE | crate::sim::command::MoveTogetherRecord::OPCODE) => {
                         if stage_megamission(&mut staged, entry, stage_capacity) {
                             staged_late.push(is_late);
                         } else {
@@ -613,7 +631,7 @@ impl<T: DoListEvent, const CAPACITY: usize> DoList<T, CAPACITY> {
     }
 }
 
-#[cfg(all(test, tests_sim_c_g))]
+#[cfg(all(test, tests_sim_world))]
 mod tests {
     use super::*;
     use std::convert::Infallible;

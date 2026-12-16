@@ -115,16 +115,22 @@ fn ready_and_place(
 
 fn set_ticks_until_completion(sim: &mut Simulation, stable_id: u64, ticks: u16) {
     let now = sim.session.binary_frame() as i32;
-    let building = sim
+    let (building, mut hot) = sim
         .substrate
         .entities
-        .get_mut(stable_id)
+        .hot_slot_mut_for_test(stable_id)
         .expect("placed building should have BuildingUp");
+    let (stage, mission) = hot.stage_and_mission_mut();
     assert!(
-        building.building_up(),
+        building.building_up(*mission),
         "placed building should have BuildingUp"
     );
-    building.install_building_up(BuildingUp::completing_in_ticks(i32::from(ticks), now), now);
+    building.install_building_up(
+        stage,
+        mission,
+        BuildingUp::completing_in_ticks(i32::from(ticks), now),
+        now,
+    );
 }
 
 fn block_building_foundation(
@@ -260,7 +266,7 @@ fn install_refinery_test_terrain_on(
     }));
     sim.set_playfield_size_height_for_test(Some(64));
     let terrain = resolved_clear_grid_with_override(64, 64, override_cell);
-    *sim.map.zone_grid = Some(
+    sim.map.zone_grid = Some(
         crate::sim::pathfinding::zone_map::ZoneGrid::build_with_terrain(
             &PathGrid::from_resolved_terrain(&terrain),
             &terrain,
@@ -270,7 +276,7 @@ fn install_refinery_test_terrain_on(
         )
         .into(),
     );
-    *sim.map.resolved_terrain = Some(terrain);
+    sim.map.resolved_terrain = Some(terrain);
 }
 
 fn build_off_ally_rules() -> RuleSet {
@@ -465,6 +471,168 @@ fn a_completed_building_waits_in_its_factory_for_placement() {
     assert_eq!(sim.scenario_rng.logical_state(), rng);
 }
 
+/// A second PLACE of one ready building in the same frame (a same-team player
+/// placed that product first) has nothing left to hold or retry. It must
+/// resolve the pending foundation, or its red cells stay marked on the terrain.
+#[test]
+fn a_second_place_of_one_ready_building_resolves_the_pending_foundation() {
+    let mut sim = placement_sim();
+    sim.session
+        .set_game_mode(crate::sim::scenario_session::ScenarioGameMode::Skirmish);
+    let rules = stock_power_contract_rules();
+    spawn_structure(&mut sim, &rules, 1, "Americans", "GACNST", 10, 10);
+    let americans = sim.interner.intern("Americans");
+
+    ready_building(&mut sim, &rules, "Americans", "GAPOWR");
+    let before = sim.lifecycle_outputs.as_slice().len();
+
+    assert!(place_building(
+        &mut sim,
+        &rules,
+        "Americans",
+        "GAPOWR",
+        (12, 10),
+        None
+    ));
+    assert!(!place_building(
+        &mut sim,
+        &rules,
+        "Americans",
+        "GAPOWR",
+        (12, 10),
+        None
+    ));
+
+    let placement: Vec<_> = sim.lifecycle_outputs.as_slice()[before..]
+        .iter()
+        .copied()
+        .filter(|fact| {
+            matches!(
+                fact,
+                crate::sim::world::LifecycleOutput::BuildingPlacementSucceeded { .. }
+                    | crate::sim::world::LifecycleOutput::BuildingPlacementRefused { .. }
+            )
+        })
+        .collect();
+    assert_eq!(
+        placement,
+        vec![
+            crate::sim::world::LifecycleOutput::BuildingPlacementSucceeded { owner: americans },
+            crate::sim::world::LifecycleOutput::BuildingPlacementRefused {
+                owner: americans,
+                category: ProductionCategory::Building,
+                cell: (12, 10),
+            },
+        ]
+    );
+}
+
+/// Mobile unit PLACE refusals (including duplicate shared-House auto-exit
+/// `PlaceRecord`s at `(0, 0)`) and sentinel-cell building PLACE refusals must
+/// never emit `BuildingPlacementRefused` or disturb active building placement.
+#[test]
+fn mobile_and_sentinel_not_ready_places_never_emit_building_placement_refused() {
+    let mut sim = placement_sim();
+    sim.session
+        .set_game_mode(crate::sim::scenario_session::ScenarioGameMode::Skirmish);
+    let rules = stock_power_contract_rules();
+    spawn_structure(&mut sim, &rules, 1, "Americans", "GACNST", 10, 10);
+    let before = sim.lifecycle_outputs.as_slice().len();
+
+    for category in [ProductionCategory::Infantry, ProductionCategory::Vehicle] {
+        let res = place_production_with_overlays(
+            &mut sim,
+            &rules,
+            "Americans",
+            ProductionPlacement::Mobile { category },
+            None,
+            &mut crate::sim::world::FrameEffects::default(),
+        );
+        assert_eq!(res, Err(crate::sim::command::CommandRefusal::NotReady));
+    }
+
+    for sentinel in [(0, 0), (u16::MAX, u16::MAX)] {
+        let res = place_production_with_overlays(
+            &mut sim,
+            &rules,
+            "Americans",
+            ProductionPlacement::Building {
+                type_id: "GAPOWR".into(),
+                cell: sentinel,
+            },
+            None,
+            &mut crate::sim::world::FrameEffects::default(),
+        );
+        assert_eq!(res, Err(crate::sim::command::CommandRefusal::NotReady));
+    }
+
+    let refused_count = sim.lifecycle_outputs.as_slice()[before..]
+        .iter()
+        .filter(|fact| {
+            matches!(
+                fact,
+                crate::sim::world::LifecycleOutput::BuildingPlacementRefused { .. }
+            )
+        })
+        .count();
+    assert_eq!(refused_count, 0);
+}
+
+/// When no active Construction Yard exists at execution time (`object_find_factory`
+/// returns `None`, e.g. yard selling or lost), PLACE returns `CannotPlace` early
+/// without Unlimbo or retry and must still emit `BuildingPlacementRefused` so
+/// the saved pending foundation drops its cells while the ready object stays held.
+#[test]
+fn missing_construction_yard_emits_building_placement_refused() {
+    let mut sim = placement_sim();
+    sim.session
+        .set_game_mode(crate::sim::scenario_session::ScenarioGameMode::Skirmish);
+    let rules = stock_power_contract_rules();
+    let americans = sim.interner.intern("Americans");
+    ready_building(&mut sim, &rules, "Americans", "GAPOWR");
+    let before = sim.lifecycle_outputs.as_slice().len();
+
+    let res = place_production_with_overlays(
+        &mut sim,
+        &rules,
+        "Americans",
+        ProductionPlacement::Building {
+            type_id: "GAPOWR".into(),
+            cell: (12, 10),
+        },
+        None,
+        &mut crate::sim::world::FrameEffects::default(),
+    );
+    assert_eq!(res, Err(crate::sim::command::CommandRefusal::CannotPlace));
+
+    let refused: Vec<_> = sim.lifecycle_outputs.as_slice()[before..]
+        .iter()
+        .copied()
+        .filter(|fact| {
+            matches!(
+                fact,
+                crate::sim::world::LifecycleOutput::BuildingPlacementRefused { .. }
+            )
+        })
+        .collect();
+    assert_eq!(
+        refused,
+        vec![crate::sim::world::LifecycleOutput::BuildingPlacementRefused {
+            owner: americans,
+            category: ProductionCategory::Building,
+            cell: (12, 10),
+        }]
+    );
+    assert!(
+        sim.production
+            .factories()
+            .view(americans, ProductionCategory::Building)
+            .and_then(|f| f.complete_object())
+            .is_some(),
+        "held building remains ready in factory"
+    );
+}
+
 #[test]
 fn stock_gapowr_placement_restores_power_and_radar_during_buildup() {
     let mut sim = placement_sim();
@@ -498,11 +666,11 @@ fn stock_gapowr_placement_restores_power_and_radar_during_buildup() {
     let tick = sim.advance_tick(&[place], Some(&rules), Some(&grid), None, 67);
     assert_eq!(tick.executed_commands, 1);
 
-    let placed = sim
+    let (_, placed, placed_hot) = sim
         .substrate
         .entities
-        .values()
-        .find(|entity| {
+        .iter_with_hot()
+        .find(|(_, entity, _)| {
             entity.owner() == americans
                 && entity.type_ref() == gapowr
                 && entity.position.rx() == 12
@@ -510,7 +678,7 @@ fn stock_gapowr_placement_restores_power_and_radar_during_buildup() {
         })
         .expect("production command should place stock GAPOWR");
     assert!(
-        placed.building_up(),
+        placed.building_up(placed_hot.mission()),
         "power recovery must occur while the placement buildup is still active"
     );
 
@@ -520,9 +688,14 @@ fn stock_gapowr_placement_restores_power_and_radar_during_buildup() {
     // still active rather than certifying an unsupported one-frame claim.
     sim.advance_tick(&[], Some(&rules), Some(&grid), None, 67);
     assert!(
-        sim.substrate.entities.values().any(|entity| {
-            entity.owner() == americans && entity.type_ref() == gapowr && entity.building_up()
-        }),
+        sim.substrate
+            .entities
+            .iter_with_hot()
+            .any(|(_, entity, hot)| {
+                entity.owner() == americans
+                    && entity.type_ref() == gapowr
+                    && entity.building_up(hot.mission())
+            }),
         "GAPOWR must still be in its visible buildup during reassessment"
     );
 
@@ -657,6 +830,107 @@ fn place_ready_building_requires_base_normal_provider_within_adjacent_range() {
 }
 
 #[test]
+fn build_area_origin_cells_match_the_placement_proximity_query() {
+    let rules = placement_radius_rules();
+    let mut sim = placement_sim();
+    spawn_structure(&mut sim, &rules, 1, "Americans", "GACNST", 10, 10);
+    spawn_structure(&mut sim, &rules, 2, "Americans", "GACNST", 14, 10);
+    for provider in [1, 2] {
+        sim.remove_entity_occupancy(provider);
+        stamp_type_foundation(&mut sim, &rules, provider);
+        assert!(sim.mark_entity_put(provider, crate::sim::world::UninitContext::new(&rules)));
+    }
+    let owner = sim.interner.get("Americans").unwrap();
+    let obj = rules.object("GAPOWR").unwrap();
+    let origins: std::collections::BTreeSet<_> = sim
+        .build_area_origin_cells(&rules, owner, obj)
+        .into_iter()
+        .collect();
+    assert!(origins.contains(&(12, 10)), "overlapping areas merge");
+    assert!(!origins.contains(&(10, 10)), "the provider footprint is excluded");
+    assert!(!origins.contains(&(20, 10)));
+    for ry in 4..=22 {
+        for rx in 4..=24 {
+            assert_eq!(
+                origins.contains(&(rx, ry)),
+                sim.is_within_build_area(&rules, "Americans", obj, rx, ry),
+                "origin ({rx}, {ry})"
+            );
+        }
+    }
+}
+
+#[test]
+fn build_area_perimeter_cells_include_the_whole_foundation() {
+    let rules = placement_radius_rules();
+    let mut sim = placement_sim();
+    spawn_structure(&mut sim, &rules, 1, "Americans", "GACNST", 10, 10);
+    sim.remove_entity_occupancy(1);
+    stamp_type_foundation(&mut sim, &rules, 1);
+    assert!(sim.mark_entity_put(1, crate::sim::world::UninitContext::new(&rules)));
+    let owner = sim.interner.get("Americans").unwrap();
+    let obj = rules.object("GAPOWR").unwrap();
+    let origins = sim.build_area_origin_cells(&rules, owner, obj);
+    let southern_origin = origins
+        .iter()
+        .copied()
+        .max_by_key(|&(_, ry)| ry)
+        .expect("a provider admits origins");
+    let (width, height) = obj.foundation.dimensions();
+    assert!(height > 1, "GAPOWR must exercise a multi-row foundation");
+    let bottom_right = (
+        southern_origin.0 + width - 1,
+        southern_origin.1 + height - 1,
+    );
+    assert!(
+        !origins.contains(&bottom_right),
+        "the origin grid stops above the southern foundation edge"
+    );
+
+    let terrain = sim.resolved_terrain().unwrap();
+    let area: std::collections::BTreeSet<_> = crate::sim::production::build_area_foundation_cells(
+        obj,
+        &origins,
+        terrain.width(),
+        terrain.height(),
+    )
+    .into_iter()
+    .collect();
+    assert!(
+        area.contains(&bottom_right),
+        "the perimeter must include the southernmost foundation's bottom row"
+    );
+}
+
+#[test]
+fn build_area_foundation_cells_keep_custom_shapes_and_map_edges() {
+    let rules = placement_radius_rules();
+    let obj = rules.object("GAPOWR").unwrap();
+    assert_eq!(
+        crate::sim::production::build_area_foundation_cells(obj, &[(62, 62)], 64, 64),
+        vec![(62, 62), (62, 63), (63, 62), (63, 63)],
+        "a foundation at the map edge is clipped to the map"
+    );
+    assert_eq!(
+        crate::sim::production::build_area_foundation_cells(obj, &[(63, 63)], 64, 64),
+        vec![(63, 63)],
+        "cells beyond the map are not part of the perimeter"
+    );
+
+    let row = crate::rules::foundation::custom_tests::native_rows()
+        .into_iter()
+        .find(|row| row["name"] == "sparse_holes")
+        .unwrap();
+    let rules = crate::rules::foundation::custom_tests::rules(&row);
+    let obj = rules.object("CUSTOM_TEST").unwrap();
+    assert_eq!(
+        crate::sim::production::build_area_foundation_cells(obj, &[(10, 10)], 64, 64),
+        vec![(9, 10), (10, 10), (10, 11), (11, 11)],
+        "a custom foundation keeps its holes rather than filling its bounding box"
+    );
+}
+
+#[test]
 fn wall_preview_hides_the_connecting_line_when_the_origin_is_blocked() {
     let ini = IniFile::from_str(
         "[Countries]\n0=Americans\n[BuildingTypes]\n0=GACNST\n1=GAWALL\n\
@@ -675,7 +949,7 @@ fn wall_preview_hides_the_connecting_line_when_the_origin_is_blocked() {
     let wall = registry.id_for_name("GAWALL").unwrap();
     let mut overlays = crate::sim::overlay_grid::OverlayGrid::new(64, 64);
     overlays.place_owned_wall(6, 10, wall, 0, owner);
-    *sim.map.overlay_grid = Some(overlays);
+    sim.map.overlay_grid = Some(overlays);
 
     // Both cursor positions face the same wall across clear ground. The yard
     // occupies (10, 10), one cell east of the valid placement.
@@ -757,7 +1031,7 @@ fn shrouded_placement_markers_require_proximity_and_a_resolved_to_tile() {
         ready_building(&mut sim, &rules, "Americans", type_id);
         let viewer = sim.interner.get("Americans").unwrap();
         sim.session.set_current_house_for_test(Some(viewer));
-        *sim.fog = crate::sim::vision::FogState::new(64, 64);
+        sim.fog = crate::sim::vision::FogState::new(64, 64);
         sim.fog.ensure_viewer(viewer);
         let query = crate::map::resolved_terrain::NativeCellQuery::isolated(
             sim.resolved_terrain().unwrap(),
@@ -814,6 +1088,14 @@ fn base_normal_false_structures_do_not_extend_build_area() {
         stamp_type_foundation(&mut sim, &rules, provider);
         assert!(sim.mark_entity_put(provider, crate::sim::world::UninitContext::new(&rules)));
     }
+    let owner = sim.interner.get("Americans").unwrap();
+    let obj = rules.object("GAPOWR").unwrap();
+    let origins: std::collections::BTreeSet<_> = sim
+        .build_area_origin_cells(&rules, owner, obj)
+        .into_iter()
+        .collect();
+    assert!(!origins.contains(&(12, 10)), "BaseNormal=no lends no area");
+    assert!(origins.contains(&(52, 50)), "the real yard still lends area");
     ready_building(&mut sim, &rules, "Americans", "GAPOWR");
 
     let preview = preview_at(&sim, &rules, "Americans", "GAPOWR", (12, 10), None);
@@ -846,6 +1128,13 @@ fn build_off_ally_lends_an_eligible_allied_provider_only_while_enabled() {
             stamp_type_foundation(&mut sim, &rules, provider);
             assert!(sim.mark_entity_put(provider, crate::sim::world::UninitContext::new(&rules)));
         }
+        let owner = sim.interner.get("Americans").unwrap();
+        let obj = rules.object("GAPOWR").unwrap();
+        let origins: std::collections::BTreeSet<_> = sim
+            .build_area_origin_cells(&rules, owner, obj)
+            .into_iter()
+            .collect();
+        assert_eq!(origins.contains(&(12, 10)), admitted);
         ready_building(&mut sim, &rules, "Americans", "GAPOWR");
 
         let placed = place_building(&mut sim, &rules, "Americans", "GAPOWR", (12, 10), None);
@@ -896,21 +1185,169 @@ fn build_off_ally_asks_the_providers_house_about_the_placer() {
 #[test]
 fn an_airfield_puts_each_aircraft_it_builds_on_its_own_pad() {
     use crate::sim::movement::ground_pose;
+    for (production_key, extended, docking_key) in [
+        (false, false, false),
+        (true, true, false),
+        (false, false, true),
+        (true, true, true),
+    ] {
+        let production_key_line = if production_key {
+            "PoseDir.Production=64\n"
+        } else {
+            ""
+        };
+        let docking_key_line = if docking_key {
+            "AircraftDockingDir=32\n"
+        } else {
+            ""
+        };
+        let source = format!(
+            "[AudioVisual]\nPoseDir=2\n{production_key_line}\
+         [Countries]\n0=Americans\n[InfantryTypes]\n[VehicleTypes]\n[AircraftTypes]\n0=ORCA\n\
+         [BuildingTypes]\n0=GAAIRC\n\
+         [ORCA]\nCost=1200\nStrength=150\nSpeed=14\nTechLevel=1\nOwner=Americans\nAmmo=1\n\
+         Landable=yes\nAirportBound=yes\nFighter=yes\nPrimary=TestGun\nDock=GAAIRC\n\
+         Locomotor={{4A582746-9839-11D1-B709-00A024DDAFD1}}\n\
+         [GAAIRC]\nOwner=Americans\nStrength=1000\nFactory=AircraftType\nHelipad=yes\n\
+         UnitReload=yes\nNumberOfDocks=4\n{docking_key_line}\
+         [TestGun]\nDamage=10\nRange=6\nROF=60\nProjectile=TestShot\nWarhead=TestWH\n\
+         [TestShot]\nROT=0\n[TestWH]\nVerses=100%\n"
+        );
+        let mut rules = RuleSet::from_ini(&crate::sim::arena_fixture::clear_ground_ini(&source))
+            .expect("airfield rules");
+        rules.general.extended_aircraft_missions = extended;
+        rules.install_art_data(ArtRegistry::from_ini(&IniFile::from_str(
+            "[GAAIRC]\nFoundation=3x2\nDockingOffset0=0,-128,0\nDockingOffset1=0,128,0\n\
+         DockingOffset2=256,-128,0\nDockingOffset3=256,128,0\n",
+        )));
+        let mut sim = placement_sim();
+        let owner = sim.interner.intern("Americans");
+        sim.houses
+            .register(crate::sim::house_state::HouseState::new(
+                owner, 0, None, true, 50_000, 10,
+            ));
+        let airfield = sim
+            .spawn_object("GAAIRC", "Americans", 20, 20, 0, &rules)
+            .expect("airfield");
+        let centre = ground_pose::object_get_coords(
+            sim.substrate.entities.get(airfield).unwrap(),
+            sim.substrate.entities.on_bridge(airfield),
+            sim.map.resolved_terrain.as_ref(),
+        );
+        for (slot, [dx, dy]) in [[0, -128], [0, 128]].into_iter().enumerate() {
+            assert!(
+                super::enqueue_by_type(
+                    &mut sim,
+                    &rules,
+                    "Americans",
+                    "ORCA",
+                    &mut crate::sim::world::FrameEffects::default(),
+                    false,
+                )
+                .is_ok()
+            );
+            let built = super::lifecycle_tests::held_id(&sim, owner, ProductionCategory::Aircraft);
+            let cost = cost_of(
+                &sim.interner,
+                &sim.houses,
+                owner,
+                rules.object("ORCA").unwrap(),
+                &rules,
+            );
+            sim.houses
+                .get_mut(&owner)
+                .unwrap()
+                .economy_mut()
+                .spend_money(cost);
+            assert!(
+                sim.production
+                    .factories_mut()
+                    .test_arm_ready(owner, ProductionCategory::Aircraft)
+            );
+            assert!(super::dispatch_production_changes_for_tests(
+                &mut sim, &rules
+            ));
+            let (plane, hot) = sim.substrate.entities.get_with_hot(built).unwrap();
+            assert!(!hot.status().in_limbo(), "slot {slot}: placed");
+            // Phobos `GetLandingDir` checks the factory's
+            // `AircraftDockingDir` before both production defaults. Without
+            // the key, `0x443FC7` leaves Primary on stock PoseDir, while
+            // `0x44402E` writes PoseDir.Production to Secondary (and to
+            // Primary too when ExtendedAircraftMissions is on).
+            let expected_body = if docking_key {
+                0x2000
+            } else if production_key && extended {
+                0x4000
+            } else {
+                0x0200
+            };
+            assert_eq!(
+                sim.substrate.entities.body_facing_current(plane.stable_id(), sim.session.binary_frame()).unwrap(),
+                expected_body,
+                "slot {slot}: dock direction precedes Primary production default"
+            );
+            let expected_barrel = if docking_key {
+                0x2000
+            } else if production_key {
+                0x4000
+            } else {
+                0x0200
+            };
+            assert_eq!(
+                plane
+                    .barrel_facing
+                    .as_ref()
+                    .expect("an aircraft has a SecondaryFacing")
+                    .current(sim.session.binary_frame()),
+                expected_barrel,
+                "slot {slot}: dock direction precedes Secondary production default"
+            );
+            let at = ground_pose::position_world_coord(&plane.position);
+            assert_eq!(
+                [at.x, at.y],
+                [centre.x + dx, centre.y + dy],
+                "slot {slot}: on its pad"
+            );
+            assert_eq!(plane.seldom.radio_contacts.slot(0), Some(airfield));
+            assert_eq!(plane.seldom.tether.partner(), None, "TETHER");
+            assert_eq!(
+                plane.ammo().and_then(|ammo| ammo.dock()),
+                Some(airfield),
+                "+0x6CC"
+            );
+            assert_eq!(sim.substrate.entities.mission(plane.stable_id()).unwrap().current().known(), Some(MissionType::Guard));
+            let pad = sim.substrate.entities.get(airfield).unwrap();
+            assert_eq!(pad.seldom.radio_contacts.slot(slot), Some(built));
+        }
+    }
+}
+
+/// A false effective `AircraftDockingDir.DefaultToPoseDir` reaches the first
+/// `BuildingClass_ExitObject` query (`0x443FC7`, `isProduction=false`) and
+/// faces the unlimboed aircraft with the factory's current facing. The second
+/// query (`0x44402E`, `isProduction=true`) skips that branch and still writes
+/// `PoseDir.Production` to SecondaryFacing.
+#[test]
+fn a_false_docking_default_uses_the_factory_facing_on_unlimbo_only() {
     let mut rules = RuleSet::from_ini(&crate::sim::arena_fixture::clear_ground_ini(
-        "[Countries]\n0=Americans\n[InfantryTypes]\n[VehicleTypes]\n[AircraftTypes]\n0=ORCA\n\
+        "[AudioVisual]\nPoseDir=2\nPoseDir.Production=64\n\
+         AircraftDockingDir.DefaultToPoseDir=no\n\
+         [General]\nPhobos=yes\n\
+         [Countries]\n0=Americans\n[InfantryTypes]\n[VehicleTypes]\n[AircraftTypes]\n0=ORCA\n\
          [BuildingTypes]\n0=GAAIRC\n\
          [ORCA]\nCost=1200\nStrength=150\nSpeed=14\nTechLevel=1\nOwner=Americans\nAmmo=1\n\
          Landable=yes\nAirportBound=yes\nFighter=yes\nPrimary=TestGun\nDock=GAAIRC\n\
          Locomotor={4A582746-9839-11D1-B709-00A024DDAFD1}\n\
          [GAAIRC]\nOwner=Americans\nStrength=1000\nFactory=AircraftType\nHelipad=yes\n\
-         UnitReload=yes\nNumberOfDocks=4\n\
+         UnitReload=yes\nNumberOfDocks=1\nStartFacing=32\n\
          [TestGun]\nDamage=10\nRange=6\nROF=60\nProjectile=TestShot\nWarhead=TestWH\n\
          [TestShot]\nROT=0\n[TestWH]\nVerses=100%\n",
     ))
     .expect("airfield rules");
+    assert!(rules.phobos());
+    assert!(!rules.general.aircraft_docking_dir_default_to_pose_dir);
     rules.install_art_data(ArtRegistry::from_ini(&IniFile::from_str(
-        "[GAAIRC]\nFoundation=3x2\nDockingOffset0=0,-128,0\nDockingOffset1=0,128,0\n\
-         DockingOffset2=256,-128,0\nDockingOffset3=256,128,0\n",
+        "[GAAIRC]\nFoundation=3x2\nDockingOffset0=0,-128,0\n",
     )));
     let mut sim = placement_sim();
     let owner = sim.interner.intern("Americans");
@@ -919,74 +1356,137 @@ fn an_airfield_puts_each_aircraft_it_builds_on_its_own_pad() {
             owner, 0, None, true, 50_000, 10,
         ));
     let airfield = sim
-        .spawn_object("GAAIRC", "Americans", 20, 20, 0, &rules)
+        .spawn_object("GAAIRC", "Americans", 20, 20, 32, &rules)
         .expect("airfield");
-    let centre = ground_pose::object_get_coords(
-        sim.substrate.entities.get(airfield).unwrap(),
-        sim.map.resolved_terrain.as_ref(),
-    );
-    for (slot, [dx, dy]) in [[0, -128], [0, 128]].into_iter().enumerate() {
-        assert!(
-            super::enqueue_by_type(
-                &mut sim,
-                &rules,
-                "Americans",
-                "ORCA",
-                &mut crate::sim::world::FrameEffects::default(),
-                false,
-            )
-            .is_ok()
-        );
-        let built = super::lifecycle_tests::held_id(&sim, owner, ProductionCategory::Aircraft);
-        let cost = cost_of(
-            &sim.interner,
-            &sim.houses,
-            owner,
-            rules.object("ORCA").unwrap(),
+    assert!(
+        super::enqueue_by_type(
+            &mut sim,
             &rules,
-        );
-        sim.houses
-            .get_mut(&owner)
-            .unwrap()
-            .economy_mut()
-            .spend_money(cost);
-        assert!(
-            sim.production
-                .factories_mut()
-                .test_arm_ready(owner, ProductionCategory::Aircraft)
-        );
-        assert!(super::dispatch_production_changes_for_tests(
-            &mut sim, &rules
+            "Americans",
+            "ORCA",
+            &mut crate::sim::world::FrameEffects::default(),
+            false,
+        )
+        .is_ok()
+    );
+    let built = super::lifecycle_tests::held_id(&sim, owner, ProductionCategory::Aircraft);
+    let cost = cost_of(
+        &sim.interner,
+        &sim.houses,
+        owner,
+        rules.object("ORCA").unwrap(),
+        &rules,
+    );
+    sim.houses
+        .get_mut(&owner)
+        .unwrap()
+        .economy_mut()
+        .spend_money(cost);
+    assert!(
+        sim.production
+            .factories_mut()
+            .test_arm_ready(owner, ProductionCategory::Aircraft)
+    );
+    assert!(super::dispatch_production_changes_for_tests(
+        &mut sim, &rules
+    ));
+    let (plane, hot) = sim.substrate.entities.get_with_hot(built).unwrap();
+    assert!(!hot.status().in_limbo(), "placed");
+    assert_eq!(
+        sim.substrate
+            .entities
+            .body_facing_current(plane.stable_id(), sim.session.binary_frame())
+            .unwrap(),
+        0x2000,
+        "0x443FC7 uses the factory facing when DefaultToPoseDir is false"
+    );
+    assert_eq!(
+        plane
+            .barrel_facing
+            .as_ref()
+            .expect("SecondaryFacing")
+            .current(sim.session.binary_frame()),
+        0x4000,
+        "0x44402E is production and still uses PoseDir.Production"
+    );
+    assert_eq!(plane.seldom.radio_contacts.slot(0), Some(airfield));
+}
+
+/// GrandOpening 446EE2..446FAA: a `HoverPad=yes` building with
+/// `SeparateAircraft=no` constructs the first `[General] PadAircraft` at its
+/// dock, faces it with the building's `AircraftDockingDir` (or
+/// `PoseDir.Production` without one), queues Guard and answers HELLO/TETHER.
+#[test]
+fn a_hover_pad_grand_opening_spawns_its_pad_aircraft() {
+    let mut rules = RuleSet::from_ini(&crate::sim::arena_fixture::clear_ground_ini(
+        "[AudioVisual]\nPoseDir=2\nPoseDir.Production=64\n\
+         [General]\nSeparateAircraft=no\nPadAircraft=ORCA\n\
+         [Countries]\n0=Americans\n[InfantryTypes]\n[VehicleTypes]\n[AircraftTypes]\n0=ORCA\n\
+         [BuildingTypes]\n0=HAAIR\n\
+         [ORCA]\nCost=1200\nStrength=150\nSpeed=14\nTechLevel=1\nOwner=Americans\nAmmo=1\n\
+         Landable=yes\nAirportBound=yes\nFighter=yes\nPrimary=TestGun\nDock=HAAIR\n\
+         Locomotor={4A582746-9839-11D1-B709-00A024DDAFD1}\n\
+         [HAAIR]\nOwner=Americans\nStrength=1000\nHoverPad=yes\nHelipad=yes\n\
+         NumberOfDocks=1\nAircraftDockingDir=32\n\
+         [TestGun]\nDamage=10\nRange=6\nROF=60\nProjectile=TestShot\nWarhead=TestWH\n\
+         [TestShot]\nROT=0\n[TestWH]\nVerses=100%\n",
+    ))
+    .expect("hover pad rules");
+    rules.install_art_data(ArtRegistry::from_ini(&IniFile::from_str(
+        "[HAAIR]\nFoundation=3x2\nDockingOffset0=0,-128,0\n",
+    )));
+    let mut sim = placement_sim();
+    let owner = sim.interner.intern("Americans");
+    sim.houses
+        .register(crate::sim::house_state::HouseState::new(
+            owner, 0, None, true, 50_000, 10,
         ));
-        let plane = sim.substrate.entities.get(built).unwrap();
-        assert!(!plane.lifecycle.in_limbo(), "slot {slot}: placed");
-        let at = ground_pose::position_world_coord(&plane.position);
-        assert_eq!(
-            [at.x, at.y],
-            [centre.x + dx, centre.y + dy],
-            "slot {slot}: on its pad"
-        );
-        assert_eq!(plane.seldom.radio_contacts.slot(0), Some(airfield));
-        assert_eq!(plane.seldom.tether.partner(), None, "TETHER");
-        assert_eq!(
-            plane.ammo().and_then(|ammo| ammo.dock()),
-            Some(airfield),
-            "+0x6CC"
-        );
-        assert_eq!(plane.mission.current().known(), Some(MissionType::Guard));
-        let pad = sim.substrate.entities.get(airfield).unwrap();
-        assert_eq!(pad.seldom.radio_contacts.slot(slot), Some(built));
-    }
+    let pad = sim
+        .spawn_object("HAAIR", "Americans", 20, 20, 0, &rules)
+        .expect("hover pad");
+    let plane = sim
+        .substrate
+        .entities
+        .values()
+        .find(|entity| entity.category() == EntityCategory::Aircraft)
+        .expect("one PadAircraft");
+    assert_eq!(sim.interner.resolve(plane.type_ref()), "ORCA");
+    assert_eq!(
+        sim.substrate.entities.body_facing_current(plane.stable_id(), sim.session.binary_frame()).unwrap(),
+        0x2000,
+        "AircraftDockingDir reaches PrimaryFacing before PoseDir.Production"
+    );
+    assert_eq!(
+        plane
+            .barrel_facing
+            .as_ref()
+            .expect("aircraft SecondaryFacing")
+            .current(sim.session.binary_frame()),
+        0x2000,
+        "AircraftDockingDir reaches SecondaryFacing before PoseDir.Production"
+    );
+    assert_eq!(sim.substrate.entities.mission(plane.stable_id()).unwrap().current().known(), Some(MissionType::Guard));
+    assert_eq!(
+        sim.substrate
+            .entities
+            .get(pad)
+            .unwrap()
+            .seldom
+            .radio_contacts
+            .slot(0),
+        Some(plane.stable_id()),
+        "HELLO links the aircraft to the pad"
+    );
 }
 
 /// NPatch bug-fix item 49 (#2954): a manual PLACE from a war factory that is
 /// still constructing is refused before the selector's accept/refund tail,
 /// so the finished vehicle remains held instead of being released.
-#[test]
-fn npatch_manual_place_holds_an_unfinished_war_factory_product() {
+fn npatch_manual_place_holds_an_unfinished_war_factory_product_with(npatch: bool, fix: bool) {
     let mut sim = placement_sim();
     let mut rules = super::tests::factory_rules();
-    rules.set_npatch_fixes_for_test(true);
+    rules.set_npatch_fixes_for_test(npatch);
+    rules.general.fix_original_bugs = fix;
     let grid = PathGrid::new(64, 64);
     sim.install_fixture_path_grid(Some(&grid));
 
@@ -1031,12 +1531,275 @@ fn npatch_manual_place_holds_an_unfinished_war_factory_product() {
         Err(crate::sim::command::CommandRefusal::CannotPlace)
     );
     assert!(
-        sim.substrate
-            .entities
-            .get(held)
-            .unwrap()
-            .lifecycle
-            .in_limbo(),
+        sim.substrate.entities.in_limbo(held),
         "the finished vehicle stays held"
+    );
+}
+
+#[test]
+fn npatch_manual_place_holds_an_unfinished_war_factory_product() {
+    npatch_manual_place_holds_an_unfinished_war_factory_product_with(true, false);
+}
+
+/// Fix Original Gameplay Bugs plays the same fix without NPatch.
+#[test]
+fn fix_original_bugs_manual_place_holds_an_unfinished_war_factory_product() {
+    npatch_manual_place_holds_an_unfinished_war_factory_product_with(false, true);
+}
+
+/// Kratos `Allow*AsBaseNormal`: rules with one ground unit (`MTNK`), one
+/// jumpjet unit (`JETTANK`), one aircraft (`HORNET`) and one stock building.
+fn kratos_base_normal_rules(
+    combat: &str,
+    ground_extra: &str,
+    jumpjet_extra: &str,
+    aircraft_extra: &str,
+) -> RuleSet {
+    let ini = IniFile::from_str(&format!(
+        "[Countries]\n0=Americans\n1=Alliance\n2=Russians\n\
+         [InfantryTypes]\n0=SHOCK\n[VehicleTypes]\n0=MTNK\n1=JETTANK\n\
+         [AircraftTypes]\n0=HORNET\n[BuildingTypes]\n0=GACNST\n1=GAPOWR\n\
+         [CombatDamage]\n{combat}\n\
+         [GACNST]\nOwner=Americans,Alliance,Russians\nStrength=1000\nArmor=wood\n\
+         Foundation=2x2\nBaseNormal=yes\nFactory=BuildingType\n\
+         [GAPOWR]\nOwner=Americans,Alliance,Russians\nStrength=750\nArmor=wood\n\
+         Foundation=2x2\nAdjacent=0\n\
+         [SHOCK]\nOwner=Americans,Alliance,Russians\nStrength=100\nArmor=none\n\
+         Speed=4\nSpeedType=Foot\nLocomotor={{4A582744-9839-11D1-B709-00A024DDAFD1}}\n{ground_extra}\n\
+         [MTNK]\nOwner=Americans,Alliance,Russians\nStrength=300\nArmor=heavy\n\
+         Speed=6\nSpeedType=Track\nLocomotor={{4A582741-9839-11D1-B709-00A024DDAFD1}}\n{ground_extra}\n\
+         [JETTANK]\nOwner=Americans,Alliance,Russians\nStrength=300\nArmor=heavy\n\
+         Speed=8\nSpeedType=Track\nLocomotor={{92612C46-F71F-11D1-AC9F-006008055BB5}}\n{jumpjet_extra}\n\
+         [HORNET]\nOwner=Americans,Alliance,Russians\nStrength=200\nArmor=light\n\
+         Speed=14\nSpeedType=Fly\nLocomotor={{4A582746-9839-11D1-B709-00A024DDAFD1}}\n{aircraft_extra}\n\
+         [Clear]\nBuildable=yes\n"
+    ));
+    RuleSet::from_ini_with_fixed_art_for_test(
+        &ini,
+        &IniFile::from_str("[GACNST]\nFoundation=2x2\n[GAPOWR]\nFoundation=2x2\n"),
+    )
+    .expect("Kratos BaseNormal placement rules should parse")
+}
+
+fn register_test_owner(sim: &mut Simulation, owner: &str) -> crate::sim::intern::InternedId {
+    let owner_id = sim.interner.intern(owner);
+    sim.houses.get_or_register_for_test(owner_id, || {
+        crate::sim::house_state::HouseState::new(owner_id, 0, None, true, 50_000, 10)
+    });
+    owner_id
+}
+
+fn spawn_test_unit(
+    sim: &mut Simulation,
+    rules: &RuleSet,
+    type_id: &str,
+    owner: &str,
+    rx: u16,
+    ry: u16,
+) -> u64 {
+    register_test_owner(sim, owner);
+    sim.spawn_object(type_id, owner, rx, ry, 0, rules)
+        .unwrap_or_else(|| panic!("{type_id} should spawn"))
+}
+
+fn unit_ring_origins(sim: &Simulation, rules: &RuleSet, owner: &str) -> Vec<(u16, u16)> {
+    let owner_id = sim.interner.get(owner).expect("owner interned");
+    sim.build_area_origin_cells(&rules, owner_id, rules.object("GAPOWR").unwrap())
+}
+
+#[test]
+fn kratos_unit_base_normal_lends_its_cell_to_the_owner() {
+    let rules = kratos_base_normal_rules("AllowUnitAsBaseNormal=yes", "BaseNormal=yes", "", "");
+    let mut sim = placement_sim();
+    spawn_test_unit(&mut sim, &rules, "MTNK", "Americans", 12, 10);
+    let owner = sim.interner.get("Americans").unwrap();
+    assert_eq!(sim.build_area_provider_cells(&rules, owner), vec![(12, 10)]);
+
+    let obj = rules.object("GAPOWR").unwrap();
+    assert!(sim.is_within_build_area(&rules, "Americans", obj, 13, 10));
+    assert!(unit_ring_origins(&sim, &rules, "Americans").contains(&(13, 10)));
+    assert!(
+        !sim.is_within_build_area(&rules, "Russians", obj, 13, 10),
+        "an enemy unit lends no base area"
+    );
+    spawn_structure(&mut sim, &rules, 99, "Americans", "GACNST", 50, 50);
+    ready_building(&mut sim, &rules, "Americans", "GAPOWR");
+    assert!(
+        place_building(&mut sim, &rules, "Americans", "GAPOWR", (13, 10), None),
+        "authoritative placement admits the unit's build area"
+    );
+}
+
+#[test]
+fn kratos_unit_base_normal_needs_the_global_switch() {
+    let rules = kratos_base_normal_rules("", "BaseNormal=yes", "", "");
+    assert!(
+        rules.kratos(),
+        "the per-unit BaseNormal key turns Kratos on"
+    );
+    let mut sim = placement_sim();
+    spawn_test_unit(&mut sim, &rules, "MTNK", "Americans", 12, 10);
+    let owner = sim.interner.get("Americans").unwrap();
+    assert!(sim.build_area_provider_cells(&rules, owner).is_empty());
+    let obj = rules.object("GAPOWR").unwrap();
+    assert!(!sim.is_within_build_area(&rules, "Americans", obj, 13, 10));
+}
+
+#[test]
+fn kratos_unit_base_normal_ally_override_uses_kratos_can_be_base() {
+    let rules = kratos_base_normal_rules(
+        "AllowUnitAsBaseNormal=yes",
+        "BaseNormal=yes\nEligibileForAllyBuilding=yes",
+        "",
+        "",
+    );
+    let mut sim = placement_sim();
+    sim.session.game_options_mut_for_test().build_off_ally = false;
+    spawn_test_unit(&mut sim, &rules, "MTNK", "Alliance", 12, 10);
+    register_test_owner(&mut sim, "Americans");
+    mark_allied(&mut sim, "Americans", "Alliance");
+    let owner = sim.interner.get("Americans").unwrap();
+    assert_eq!(sim.build_area_provider_cells(&rules, owner), vec![(12, 10)]);
+    let obj = rules.object("GAPOWR").unwrap();
+    // Kratos CanBeBase tests EligibleForAllyBuilding directly, without the
+    // stock BuildOffAlly game option.
+    assert!(!sim.session.game_options().build_off_ally);
+    assert!(sim.is_within_build_area(&rules, "Americans", obj, 13, 10));
+    assert!(
+        !sim.is_within_build_area(&rules, "Russians", obj, 13, 10),
+        "a non-allied house cannot build there"
+    );
+}
+
+#[test]
+fn kratos_unit_base_normal_ally_requires_eligible() {
+    let rules = kratos_base_normal_rules("AllowUnitAsBaseNormal=yes", "BaseNormal=yes", "", "");
+    let mut sim = placement_sim();
+    spawn_test_unit(&mut sim, &rules, "MTNK", "Alliance", 12, 10);
+    register_test_owner(&mut sim, "Americans");
+    mark_allied(&mut sim, "Americans", "Alliance");
+    let owner = sim.interner.get("Americans").unwrap();
+    assert!(sim.build_area_provider_cells(&rules, owner).is_empty());
+    let obj = rules.object("GAPOWR").unwrap();
+    assert!(!sim.is_within_build_area(&rules, "Americans", obj, 13, 10));
+}
+
+#[test]
+fn kratos_aircraft_cannot_lend_base_area() {
+    let rules = kratos_base_normal_rules(
+        "AllowUnitAsBaseNormal=yes\nAllowJumpjetAsBaseNormal=yes",
+        "",
+        "",
+        "BaseNormal=yes\nEligibileForAllyBuilding=yes",
+    );
+    let mut sim = placement_sim();
+    spawn_test_unit(&mut sim, &rules, "HORNET", "Americans", 12, 10);
+    let owner = sim.interner.get("Americans").unwrap();
+    assert!(
+        sim.build_area_provider_cells(&rules, owner).is_empty(),
+        "mobile nodes exclude AircraftType"
+    );
+    let obj = rules.object("GAPOWR").unwrap();
+    assert!(!sim.is_within_build_area(&rules, "Americans", obj, 13, 10));
+}
+
+#[test]
+fn kratos_jumpjet_stationary_counts_but_moving_needs_the_jumpjet_switch() {
+    let moving_off =
+        kratos_base_normal_rules("AllowUnitAsBaseNormal=yes", "", "BaseNormal=yes", "");
+    let mut sim = placement_sim();
+    let unit = spawn_test_unit(&mut sim, &moving_off, "JETTANK", "Americans", 12, 10);
+    let owner = sim.interner.get("Americans").unwrap();
+    assert_eq!(
+        sim.build_area_provider_cells(&moving_off, owner),
+        vec![(12, 10)],
+        "a stationary jumpjet is an ordinary unit"
+    );
+    {
+        let entity = sim.substrate.entities.get_mut(unit).unwrap();
+        let runtime = entity
+            .locomotor
+            .as_mut()
+            .and_then(|loco| loco.jumpjet_runtime_mut())
+            .expect("jumpjet runtime");
+        *runtime = runtime.clone().with_moving_for_test(true);
+    }
+    assert!(
+        sim.build_area_provider_cells(&moving_off, owner).is_empty(),
+        "a moving jumpjet is excluded without AllowJumpjetAsBaseNormal"
+    );
+
+    let moving_on = kratos_base_normal_rules(
+        "AllowUnitAsBaseNormal=yes\nAllowJumpjetAsBaseNormal=yes",
+        "",
+        "BaseNormal=yes",
+        "",
+    );
+    let mut sim = placement_sim();
+    let unit = spawn_test_unit(&mut sim, &moving_on, "JETTANK", "Americans", 12, 10);
+    {
+        let entity = sim.substrate.entities.get_mut(unit).unwrap();
+        let runtime = entity
+            .locomotor
+            .as_mut()
+            .and_then(|loco| loco.jumpjet_runtime_mut())
+            .expect("jumpjet runtime");
+        *runtime = runtime.clone().with_moving_for_test(true);
+    }
+    let owner = sim.interner.get("Americans").unwrap();
+    assert_eq!(
+        sim.build_area_provider_cells(&moving_on, owner),
+        vec![(12, 10)]
+    );
+}
+
+#[test]
+fn kratos_jumpjet_switch_works_without_the_unit_switch() {
+    let rules = kratos_base_normal_rules("AllowJumpjetAsBaseNormal=yes", "", "BaseNormal=yes", "");
+    let mut sim = placement_sim();
+    let unit = spawn_test_unit(&mut sim, &rules, "JETTANK", "Americans", 12, 10);
+    {
+        let entity = sim.substrate.entities.get_mut(unit).unwrap();
+        let runtime = entity
+            .locomotor
+            .as_mut()
+            .and_then(|loco| loco.jumpjet_runtime_mut())
+            .expect("jumpjet runtime");
+        *runtime = runtime.clone().with_moving_for_test(true);
+    }
+    let owner = sim.interner.get("Americans").unwrap();
+    assert_eq!(sim.build_area_provider_cells(&rules, owner), vec![(12, 10)]);
+}
+
+#[test]
+fn kratos_mobile_provider_joins_batched_build_area_and_respects_bounds() {
+    let rules = kratos_base_normal_rules("AllowUnitAsBaseNormal=yes", "BaseNormal=yes", "", "");
+    let mut sim = placement_sim();
+    spawn_test_unit(&mut sim, &rules, "MTNK", "Americans", 12, 10);
+    let owner = sim.interner.get("Americans").unwrap();
+    let providers = |bounds| {
+        crate::sim::production::BuildAreaProviders::of_in_bounds(
+            &sim.substrate.occupancy,
+            &sim.substrate.entities,
+            &sim.interner,
+            &sim.session,
+            &sim.debug_tools,
+            &sim.house_alliances,
+            &sim.houses,
+            &rules,
+            owner,
+            bounds,
+        )
+    };
+    let obj = rules.object("GAPOWR").unwrap();
+    let all = providers(None);
+    assert!(all.admits(obj, 13, 10));
+    assert!(!all.admits(obj, 20, 10));
+    let kept = providers(Some((12, 10, 12, 10)));
+    assert!(kept.admits(obj, 13, 10));
+    let excluded = providers(Some((13, 10, 13, 10)));
+    assert!(
+        !excluded.admits(obj, 13, 10),
+        "a mobile provider outside provider_bounds is not collected"
     );
 }

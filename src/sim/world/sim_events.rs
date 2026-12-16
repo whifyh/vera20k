@@ -11,6 +11,7 @@ use crate::sim::components::Position;
 use crate::sim::intern::InternedId;
 use crate::sim::radar::RadarEventRequest;
 use crate::util::fixed_math::SimFixed;
+use vera20k_sim_world::sim::world::TriggerSoundTarget;
 
 /// The alliance voices MakeAlly and MakeEnemy queue for the local House.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -63,21 +64,6 @@ pub struct AresUnitLostLine {
     pub eva: InternedId,
     /// A Foot creates the radar event; a building creates none.
     pub radar_event: bool,
-}
-
-/// The native playback destination for a map-authored sound reference.
-#[derive(Debug, Clone)]
-pub enum TriggerSoundTarget {
-    Centered,
-    Eva,
-    Coordinate {
-        coordinate: DriveCoord,
-        flags: u32,
-    },
-    Object {
-        owner: u64,
-        world: crate::sim::anim_class::AnimWorldCoord,
-    },
 }
 
 /// A sound event produced during simulation (combat, death, production).
@@ -287,13 +273,28 @@ pub enum SimSoundEvent {
     /// -1 or an unknown ordinal plays nothing (`0x0075093B`).
     VocCenteredIndex { index: i32 },
     /// `VocClass::PlayAt @ 0x007509E0` of a rules-named sound at an object's
-    /// Location: the mind-control capture, release and overload sounds.
-    /// `audible_to` names the houses a `HouseClass::IsHumanPlayer
-    /// @ 0x0050B6F0` gate admits (the local player must own one of them; the
-    /// app resolves it); `None` plays for everyone.
+    /// Location (building repair/sale, bombs, airstrike aborts, crate pickups,
+    /// overload deaths, etc.). `audible_to` names the houses a
+    /// `HouseClass::IsHumanPlayer @ 0x0050B6F0` gate admits; `None` plays for
+    /// everyone.
     VocAt {
         sound_id: SoundName,
         audible_to: Option<[InternedId; 2]>,
+        rx: u16,
+        ry: u16,
+        sub_x: SimFixed,
+        sub_y: SimFixed,
+        world_z_leptons: i32,
+    },
+    /// Combat/tactical `VocClass::PlayAt @ 0x007509E0` cue scoped to two
+    /// involved houses (`YuriMindControlSound`, NPatch `MindClearedSound`).
+    /// Plays for any involved local player (`HouseClass::IsHumanPlayer`),
+    /// delegated tactical co-op partner (`ControlProjection::can_order`), or
+    /// observer/spectator view without admitting owner-only UI clicks or global
+    /// crate voice lines to observers.
+    TacticalVocAt {
+        sound_id: SoundName,
+        audible_to: [InternedId; 2],
         rx: u16,
         ry: u16,
         sub_x: SimFixed,
@@ -611,20 +612,26 @@ pub enum SimSoundEvent {
         owner: InternedId,
         world: crate::sim::anim_class::AnimWorldCoord,
     },
-    /// Tank-bunker walls-up cue — emitted on install. App resolves to
+    /// Tank-bunker walls-up cue — emitted on install. The app plays the
+    /// building type's `BunkerWallsUpSound=` when set, otherwise
     /// [AudioVisual] BunkerWallsUpSound (retail "TankBunkerUp"), at the
     /// bunker's Location (`BuildingClass::UpdateBunker @ 0x00458E50` state 5,
     /// `0x0045934A..0x0045936F`).
     BunkerWallsUp {
         world: crate::sim::anim_class::AnimWorldCoord,
+        /// The resolved cue; `None` when no key names a sound.
+        sound: Option<SoundName>,
     },
     /// Tank-bunker walls-down cue — emitted on normal exit / clear teardown.
-    /// App resolves to [AudioVisual] BunkerWallsDownSound (retail "TankBunkerDown"),
+    /// The app plays the building type's `BunkerWallsDownSound=` when set,
+    /// otherwise [AudioVisual] BunkerWallsDownSound (retail "TankBunkerDown"),
     /// at the bunker's Location (`ClearBunker @ 0x00459470`,
     /// `0x004594A2..0x004594C8`; `EmptyBunker @ 0x004595C0`,
     /// `0x004595E7..0x0045960D`).
     BunkerWallsDown {
         world: crate::sim::anim_class::AnimWorldCoord,
+        /// The resolved cue; `None` when no key names a sound.
+        sound: Option<SoundName>,
     },
     /// A paratrooper left the paradrop plane (`AircraftClass::Drop_Payload`
     /// plays `[AudioVisual] ChuteSound=` at the plane's Location,
@@ -734,6 +741,7 @@ impl SimSoundEvent {
     pub(crate) fn voc_at_location(
         sound_id: SoundName,
         entity: &crate::sim::game_entity::GameEntity,
+        on_bridge: bool,
         terrain: Option<&ResolvedTerrainGrid>,
     ) -> Self {
         Self::VocAt {
@@ -743,7 +751,10 @@ impl SimSoundEvent {
             ry: entity.position.ry(),
             sub_x: entity.position.sub_x(),
             sub_y: entity.position.sub_y(),
-            world_z_leptons: crate::sim::movement::ground_pose::object_location(entity, terrain).z,
+            world_z_leptons: crate::sim::movement::ground_pose::object_location(
+                entity, on_bridge, terrain,
+            )
+            .z,
         }
     }
 
@@ -789,6 +800,22 @@ impl SimSoundEvent {
         }
     }
 
+    pub(crate) fn tactical_voc_at(
+        sound_id: SoundName,
+        audible_to: [InternedId; 2],
+        position: &Position,
+    ) -> Self {
+        Self::TacticalVocAt {
+            sound_id,
+            audible_to,
+            rx: position.rx(),
+            ry: position.ry(),
+            sub_x: position.sub_x(),
+            sub_y: position.sub_y(),
+            world_z_leptons: Self::world_z_leptons(position),
+        }
+    }
+
     fn world_z_leptons(position: &Position) -> i32 {
         crate::sim::movement::ground_pose::position_world_coord(position).z
     }
@@ -814,6 +841,10 @@ pub struct SimFireEvent {
     pub weapon_slot: WeaponSlot,
     /// Selected weapon section id.
     pub weapon_id: InternedId,
+    /// Native weapon-array index returned by the selection ladder (`Fire_At`'s
+    /// `wpIdx`). Phobos' `0x006FF42B` firing-anim hook stores it as
+    /// `FiringAnim_WeaponIndex` for the update's `GetFLH`.
+    pub weapon_index: i32,
     /// Firing object's facing at the fire tick.
     #[cfg(any(test, feature = "test-support"))]
     pub facing: u8,
@@ -852,6 +883,7 @@ impl SimFireEvent {
             attacker_id,
             weapon_slot: crate::sim::combat::combat_weapon::WeaponSlot::Primary,
             weapon_id: crate::sim::intern::test_intern("TESTWEAPON"),
+            weapon_index: 0,
             facing: 0,
             origin_snapshot: FireOriginSnapshot { facing: 0 },
             target: crate::sim::combat::TargetKind::Cell(0, 0),

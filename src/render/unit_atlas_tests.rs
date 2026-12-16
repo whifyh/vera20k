@@ -667,7 +667,11 @@ fn tumble_selects_one_physical_section_for_body_and_shadow() {
     );
     assert_eq!(
         paint_raster.pages,
-        crate::render::vxl_normals::diffuse_pages(4, glam::Mat3::from_mat4(matrix))
+        crate::render::vxl_normals::diffuse_pages(
+            4,
+            glam::Mat3::from_mat4(matrix),
+            crate::render::vxl_normals::VxlLight::default(),
+        )
     );
     let Some(vxl_raster::VoxelImage::Stencil {
         raster: shadow_raster,
@@ -807,4 +811,119 @@ fn phobos_art_image_swap_names_vehicle_voxel_from_art() {
     };
     let model = UnitModel::load(&assets, "SAPCX", Some(&rules)).expect("SAPC.VXL loads");
     assert_eq!(model.body.unwrap().identity().0, "SAPC");
+}
+
+/// Phobos `TurretShadow=`: a gun vehicle asks the atlas for the turret's and
+/// the barrel's stencils, and each bakes. The ART key alone overrides the
+/// global `DrawTurretShadow=no`, and a type without it gets neither.
+#[test]
+fn phobos_turret_shadow_bakes_the_gun_stencils_beside_the_body() {
+    use crate::rules::retail_ini_fixture::retail_assets;
+    let Some((_, assets)) = retail_assets() else {
+        return;
+    };
+    let vehicle = "[VehicleTypes]\n0=MTNKX\n\
+                    [MTNKX]\nStrength=100\nTurret=yes\n\
+                    Locomotor={4A582741-9839-11d1-B709-00A024DDAFD1}\n";
+    let art = IniFile::from_str("[MTNKX]\nImage=GTNK\nVoxel=yes\nTurretShadow=yes\n");
+    let mut rules = RuleSet::from_ini_with_fixed_art_for_test(
+        &IniFile::from_str(&format!(
+            "[General]\nArtImageSwap=true\n[AudioVisual]\nDrawTurretShadow=no\n{vehicle}"
+        )),
+        &art,
+    )
+    .unwrap();
+    rules.install_art_data(crate::rules::art_data::ArtRegistry::from_ini(&art));
+    assert!(
+        rules.phobos(),
+        "the [AudioVisual] key alone selects the extension"
+    );
+    assert!(rules.phobos_turret_shadow("MTNKX"));
+
+    let demand = UnitAtlasDemand {
+        ground: BTreeSet::from(["MTNKX".to_string()]),
+        ..Default::default()
+    };
+    let (keys, _) = needed_unit_keys(&demand, &assets, Some(&rules));
+    let model = UnitModel::load(&assets, "MTNKX", Some(&rules)).expect("GTNK.VXL and its turret");
+    for layer in [VxlLayer::TurretShadow, VxlLayer::BarrelShadow] {
+        let key = UnitSpriteKey {
+            type_id: "MTNKX".into(),
+            turret_index: 0,
+            facing: 0,
+            layer,
+            frame: 0,
+            slope_type: 0,
+            barrel_pitch: 0,
+        };
+        assert!(keys.contains(&key), "{layer:?} is demand");
+        let (_, bounds) = model
+            .render(&key, None, None, &mut None, false)
+            .unwrap_or_else(|| panic!("{layer:?} bakes"));
+        let [_, _, width, height] = bounds.expect("a stencil crop");
+        assert!(width > 0 && height > 0, "{layer:?} marks pixels");
+    }
+
+    // Without the ART override the global `no` keeps stock: no gun stencils.
+    let mut stock = RuleSet::from_ini_with_fixed_art_for_test(
+        &IniFile::from_str(&format!(
+            "[General]\nArtImageSwap=true\n[AudioVisual]\nDrawTurretShadow=no\n{vehicle}"
+        )),
+        &IniFile::from_str("[MTNKX]\nImage=GTNK\nVoxel=yes\n"),
+    )
+    .unwrap();
+    stock.install_art_data(crate::rules::art_data::ArtRegistry::from_ini(
+        &IniFile::from_str("[MTNKX]\nImage=GTNK\nVoxel=yes\n"),
+    ));
+    assert!(!stock.phobos_turret_shadow("MTNKX"));
+    let (keys, _) = needed_unit_keys(&demand, &assets, Some(&stock));
+    assert!(
+        !keys
+            .iter()
+            .any(|key| matches!(key.layer, VxlLayer::TurretShadow | VxlLayer::BarrelShadow)),
+        "stock and a global no bake no gun stencils"
+    );
+}
+
+#[test]
+fn ground_vehicles_get_shadow_models_without_jumpjet_locomotor_warheads() {
+    let rules = RuleSet::from_ini(&IniFile::from_str(
+        "[VehicleTypes]\n0=TNK\n1=SHP\n2=TUN\n\
+         [TNK]\nStrength=100\nLocomotor={4A582741-9839-11d1-B709-00A024DDAFD1}\n\
+         [SHP]\nStrength=100\nLocomotor={2BEA74E1-7CCA-11d3-BE14-00104B62A16C}\n\
+         [TUN]\nStrength=100\nLocomotor={4A582743-9839-11d1-B709-00A024DDAFD1}\n",
+    ))
+    .unwrap();
+    for id in ["TNK", "SHP", "TUN"] {
+        let shadow = ShadowModel::for_type(&rules, id)
+            .unwrap_or_else(|| panic!("{id} must admit native shadow templates without Magnetron"));
+        assert!(shadow.ground, "{id} should mark ground shadow support");
+    }
+}
+
+#[test]
+fn phobos_vxl_shadow_art_keys_resolve_via_object_image() {
+    let rules_ini = IniFile::from_str(
+        "[General]\nPhobos=yes\n\
+         [AudioVisual]\nDrawTurretShadow=no\n\
+         [VehicleTypes]\n0=MTNK\n\
+         [MTNK]\nImage=GTNK\nStrength=300\nTurret=yes\n\
+         Locomotor={4A582741-9839-11d1-B709-00A024DDAFD1}\n",
+    );
+    let art_ini = IniFile::from_str(
+        "[GTNK]\nVoxel=yes\nTurretShadow=yes\nShadowIndices=1,2\nShadowIndices.Frame=3,4\n",
+    );
+    let mut rules = RuleSet::from_ini_with_fixed_art_for_test(&rules_ini, &art_ini).unwrap();
+    rules.install_art_data(crate::rules::art_data::ArtRegistry::from_ini(&art_ini));
+    assert!(rules.phobos());
+    assert!(
+        rules.phobos_turret_shadow("MTNK"),
+        "phobos_turret_shadow must look up [GTNK] via MTNK's Image=GTNK"
+    );
+    let shadow = ShadowModel::for_type(&rules, "MTNK").expect("MTNK shadow model");
+    assert_eq!(shadow.section_count, 2);
+    assert_eq!(shadow.sections[0].index, 1);
+    assert_eq!(shadow.sections[0].frame, Some(3));
+    assert_eq!(shadow.sections[1].index, 2);
+    assert_eq!(shadow.sections[1].frame, Some(4));
 }

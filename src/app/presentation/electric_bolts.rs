@@ -1,6 +1,7 @@
 //! EBolt4C2830 reverse tactical traversal and4C29E0 scene cleanup. These
-//! copied effects have no Abstract ID or save record. Only a Unit's FireAt
-//! bolt links to its source ([`ElectricBolts::follow_owners`]). Unlike lasers
+//! copied effects have no Abstract ID or save record. Only FireAt's bolt
+//! links to its source ([`ElectricBolts::follow_owners`]): stock only a Unit,
+//! Phobos any Techno the weapon's `Bolt.FollowFLH` admits. Unlike lasers
 //! they age on each tactical composite, even without Logic; a draw between
 //! composites shows the last one's lines ([`ElectricBolts::shown`]).
 
@@ -19,7 +20,7 @@ struct Bolt {
 }
 
 #[derive(Debug, serde::Serialize)]
-pub(crate) struct ElectricBoltObservation {
+pub struct ElectricBoltObservation {
     birth_frame: i32,
     from: [i32; 3],
     to: [i32; 3],
@@ -30,7 +31,7 @@ pub(crate) struct ElectricBoltObservation {
 }
 
 #[derive(Default)]
-pub(crate) struct ElectricBolts {
+pub struct ElectricBolts {
     live: Vec<Bolt>,
     lines: Vec<SurfaceLine>,
     /// The camera `lines` are projected through.
@@ -38,11 +39,14 @@ pub(crate) struct ElectricBolts {
 }
 
 impl ElectricBolts {
-    pub(crate) fn create(&mut self, mut birth: ElectricBoltBirth) {
+    pub fn create(&mut self, mut birth: ElectricBoltBirth) {
         // SpawnElectricBoltEffect (`0x006FD5F2..0x006FD606`) links a bolt
         // only into an empty Unit `+0x6DC`; the slot holds the Unit's live
-        // owned bolt until that bolt's last pass (`0x004C29A9`).
-        if let Some(owner) = birth.owner
+        // owned bolt until that bolt's last pass (`0x004C29A9`). Phobos's
+        // `_SetOwner` (`0x6FD5D6`) tracks a TechnoExt list instead, so
+        // `one_owner_per_techno` is false there.
+        if birth.one_owner_per_techno
+            && let Some(owner) = birth.owner
             && self
                 .live
                 .iter()
@@ -53,14 +57,14 @@ impl ElectricBolts {
         self.live.push(Bolt {
             phase: birth.phase,
             owner_source: birth.owner.map(|_| birth.from),
+            decay: birth.lifetime,
             birth,
-            decay: 0x10000,
         });
     }
 
     /// Publish the active bolts' muzzle positions before lending the world.
     /// Draws beside that tick use the same coordinates until it comes back.
-    pub(crate) fn capture_owner_sources(&mut self, host: &SimHost) {
+    pub fn capture_owner_sources(&mut self, host: &SimHost) {
         let Some(runtime) = host.home_runtime() else {
             return;
         };
@@ -116,6 +120,13 @@ impl ElectricBolts {
     ) -> &[SurfaceLine] {
         self.lines.clear();
         self.camera = viewport.camera;
+        // `viewport.camera` is the battlefield top-left corner, so bolt
+        // projection is client-relative; clip against `[0, 0, w, h]` here and
+        // let the shared line rasterizer apply the docked frame offset once.
+        let client_viewport = SurfaceLineViewport {
+            clip: [0, 0, viewport.clip[2], viewport.clip[3]],
+            ..viewport
+        };
         for bolt in self.live.iter_mut().rev() {
             if bolt.decay != 0 {
                 let draw = ElectricBoltDraw {
@@ -125,6 +136,8 @@ impl ElectricBolts {
                     phase: bolt.phase,
                     alternate_color: bolt.birth.alternate_color,
                     colors: bolt.birth.colors,
+                    disable: bolt.birth.disable,
+                    arcs: bolt.birth.arcs,
                 };
                 // EBoltMgr::UpdateAndDrawAll @ 0x004C2830 calls Draw4C1F20
                 // before incrementing phase at4C293D, then shifts decay at
@@ -132,7 +145,7 @@ impl ElectricBolts {
                 // must not skip geometry's shared Main draws or either update.
                 let emit = visible(&bolt.birth);
                 draw.lines(
-                    viewport,
+                    client_viewport,
                     palette.expect("loaded tactical PALETTE.PAL"),
                     main,
                     |line| {
@@ -160,7 +173,7 @@ impl ElectricBolts {
         &self.lines
     }
 
-    pub(crate) fn observations(&self) -> impl Iterator<Item = ElectricBoltObservation> + '_ {
+    pub fn observations(&self) -> impl Iterator<Item = ElectricBoltObservation> + '_ {
         self.live.iter().map(|bolt| ElectricBoltObservation {
             birth_frame: bolt.birth.frame,
             from: [bolt.birth.from.x, bolt.birth.from.y, bolt.birth.from.z],

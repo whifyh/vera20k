@@ -10,6 +10,7 @@ use crate::sim::command::{
     Command, CommandEnvelope, PlaceRecord, ProductionEvent, ProductionRecord,
 };
 use crate::sim::intern::InternedId;
+use crate::sim::power_system::PowerState;
 use crate::sim::runtime::{SimResources, SimRuntime};
 use crate::sim::world::cost_of;
 use crate::sim::world::encode_place_mobile_record;
@@ -21,14 +22,28 @@ use crate::sim::world::retain_process_state_for_load;
 use crate::sim::world::{FrameEffects, Simulation, TickLane};
 
 fn rules(collision: bool) -> RuleSet {
+    rules_with(collision, false, true)
+}
+
+fn rules_with(collision: bool, ares: bool, cloning_powered: bool) -> RuleSet {
     let vehicles = if collision {
         "0=E1\n1=HOST\n2=SLAV\n3=HORN"
     } else {
         "0=HOST"
     };
     let building_collision = if collision { "3=HORN" } else { "" };
+    let switch_lines = if ares {
+        "Ares=yes\nPhobos=yes\n"
+    } else {
+        ""
+    };
+    let cloning_power_line = if cloning_powered {
+        ""
+    } else {
+        "Cloning.Powered=no\n"
+    };
     let ini = crate::sim::arena_fixture::clear_ground_ini(&format!(
-        "[General]\nBuildSpeed=.1\nAnimToInfantry=E1\n\
+        "[General]\nBuildSpeed=.1\n{switch_lines}AnimToInfantry=E1\n\
          [Countries]\n0=Americans\n1=Russians\n\
          [InfantryTypes]\n0=E1\n1=SLAV\n[VehicleTypes]\n{vehicles}\n\
          [AircraftTypes]\n0=HORN\n[BuildingTypes]\n0=GAPILE\n1=GAWEAP\n2=VAT\n{building_collision}\n\
@@ -41,7 +56,7 @@ fn rules(collision: bool) -> RuleSet {
          SpawnRegenRate=600\nSlaveRegenRate=500\n\
          [GAPILE]\nStrength=1000\nFactory=InfantryType\nOwner=Americans,Russians\n\
          [GAWEAP]\nStrength=1000\nFactory=UnitType\nOwner=Americans\n\
-         [VAT]\nStrength=1000\nCloning=yes\nOwner=Americans\n"
+         [VAT]\nStrength=1000\nCloning=yes\nPowered=yes\nPower=-100\n{cloning_power_line}Owner=Americans\n"
     ));
     let art = IniFile::from_str(
         "[E1]\nSequence=GI\n[SLAV]\nSequence=GI\n\
@@ -49,7 +64,15 @@ fn rules(collision: bool) -> RuleSet {
          [GAPILE]\nFoundation=1x1\n[GAWEAP]\nFoundation=1x1\n[VAT]\nFoundation=1x1\n\
          [CHANGE]\nStart=0\nEnd=1\nLoopEnd=1\nRate=900\nMakeInfantry=0\n",
     );
-    let mut rules = RuleSet::from_ini_with_fixed_art_for_test(&ini, &art).unwrap();
+    let mut rules = if ares {
+        let processed = crate::rules::native_processing::RulesLayerStack::new(ini.clone())
+            .with_ares_mix(true)
+            .process_with_fixed_art(&art)
+            .unwrap();
+        RuleSet::from_processed_rules(&processed).unwrap()
+    } else {
+        RuleSet::from_ini_with_fixed_art_for_test(&ini, &art).unwrap()
+    };
     let mut registry = crate::rules::art_data::ArtRegistry::from_ini(&art);
     registry.bind_anim_frame_count_for_test("CHANGE", 2);
     rules.replace_art_registry_for_test(registry);
@@ -67,7 +90,10 @@ fn rules(collision: bool) -> RuleSet {
 }
 
 fn world(collision: bool, vat: bool) -> (SimRuntime, InternedId) {
-    let rules = rules(collision);
+    world_with_rules(rules(collision), vat)
+}
+
+fn world_with_rules(rules: RuleSet, vat: bool) -> (SimRuntime, InternedId) {
     let mut sim = Simulation::with_seed(0x4c9c_7000);
     intern_rule_type_ids(&mut sim.interner, &rules);
     tests::install_infantry_delivery_fixture_map(&mut sim);
@@ -154,14 +180,14 @@ fn held(sim: &Simulation, owner: InternedId, category: ProductionCategory) -> Op
 
 fn assert_type(runtime: &SimRuntime, id: u64, family: ObjectCategory, name: &str) {
     let rules = &runtime.resources.rules;
-    let entity = runtime.simulation.entities().get(id).unwrap();
+    let (entity, core) = runtime.simulation.entities().get_with_core(id).unwrap();
     let object = rules.object_in_category(family, name).unwrap();
     assert_eq!(entity.category(), EntityCategory::from(family));
     assert!(std::ptr::eq(
         entity_object_type(&runtime.simulation.interner, entity, rules).unwrap(),
         object
     ));
-    assert_eq!(entity.health.current(), object.strength);
+    assert_eq!(core.health().current(), object.strength);
     assert_eq!(entity.seldom.crushable_facts.crushable(), object.crushable);
     assert_eq!(entity.ammo().map(|ammo| ammo.current()), Some(object.ammo));
     assert_eq!(entity.seldom.type_facts.foundation(), &object.foundation);
@@ -193,15 +219,7 @@ fn typed_duplicate_paid_start_place_and_promotion_preserve_constructor_type() {
         frame(&mut runtime, owner, &commands);
         let first = held(&runtime.simulation, owner, ProductionCategory::Infantry).unwrap();
         assert_type(&runtime, first, ObjectCategory::Infantry, "E1");
-        assert!(
-            runtime
-                .simulation
-                .entities()
-                .get(first)
-                .unwrap()
-                .lifecycle
-                .in_limbo()
-        );
+        assert!(runtime.simulation.entities().in_limbo(first));
         assert_eq!(
             runtime
                 .simulation
@@ -232,27 +250,12 @@ fn typed_duplicate_paid_start_place_and_promotion_preserve_constructor_type() {
                     place = true;
                 }
             }
-            if !runtime
-                .simulation
-                .entities()
-                .get(first)
-                .unwrap()
-                .lifecycle
-                .in_limbo()
-            {
+            if !runtime.simulation.entities().in_limbo(first) {
                 break;
             }
         }
         assert!(place, "ordinary strip issued native mobile PLACE");
-        assert!(
-            !runtime
-                .simulation
-                .entities()
-                .get(first)
-                .unwrap()
-                .lifecycle
-                .in_limbo()
-        );
+        assert!(!runtime.simulation.entities().in_limbo(first));
         assert_type(&runtime, first, ObjectCategory::Infantry, "E1");
         let next = held(&runtime.simulation, owner, ProductionCategory::Infantry).unwrap();
         assert_ne!(next, first);
@@ -388,6 +391,7 @@ fn typed_duplicate_paid_start_place_and_promotion_preserve_constructor_type() {
         );
         validate_restored_factory_state(
             &runtime.simulation.substrate.entities,
+            &runtime.simulation.substrate.slave_managers,
             &runtime.simulation.interner,
             &runtime.simulation.production,
             &runtime.resources.rules,
@@ -448,7 +452,7 @@ fn typed_duplicate_snapshot_rebind_continues_paid_queue_and_rejects_wrong_identi
         assert!(live.simulation.houses[&owner].economy().spent_credits() > 0);
         // Match native player-load resets of Scenario RNG and the unsaved
         // planner before comparing whole state and continuing both copies.
-        *live.simulation.scenario_rng = crate::sim::rng::SimRng::new(0);
+        live.simulation.scenario_rng = crate::sim::rng::SimRng::new(0);
         live.simulation.reset_planning_after_player_load();
         let rules = &live.resources.rules;
         // Validate player-load admission against the supplied synthetic map
@@ -493,6 +497,7 @@ fn typed_duplicate_snapshot_rebind_continues_paid_queue_and_rejects_wrong_identi
         assert!(restored.rebuild_dynamic_navigation(rules));
         validate_restored_factory_state(
             &restored.substrate.entities,
+            &restored.substrate.slave_managers,
             &restored.interner,
             &restored.production,
             rules,
@@ -514,7 +519,11 @@ fn typed_duplicate_snapshot_rebind_continues_paid_queue_and_rejects_wrong_identi
             bad.resolve_type_handles(rules);
             let invalid_owner = InternedId::from_index(u32::MAX);
             let wrong_type = bad.interner.get("HOST").unwrap();
-            let entity = bad.substrate.entities.get_mut(product).unwrap();
+            let (entity, status) = bad
+                .substrate
+                .entities
+                .get_mut_with_status_for_test(product)
+                .unwrap();
             match corruption {
                 0 => entity.set_owner_for_test(invalid_owner),
                 1 => entity.set_type_ref_for_test(wrong_type),
@@ -523,11 +532,12 @@ fn typed_duplicate_snapshot_rebind_continues_paid_queue_and_rejects_wrong_identi
                 } else {
                     EntityCategory::Infantry
                 }),
-                _ => entity.lifecycle.set_in_limbo_for_test(false),
+                _ => status.lifecycle_mut_for_test().set_in_limbo_for_test(false),
             }
             assert!(
                 validate_restored_factory_state(
                     &bad.substrate.entities,
+                    &bad.substrate.slave_managers,
                     &bad.interner,
                     &bad.production,
                     rules
@@ -568,13 +578,7 @@ fn typed_duplicate_snapshot_rebind_continues_paid_queue_and_rejects_wrong_identi
                     .complete_object()
                     .is_some()
             } else {
-                !live
-                    .simulation
-                    .entities()
-                    .get(product)
-                    .unwrap()
-                    .lifecycle
-                    .in_limbo()
+                !live.simulation.entities().in_limbo(product)
             };
             if complete {
                 finished = true;
@@ -612,15 +616,7 @@ fn typed_duplicate_snapshot_rebind_continues_paid_queue_and_rejects_wrong_identi
                 frame(runtime, owner, &[command]);
                 assert_eq!(held(&runtime.simulation, owner, category), Some(product));
                 assert!(held(&runtime.simulation, owner, ProductionCategory::Vehicle).is_none());
-                assert!(
-                    runtime
-                        .simulation
-                        .entities()
-                        .get(product)
-                        .unwrap()
-                        .lifecycle
-                        .in_limbo()
-                );
+                assert!(runtime.simulation.entities().in_limbo(product));
                 assert_type(runtime, product, family, "E1");
                 // A raw matching-slot wildcard cancels the head, rather than
                 // the indexed ABANDON arm that would remove a queued copy.
@@ -663,6 +659,7 @@ fn typed_duplicate_snapshot_rebind_continues_paid_queue_and_rejects_wrong_identi
             assert_type(runtime, successor, family, "E1");
             validate_restored_factory_state(
                 &runtime.simulation.substrate.entities,
+                &runtime.simulation.substrate.slave_managers,
                 &runtime.simulation.interner,
                 &runtime.simulation.production,
                 &runtime.resources.rules,
@@ -699,6 +696,7 @@ fn typed_duplicate_snapshot_rebind_continues_paid_queue_and_rejects_wrong_identi
             );
             validate_restored_factory_state(
                 &runtime.simulation.substrate.entities,
+                &runtime.simulation.substrate.slave_managers,
                 &runtime.simulation.interner,
                 &runtime.simulation.production,
                 &runtime.resources.rules,
@@ -749,14 +747,7 @@ fn name_only_compatibility_and_shared_creators_keep_their_native_type_families()
     let infantry = held(&runtime.simulation, owner, ProductionCategory::Infantry).unwrap();
     for _ in 0..2048 {
         frame(&mut runtime, owner, &[]);
-        if !runtime
-            .simulation
-            .entities()
-            .get(infantry)
-            .unwrap()
-            .lifecycle
-            .in_limbo()
-        {
+        if !runtime.simulation.entities().in_limbo(infantry) {
             break;
         }
     }
@@ -772,15 +763,7 @@ fn name_only_compatibility_and_shared_creators_keep_their_native_type_families()
     assert_eq!(copies.len(), 2, "source and ordinary vat copy");
     for id in copies {
         assert_type(&runtime, id, ObjectCategory::Infantry, "E1");
-        assert!(
-            !runtime
-                .simulation
-                .entities()
-                .get(id)
-                .unwrap()
-                .lifecycle
-                .in_limbo()
-        );
+        assert!(!runtime.simulation.entities().in_limbo(id));
     }
     // An ordinary Anim constructor plus its producer's SetOwnerHouse prior,
     // then normal frame AI; no direct MakeInfantry leaf call or completed flag.
@@ -845,15 +828,7 @@ fn name_only_compatibility_and_shared_creators_keep_their_native_type_families()
     );
     for id in converted {
         assert_type(&runtime, id, ObjectCategory::Infantry, "E1");
-        assert!(
-            !runtime
-                .simulation
-                .entities()
-                .get(id)
-                .unwrap()
-                .lifecycle
-                .in_limbo()
-        );
+        assert!(!runtime.simulation.entities().in_limbo(id));
     }
     // Known-family constructor children: Enslaves714DD7/67BAC0 and
     // Spawns714E9E/67BD30, both with names also registered as UnitTypes.
@@ -879,7 +854,14 @@ fn name_only_compatibility_and_shared_creators_keep_their_native_type_families()
     let host = held(&runtime.simulation, owner, ProductionCategory::Vehicle).unwrap();
     assert_type(&runtime, host, ObjectCategory::Vehicle, "HOST");
     let entity = runtime.simulation.entities().get(host).unwrap();
-    let slaves: Vec<_> = entity.slave_manager().unwrap().slaves().collect();
+    let slaves: Vec<_> = runtime
+        .simulation
+        .substrate
+        .slave_managers
+        .get(host)
+        .unwrap()
+        .slaves()
+        .collect();
     let spawns: Vec<_> = entity
         .spawn_manager()
         .unwrap()
@@ -900,4 +882,128 @@ fn name_only_compatibility_and_shared_creators_keep_their_native_type_families()
             .type_facts
             .spawned_non_missile_aircraft()
     );
+}
+
+#[test]
+fn cloning_powered_controls_the_ares_vat_copy_under_low_power() {
+    let mut counts = Vec::new();
+    for powered in [true, false] {
+        let (mut runtime, owner) = world_with_rules(rules_with(false, true, powered), true);
+        assert!(runtime.resources.rules.phobos());
+        let vat_type = runtime
+            .resources
+            .rules
+            .object("VAT")
+            .expect("the VAT type");
+        assert!(vat_type.powered, "the VAT type is powered");
+        assert_eq!(vat_type.power_drain(), 100, "the VAT type drains power");
+        let mut power = PowerState::default();
+        power.set_total_drain_for_test(100);
+        power.set_is_low_power_for_test(true);
+        runtime
+            .simulation
+            .power_states
+            .map_mut_for_test()
+            .insert(owner, power);
+        assert_eq!(
+            crate::sim::world::building_operational_state(
+                &runtime.simulation.substrate.entities,
+                &runtime.simulation.interner,
+                &runtime.simulation.power_states,
+                runtime.simulation.session.binary_frame(),
+                4,
+                &runtime.resources.rules,
+            ),
+            Some(false),
+            "the low-power VAT is not operational"
+        );
+        let commands = [produce(
+            &runtime,
+            owner,
+            ObjectCategory::Infantry,
+            "E1",
+            None,
+        )];
+        frame(&mut runtime, owner, &commands);
+        for _ in 0..2048 {
+            frame(&mut runtime, owner, &[]);
+        }
+        counts.push(
+            runtime
+                .simulation
+                .substrate
+                .entities
+                .owned_ids(owner, EntityCategory::Infantry)
+                .len(),
+        );
+    }
+    assert_eq!(
+        counts,
+        [1, 2],
+        "Cloning.Powered=true blocks the low-power copy; false keeps it"
+    );
+}
+
+#[test]
+fn cloning_powered_false_still_enforces_non_power_operational_gates() {
+    let cases: [(&str, fn(&mut crate::sim::world::Simulation, u64)); 4] = [
+        ("Construction", |sim, vat| {
+            if let Some((_, mut hot)) = sim.substrate.entities.hot_slot_mut_for_test(vat) {
+                hot.mission_mut().set_current_for_test(
+                    crate::sim::mission::MissionId::from_known(
+                        crate::sim::mission::MissionType::Construction,
+                    ),
+                    0,
+                );
+            }
+        }),
+        ("Selling", |sim, vat| {
+            if let Some((_, mut hot)) = sim.substrate.entities.hot_slot_mut_for_test(vat) {
+                hot.mission_mut().set_current_for_test(
+                    crate::sim::mission::MissionId::from_known(
+                        crate::sim::mission::MissionType::Selling,
+                    ),
+                    0,
+                );
+            }
+        }),
+        ("EMP", |sim, vat| {
+            if let Some(entity) = sim.substrate.entities.get_mut(vat) {
+                entity.set_emp_remaining_for_test(500);
+            }
+        }),
+        ("Offline", |sim, vat| {
+            if let Some(entity) = sim.substrate.entities.get_mut(vat) {
+                entity.set_building_online_for_test(false);
+            }
+        }),
+    ];
+
+    for (label, disable_vat) in cases {
+        let (mut runtime, owner) = world_with_rules(rules_with(false, true, false), true);
+        // Put the house in low power too — Cloning.Powered=false ignores low
+        // power, yet Construction/Selling/EMP/Offline must still block cloning.
+        let mut power = PowerState::default();
+        power.set_total_drain_for_test(100);
+        power.set_is_low_power_for_test(true);
+        runtime
+            .simulation
+            .power_states
+            .map_mut_for_test()
+            .insert(owner, power);
+        disable_vat(&mut runtime.simulation, 4);
+        assert_eq!(
+            crate::sim::world::building_operational_state_with_power(
+                &runtime.simulation.substrate.entities,
+                &runtime.simulation.interner,
+                &runtime.simulation.power_states,
+                runtime.simulation.session.binary_frame(),
+                4,
+                &runtime.resources.rules,
+                false,
+            ),
+            Some(false),
+            "{label} VAT must not be operational even with Cloning.Powered=false"
+        );
+    }
 }

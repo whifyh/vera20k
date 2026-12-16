@@ -9,14 +9,51 @@ use winit::event::MouseButton;
 use winit::keyboard::KeyCode;
 
 use super::house_ui::{HouseUiSources, country_display_name};
-use super::window_ui::{self, WindowPass};
-use crate::app::input::{commands::queue_battlefield_assist, dispatch::selected_in_order};
+use super::window_ui;
+use super::world::{PresentationFrontend, PresentationMatch as MatchState, PresentationMatchMut};
+use crate::app::input::dispatch::selected_in_order;
 use crate::app::match_runtime::sim_host::SimWrite;
-use crate::app::match_runtime::state::MatchState;
+use crate::app::window_ui_surface::WindowPass;
+pub struct AppState<'a> {
+    pub diag: &'a crate::app::diagnostics::state::DiagnosticsState,
+    pub catalog: Option<&'a crate::app::process_assets::ProcessAudioCatalog>,
+    pub sfx: &'a mut Option<crate::audio::sfx::SfxPlayer>,
+    pub platform: &'a PlatformState,
+    pub renderer: &'a RendererState,
+    pub settings: &'a RetailOptionsProfile,
+    pub frontend: PresentationFrontend<'a>,
+    pub match_state: PresentationMatchMut<'a>,
+    pub strings: &'a Strings,
+    pub shell_rules: &'a crate::app::shell_rules::ShellRules,
+}
+fn queue_battlefield_assist(
+    state: &mut AppState,
+    actions: impl IntoIterator<Item = BattlefieldAssistAction>,
+) -> bool {
+    let result = crate::app::input::commands::queue_battlefield_assist(
+        state.match_state.sim_runtime,
+        state.match_state.match_diagnostics,
+        actions,
+    );
+    if result == Some(false) {
+        let mut ctx = state.match_state.message_ctx(
+            state.platform,
+            state.renderer,
+            state.diag,
+            state.frontend,
+            state.shell_rules,
+            state.settings,
+        );
+        let mut sounds = crate::app::ui_sound::UiSounds::default();
+        crate::app::input::messages::post_command_backpressure(&mut ctx, &mut sounds);
+        crate::app::ui_sound::play_ui_sounds(ctx.rules, state.catalog, state.sfx, sounds);
+    }
+    result.unwrap_or(false)
+}
+use crate::app::PlatformState;
 use crate::app::persistence::options_profile::RetailOptionsProfile;
 use crate::app::renderer_state::RendererState;
 use crate::app::strings::Strings;
-use crate::app::{AppState, PlatformState};
 use crate::render::batch::{InstanceBufferPool, SpriteInstance};
 use crate::render::bit_font::{BitFont, TextRaster};
 use crate::render::shell_text::{ScissorRect, TextRect};
@@ -131,19 +168,19 @@ pub(crate) struct YuriAssistant {
 }
 
 impl YuriAssistant {
-    pub(crate) fn markers_active(&self) -> bool {
+    pub fn markers_active(&self) -> bool {
         !self.markers_disabled && self.enemies.values().any(|enabled| *enabled)
     }
 
-    pub(crate) fn marks(&self, house: InternedId) -> bool {
+    pub fn marks(&self, house: InternedId) -> bool {
         !self.markers_disabled && self.enemies.get(&house).copied().unwrap_or(false)
     }
 
-    pub(crate) fn shroud_disabled(&self) -> bool {
+    pub fn shroud_disabled(&self) -> bool {
         self.shroud_disabled
     }
 
-    pub(crate) fn set_shroud_disabled(&mut self, value: bool) {
+    pub fn set_shroud_disabled(&mut self, value: bool) {
         if self.shroud_disabled != value {
             self.shroud_disabled = value;
             self.changed();
@@ -306,8 +343,8 @@ impl Production {
     }
 }
 
-pub(crate) fn reset_for_match(matched: &mut MatchState) {
-    let enabled = assist_player(matched).is_some();
+pub fn reset_for_match(matched: &mut PresentationMatchMut) {
+    let enabled = assist_player(&matched.as_view()).is_some();
     matched.match_presentation.yuri_assistant = YuriAssistant {
         shroud_disabled: enabled,
         ..YuriAssistant::default()
@@ -315,13 +352,13 @@ pub(crate) fn reset_for_match(matched: &mut MatchState) {
     matched.sim_runtime.set_enemy_actions(enabled);
 }
 
-pub(crate) fn capture(state: &mut AppState) {
+pub fn capture(state: &mut AppState) {
     if super::yuri_shroud::available(state) {
         capture_match(&mut state.match_state, &state.strings);
     }
 }
 
-pub(crate) fn capture_match(matched: &mut MatchState, strings: &Strings) {
+pub fn capture_match(matched: &mut PresentationMatchMut, strings: &Strings) {
     let Some(runtime) = matched.sim_runtime.home_runtime() else {
         return;
     };
@@ -392,7 +429,7 @@ pub(super) fn capture_enemy_action_lines(
 }
 
 fn player_rows(
-    matched: &MatchState,
+    matched: &PresentationMatchMut,
     strings: &Strings,
     sim: &crate::sim::world::Simulation,
     rules: &crate::rules::ruleset::RuleSet,
@@ -431,7 +468,12 @@ fn player_rows(
         }
     }
     let computer = strings.text("TXT_COMPUTER");
-    let names = HouseUiSources::from_state(matched, Some(rules), strings.table(), &computer);
+    let names = HouseUiSources::new(
+        matched.match_presentation.house_color_map(),
+        Some(rules),
+        strings.table(),
+        &computer,
+    );
     let mut rows: Vec<_> = sim
         .houses()
         .in_order()
@@ -487,11 +529,12 @@ fn player_rows(
                 team: teams.get(&id).copied(),
                 affiliation: {
                     if let Some(&team) = teams.get(&id) {
-                        let letter = crate::app::frontend::skirmish_shell_render::combo_item_label(
-                            Some(rules),
-                            strings,
-                            crate::ui::skirmish_shell::SkirmishComboItem::Team(i32::from(team)),
-                        );
+                        let letter = char::from(b'A'.saturating_add(team as u8)).to_string();
+                        let letter = if team < 4 {
+                            strings.label(&format!("LETTER_{letter}"), &letter)
+                        } else {
+                            letter
+                        };
                         crate::i18n::tr("VERA:TeamGroup").replace("{letter}", &letter)
                     } else {
                         crate::i18n::tr("VERA:YuriNoTeam")
@@ -1228,7 +1271,7 @@ fn drop_hit(drop: DropList, point: [i32; 2], rows: &[PlayerRow]) -> Option<Contr
     Some(Control::Background)
 }
 
-fn assist_player(matched: &MatchState) -> Option<(&Simulation, i8, InternedId)> {
+fn assist_player<'a>(matched: &MatchState<'a>) -> Option<(&'a Simulation, i8, InternedId)> {
     if matched.match_diagnostics.is_replay_playback() {
         return None;
     }
@@ -1255,7 +1298,7 @@ fn layout(state: &AppState) -> Option<(Layout, ScissorRect)> {
         &state.platform,
         &state.renderer,
         &state.frontend.screen,
-        &state.match_state,
+        &state.match_state.as_view(),
         &state.settings,
     )
 }
@@ -1269,7 +1312,7 @@ fn layout_for(
 ) -> Option<(Layout, ScissorRect)> {
     let presentation = &matched.match_presentation;
     if matched.paused()
-        || crate::app::input::campaign_input::is_locked(matched)
+        || matched.is_input_locked()
         || crate::app::input::layout_edit::active(presentation)
         || !super::yuri_shroud::available_for(platform, screen, matched)
     {
@@ -1279,7 +1322,7 @@ fn layout_for(
         platform,
         renderer,
         screen,
-        presentation,
+        presentation.sidebar_layout_spec(),
         settings,
     );
     let raster =
@@ -1357,7 +1400,7 @@ fn layout_for(
     })
 }
 
-pub(crate) fn marker_text_scale(
+pub fn marker_text_scale(
     platform: &PlatformState,
     renderer: &RendererState,
     screen: &GameScreen,
@@ -1374,10 +1417,10 @@ fn cursor(state: &AppState) -> [f32; 2] {
     let input = &state.match_state.input;
     window_ui::dialog_raster(&state.renderer, &state.frontend.screen, input)
         .unwrap_or(TextRaster::NATIVE)
-        .point([input.cursor_x, input.cursor_y])
+        .point([input.cursor_x(), input.cursor_y()])
 }
 
-pub(crate) fn pointer(state: &mut AppState, button: MouseButton, pressed: bool) -> bool {
+pub fn pointer(state: &mut AppState, button: MouseButton, pressed: bool) -> bool {
     let index = match button {
         MouseButton::Left => 0,
         MouseButton::Right => 1,
@@ -1423,7 +1466,7 @@ pub(crate) fn pointer(state: &mut AppState, button: MouseButton, pressed: bool) 
     true
 }
 
-pub(crate) fn pointer_moved(state: &mut AppState) -> bool {
+pub fn pointer_moved(state: &mut AppState) -> bool {
     let Some(grab) = state
         .match_state
         .match_presentation
@@ -1460,7 +1503,7 @@ fn set_drop_scroll(state: &mut AppState, offset: f32) {
     }
 }
 
-pub(crate) fn wheel(state: &mut AppState, lines: f32) -> bool {
+pub fn wheel(state: &mut AppState, lines: f32) -> bool {
     let Some((layout, _)) = layout(state) else {
         return false;
     };
@@ -1524,7 +1567,7 @@ pub(crate) fn wheel(state: &mut AppState, lines: f32) -> bool {
     false
 }
 
-pub(crate) fn toggle_panel(state: &mut AppState) -> bool {
+pub fn toggle_panel(state: &mut AppState) -> bool {
     if layout(state).is_none() {
         return false;
     }
@@ -1532,19 +1575,19 @@ pub(crate) fn toggle_panel(state: &mut AppState) -> bool {
     true
 }
 
-pub(crate) fn cancel_pointer(matched: &mut MatchState) {
+pub fn cancel_pointer(matched: &mut PresentationMatchMut) {
     let assistant = &mut matched.match_presentation.yuri_assistant;
     assistant.pointer = [None; 3];
     assistant.drop_pressed = false;
     assistant.drop_scroll_grab = None;
 }
 
-pub(crate) fn assist_key(state: &mut AppState, key: KeyCode, repeat: bool) -> bool {
+pub fn assist_key(state: &mut AppState, key: KeyCode, repeat: bool) -> bool {
     let strike = key == KeyCode::KeyJ;
     if !matches!(key, KeyCode::KeyL | KeyCode::KeyK | KeyCode::KeyJ) {
         return false;
     }
-    if !assist_player(&state.match_state).is_some_and(|(sim, source, _)| {
+    if !assist_player(&state.match_state.as_view()).is_some_and(|(sim, source, _)| {
         if strike {
             sim.battlefield_strikes_enabled()
         } else {
@@ -1561,15 +1604,16 @@ pub(crate) fn assist_key(state: &mut AppState, key: KeyCode, repeat: bool) -> bo
             .is_some()
     {
         let rules = crate::app::shell_rules::active_rules(
-            crate::app::shell_rules::RulesSource::of(
-                state.frontend.shell_route,
-                &state.frontend.screen,
-            ),
-            &state.shell_rules,
-            &state.match_state.sim_runtime,
+            state.frontend.rules_source,
+            state.shell_rules,
+            state.match_state.sim_runtime.rules(),
         );
-        let selected = selected_in_order(&state.match_state, rules);
-        if let Some((sim, _, house)) = assist_player(&state.match_state) {
+        let selected = selected_in_order(
+            state.match_state.input,
+            state.match_state.sim_runtime,
+            rules,
+        );
+        if let Some((sim, _, house)) = assist_player(&state.match_state.as_view()) {
             let actions = if strike {
                 rules.map_or_else(Vec::new, |rules| {
                     sim.battlefield_strike_actions(selected, rules)
@@ -1585,7 +1629,7 @@ pub(crate) fn assist_key(state: &mut AppState, key: KeyCode, repeat: bool) -> bo
     true
 }
 
-pub(crate) fn drop_is_armed(matched: &MatchState) -> bool {
+pub fn drop_is_armed(matched: &MatchState) -> bool {
     matched
         .match_presentation
         .yuri_assistant
@@ -1594,7 +1638,7 @@ pub(crate) fn drop_is_armed(matched: &MatchState) -> bool {
         && assist_player(matched).is_some()
 }
 
-pub(crate) fn drop_pointer(
+pub fn drop_pointer(
     state: &mut AppState,
     button: MouseButton,
     pressed: bool,
@@ -1603,7 +1647,7 @@ pub(crate) fn drop_pointer(
     if button != MouseButton::Left {
         return false;
     }
-    let armed = drop_is_armed(&state.match_state);
+    let armed = drop_is_armed(&state.match_state.as_view());
     let assistant = &mut state.match_state.match_presentation.yuri_assistant;
     if pressed {
         assistant.drop_pressed = armed;
@@ -1629,7 +1673,7 @@ pub(crate) fn drop_pointer(
     }) {
         return true;
     }
-    let matched = &state.match_state;
+    let matched = &state.match_state.as_view();
     let Some((sim, _, player)) = assist_player(matched) else {
         return true;
     };
@@ -1643,8 +1687,10 @@ pub(crate) fn drop_pointer(
         crate::app::presentation::sidebar_render::minimap_input_target(
             &state.platform,
             &state.renderer,
-            &state.frontend,
-            matched,
+            state.frontend.screen,
+            matched.sim_runtime,
+            matched.input,
+            matched.match_presentation,
             matched
                 .sim_runtime
                 .runtime()
@@ -1653,13 +1699,12 @@ pub(crate) fn drop_pointer(
         )
         .map(|target| target.cell)
     } else {
-        Some(
-            crate::app::match_runtime::sim_tick::screen_point_to_world_cell(
-                matched,
-                matched.input.cursor_x,
-                matched.input.cursor_y,
-            ),
-        )
+        Some(crate::app::input::camera::screen_point_to_world_cell(
+            matched.input,
+            matched.sim_runtime,
+            matched.input.cursor_x(),
+            matched.input.cursor_y(),
+        ))
     };
     if let Some(cell) = cell.filter(|&cell| sim.battlefield_airdrop_contains(cell)) {
         let action = if owner == player {
@@ -1683,7 +1728,7 @@ pub(crate) fn drop_pointer(
 }
 
 fn open_drop_picker(state: &mut AppState, faction_index: usize, category: ObjectCategory) {
-    let Some((sim, _, player)) = assist_player(&state.match_state) else {
+    let Some((sim, _, player)) = assist_player(&state.match_state.as_view()) else {
         return;
     };
     let Some(runtime) = state.match_state.sim_runtime.runtime() else {
@@ -1813,7 +1858,7 @@ fn activate(state: &mut AppState, control: Control) {
         | Control::ReturnAll
         | Control::Protection
         | Control::ProtectionOption(_) => {
-            if let Some(actions) = action_state(&state.match_state) {
+            if let Some(actions) = action_state(&state.match_state.as_view()) {
                 let action = match control {
                     Control::ForceOrders => {
                         BattlefieldAssistAction::SetForce(!actions.force_orders)
@@ -1883,7 +1928,7 @@ struct PanelPaint {
     revision: u64,
 }
 
-pub(crate) fn visible(
+pub fn visible(
     platform: &PlatformState,
     renderer: &RendererState,
     screen: &GameScreen,
@@ -1893,7 +1938,7 @@ pub(crate) fn visible(
     layout_for(platform, renderer, screen, matched, settings).is_some()
 }
 
-pub(crate) fn draw_panel(
+pub fn draw_panel(
     platform: &PlatformState,
     renderer: &RendererState,
     screen: &GameScreen,
@@ -1915,8 +1960,8 @@ fn draw(
 ) {
     let Some(white) = matched
         .match_presentation
-        .selection_overlay
-        .as_ref()
+        .atlases()
+        .selection_overlay()
         .map(|overlay| overlay.white_texture())
     else {
         return;
@@ -2652,7 +2697,7 @@ mod tests {
 
     #[test]
     fn psychic_defaults_to_enemies_and_switch_preserves_selection() {
-        let mut host = crate::app::match_runtime::sim_host::SimHost::default();
+        let mut host = crate::app::match_runtime::sim_host::SimHost::without_drivers_for_test();
         let ally = InternedId::from_index(1);
         let enemy = InternedId::from_index(2);
         host.sync_enemy_action_houses(&[(ally, false), (enemy, true)]);

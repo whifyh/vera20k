@@ -1,7 +1,11 @@
 //! Immutable Theme catalog shared by playback and trigger operand reads.
 //!
 //! Native ThemeClass::ReadINI720590/Fill720480/Scan7207F0 establish the YR
-//! prefix. Preserve the user-requested RA2 playlist extension after that prefix.
+//! prefix. VERA appends the other edition's songs after that prefix (RA2's
+//! `THEME.INI` in Yuri's Revenge, YR's `THEMEMD.INI` in RA2 Mode);
+//! [`ThemeCatalog::edition_len`] marks where they start. They play only when
+//! the player ticks Mix Edition Playlists (`[VERA] MixEditionPlaylists=`), so
+//! by default each edition plays its own songs, as the original games do.
 //! The process audio owner selects this once after neutral archive registration;
 //! physical playback and scenario-specific side admission remain with that owner.
 
@@ -9,10 +13,21 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use crate::assets::asset_manager::AssetManager;
-use crate::assets::opus_file;
+use crate::assets::{aud_file, opus_file};
 use crate::rules::ini_parser::{IniFile, IniSection};
 
 const RA2_THEME_INI_NAME: &str = "theme.ini";
+const YR_THEME_INI_NAME: &str = "thememd.ini";
+
+/// The other edition's theme INI, whose songs follow the edition's own:
+/// YR's `THEMEMD.INI` after RA2's `THEME.INI`, otherwise RA2's.
+fn other_edition_theme_ini(theme_ini: &str) -> &'static str {
+    if theme_ini.eq_ignore_ascii_case(RA2_THEME_INI_NAME) {
+        YR_THEME_INI_NAME
+    } else {
+        RA2_THEME_INI_NAME
+    }
+}
 
 /// One `[Themes]` entry (native 0x290-byte record, ctor inside `0x00720590`,
 /// reader `0x00720480`, scan `0x007207F0`).
@@ -25,7 +40,7 @@ pub struct ThemeEntry {
     /// `Name=` CSF key for the native localized +0x200 display name. B8's
     /// projection resolves it using the process CSF, with a 63-UTF16-unit cap.
     pub name_key: String,
-    /// Whole seconds from native WAV metadata scan `7207F0`; independent of
+    /// Whole seconds from the track's metadata, independent of
     /// physical playback length (especially for IMA ADPCM music).
     pub duration_seconds: u32,
     /// `Scenario=` (+0x280, default 0).
@@ -36,8 +51,7 @@ pub struct ThemeEntry {
     pub repeat: bool,
     /// `Side=` name (+0x28C holds the resolved index; default -1 = any side).
     pub side_name: Option<String>,
-    /// `CCFileClass::IsAvailable(Sound + ".WAV")` (+0x28A), or VERA's
-    /// `Sound + ".opus"` override (see [`ThemeCatalog::opus_sounds`]).
+    /// A retail WAV, a VERA Opus override or a playable AUD fallback.
     pub available: bool,
 }
 
@@ -49,10 +63,13 @@ pub struct ThemeCatalog {
     /// override for (docs/en/opus-audio.md). Empty for retail data, whose
     /// playback then never looks for one.
     opus_sounds: Arc<BTreeSet<String>>,
+    /// How many leading entries came from the edition's own theme INI; the
+    /// rest are the other edition's appended songs.
+    edition_len: usize,
 }
 
 impl ThemeCatalog {
-    /// ReadINI720590 + Scan7207F0, then the authorized RA2 gameplay append.
+    /// ReadINI720590 + Scan7207F0, then the other edition's appended songs.
     /// Select independently so RA2 cannot replace YR lifecycle sections.
     pub fn select(assets: &AssetManager) -> Self {
         let mut opus_sounds = BTreeSet::new();
@@ -60,15 +77,17 @@ impl ThemeCatalog {
             crate::rules::retail_sources::select_ini(assets, assets.ini_roots().theme())
                 .map_or_else(|_| Vec::new(), |selected| catalog_from_ini(&selected.ini));
         scan_catalog_availability(&mut entries, assets, &mut opus_sounds);
-        if let Ok(selected) = crate::rules::retail_sources::select_ini(assets, RA2_THEME_INI_NAME) {
-            let mut ra2_entries = catalog_from_ini(&selected.ini);
-            scan_catalog_availability(&mut ra2_entries, assets, &mut opus_sounds);
-            for entry in ra2_entries {
+        let edition_len = entries.len();
+        let other = other_edition_theme_ini(assets.ini_roots().theme());
+        if let Ok(selected) = crate::rules::retail_sources::select_ini(assets, other) {
+            let mut other_entries = catalog_from_ini(&selected.ini);
+            scan_catalog_availability(&mut other_entries, assets, &mut opus_sounds);
+            for entry in other_entries {
                 if entry.normal
                     && entry.available
                     && !entries
                         .iter()
-                        .any(|yr| yr.key.eq_ignore_ascii_case(&entry.key))
+                        .any(|existing| existing.key.eq_ignore_ascii_case(&entry.key))
                 {
                     entries.push(entry);
                 }
@@ -77,6 +96,7 @@ impl ThemeCatalog {
         Self {
             entries,
             opus_sounds: Arc::new(opus_sounds),
+            edition_len,
         }
     }
 
@@ -88,6 +108,15 @@ impl ThemeCatalog {
 
     pub fn entries(&self) -> &[ThemeEntry] {
         &self.entries
+    }
+
+    /// The entries read from the edition's own theme INI (`THEMEMD.INI` in
+    /// Yuri's Revenge, `THEME.INI` in RA2 Mode), the prefix native's catalog
+    /// holds. Entries past it are the other edition's appended songs; they
+    /// keep their indices either way, so trigger operands resolve the same for
+    /// every player.
+    pub fn edition_len(&self) -> usize {
+        self.edition_len
     }
 
     pub fn entry(&self, index: i32) -> Option<&ThemeEntry> {
@@ -125,9 +154,22 @@ impl ThemeCatalog {
 
     #[cfg(any(test, feature = "test-support"))]
     pub fn from_entries_for_test(entries: Vec<ThemeEntry>) -> Self {
+        Self::from_edition_and_appended_for_test(entries, Vec::new())
+    }
+
+    /// A catalog whose `appended` entries follow the edition's own, as the
+    /// other edition's songs do.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn from_edition_and_appended_for_test(
+        mut entries: Vec<ThemeEntry>,
+        appended: Vec<ThemeEntry>,
+    ) -> Self {
+        let edition_len = entries.len();
+        entries.extend(appended);
         Self {
             entries,
             opus_sounds: Arc::default(),
+            edition_len,
         }
     }
 }
@@ -141,53 +183,41 @@ fn find_section<'a>(ini: &'a IniFile, name: &str) -> Option<&'a IniSection> {
     })
 }
 
-/// Native catalog scan `0x007207F0`: WAV availability and declared metadata
-/// supply the playlist row; the shared player owns subsequent decoding.
-///
-/// VERA: a `<Sound>.opus` file ([`opus_file::override_name`]) makes the entry
-/// available ahead of the WAV, with its length from the Ogg granule, and its
-/// stem joins `opus_sounds`. Retail data has none: one name-hash miss per
-/// entry, then the native scan unchanged.
+/// The catalog and player both prefer the retail WAV to VERA's AUD fallback.
+pub fn theme_files(sound: &str) -> [String; 2] {
+    [format!("{sound}.wav"), format!("{sound}.aud")]
+}
+
+/// Opus overrides take priority. Use shared file handles so the browser can
+/// release each song after reading its metadata.
 fn scan_catalog_availability(
     entries: &mut [ThemeEntry],
     assets: &AssetManager,
     opus_sounds: &mut BTreeSet<String>,
 ) {
     for entry in entries {
-        // The browser build reads each track for its length alone: a
-        // borrowed lookup would keep every theme in wasm memory, which never
-        // shrinks, while the player streams its own share when it plays.
-        #[cfg(all(feature = "wasm", target_arch = "wasm32", target_os = "unknown"))]
-        let opus_file = (!entry.sound.is_empty())
-            .then(|| assets.get_shared(&opus_file::override_name(&entry.sound)))
-            .flatten();
-        #[cfg(all(feature = "wasm", target_arch = "wasm32", target_os = "unknown"))]
-        let opus_found = opus_file.as_deref();
-        #[cfg(not(all(feature = "wasm", target_arch = "wasm32", target_os = "unknown")))]
-        let opus_found = (!entry.sound.is_empty())
-            .then(|| assets.get_ref(&opus_file::override_name(&entry.sound)))
-            .flatten();
-        if let Some(opus) = opus_found {
+        if entry.sound.is_empty() {
+            continue;
+        }
+        if let Some(opus) = assets.get_shared(&opus_file::override_name(&entry.sound)) {
             entry.available = true;
-            entry.duration_seconds = opus_file::duration_seconds(opus).unwrap_or(0);
+            entry.duration_seconds = opus_file::duration_seconds(&opus).unwrap_or(0);
             opus_sounds.insert(entry.sound.to_ascii_lowercase());
             continue;
         }
-        #[cfg(all(feature = "wasm", target_arch = "wasm32", target_os = "unknown"))]
-        let wav_file = (!entry.sound.is_empty())
-            .then(|| assets.get_shared(&format!("{}.wav", entry.sound)))
-            .flatten();
-        #[cfg(all(feature = "wasm", target_arch = "wasm32", target_os = "unknown"))]
-        let wav = wav_file.as_deref();
-        #[cfg(not(all(feature = "wasm", target_arch = "wasm32", target_os = "unknown")))]
-        let wav = (!entry.sound.is_empty())
-            .then(|| assets.get_ref(&format!("{}.wav", entry.sound)))
-            .flatten();
-        entry.available = wav.is_some();
-        entry.duration_seconds = wav
-            .and_then(crate::assets::wav_file::WavFile::parse)
-            .and_then(|wav| wav.native_duration_seconds())
-            .unwrap_or(0);
+        let [wav, aud] = theme_files(&entry.sound);
+        if let Some(file) = assets.get_shared(&wav) {
+            // Retail tests file presence even when the header is unreadable.
+            entry.available = true;
+            entry.duration_seconds = crate::assets::wav_file::WavFile::parse(&file)
+                .and_then(|wav| wav.native_duration_seconds())
+                .unwrap_or(0);
+        } else if let Some(file) = assets.get_shared(&aud)
+            && let Some(seconds) = aud_file::duration_seconds(&file)
+        {
+            entry.available = true;
+            entry.duration_seconds = seconds;
+        }
     }
 }
 
@@ -196,7 +226,7 @@ fn scan_catalog_availability(
 pub fn missing_install_music(assets: &AssetManager) -> Vec<String> {
     let mut missing = Vec::new();
     let theme_ini = assets.ini_roots().theme();
-    for name in [theme_ini, RA2_THEME_INI_NAME] {
+    for name in [theme_ini, other_edition_theme_ini(theme_ini)] {
         let selected = match crate::rules::retail_sources::select_ini(assets, name) {
             Ok(selected) => selected,
             Err(error) => {
@@ -282,4 +312,20 @@ pub fn catalog_from_ini(ini: &IniFile) -> Vec<ThemeEntry> {
         }
     }
     entries
+}
+
+#[cfg(all(test, tests_rules_o_z))]
+mod edition_tests {
+    use super::other_edition_theme_ini;
+
+    /// Each edition appends the other's songs: RA2 after YR, YR after RA2.
+    #[test]
+    fn each_edition_appends_the_other_editions_theme_ini() {
+        assert_eq!(other_edition_theme_ini("thememd.ini"), "theme.ini");
+        assert_eq!(other_edition_theme_ini("THEMEMD.INI"), "theme.ini");
+        assert_eq!(other_edition_theme_ini("theme.ini"), "thememd.ini");
+        assert_eq!(other_edition_theme_ini("THEME.INI"), "thememd.ini");
+        // A mod's own theme root keeps RA2's songs behind it, as before.
+        assert_eq!(other_edition_theme_ini("music-custom.ini"), "theme.ini");
+    }
 }

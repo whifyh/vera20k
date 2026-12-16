@@ -62,7 +62,7 @@ fn spawn_mobile(
     type_id: &str,
 ) {
     let type_ref = sim.intern(type_id);
-    let mut entity = GameEntity::new_at_frame_zero_for_test(
+    let (entity, mut hot) = GameEntity::new_at_frame_zero_for_test(
         sid,
         rx,
         ry,
@@ -77,8 +77,10 @@ fn spawn_mobile(
         false,
     );
     // Revealed onto the map — the picker refuses limbo objects.
-    entity.lifecycle.set_in_limbo_for_test(false);
-    sim.entities_mut_for_test().insert(entity);
+    hot.status_mut_for_test()
+        .lifecycle_mut_for_test()
+        .set_in_limbo_for_test(false);
+    sim.entities_mut_for_test().insert_pair((entity, hot));
 }
 
 fn encounter_order(sim: &Simulation) -> Vec<u64> {
@@ -94,7 +96,7 @@ fn band(
     local_owner: Option<&str>,
 ) -> SelectionMutation {
     let order = encounter_order(sim);
-    compute_box_selection_snapshot_with_playfield(
+    compute_box_selection_snapshot_for_source(
         source,
         &order,
         &order,
@@ -109,7 +111,6 @@ fn band(
         None,
         Some(sim.houses()),
         Some(sim.interner()),
-        false,
     )
     .expect("the box covers drawn objects")
 }
@@ -201,7 +202,7 @@ fn bare_store_band_box_keeps_exact_local_owner_identity() {
 /// One T tap over the fixture world with `selected` already selected.
 fn type_select_tap(sim: &Simulation, selected: &[u64]) -> TypeSelectTapResult {
     let order = encounter_order(sim);
-    compute_type_select_tap_with_playfield(
+    compute_type_select_tap(
         sim,
         &order,
         &order,

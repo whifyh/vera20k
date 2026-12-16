@@ -26,6 +26,56 @@ fn scene() -> (Simulation, RuleSet, u64, u64, InternedId) {
 }
 
 #[test]
+fn a_dead_source_still_reaches_its_retained_house() {
+    let (mut world, rules, source, bullet, _) = scene();
+    let americans = world.interner.intern("Americans");
+    let payload = world.projectiles.get(bullet).unwrap().payload().clone();
+    world.substrate.entities.remove(source);
+    let detonation = crate::sim::projectile::ProjectileDetonation {
+        projectile_id: bullet,
+        source_id: source,
+        target: crate::sim::projectile::ProjectileTarget::None,
+        impact: crate::sim::projectile::ProjectileCoord::new(0, 0, 0),
+        payload,
+        reason: crate::sim::projectile::ProjectileDetonationReason::ReachedTarget,
+    };
+    assert_eq!(
+        super::detonation_source_house(
+            &world.substrate.entities,
+            &world.projectiles,
+            &detonation,
+            &rules,
+        ),
+        None,
+        "a stock game keeps its old no-fallback behavior"
+    );
+    let kratos_rules = RuleSet::from_ini(&IniFile::from_str("[General]\nKratos=yes\n")).unwrap();
+    assert!(kratos_rules.kratos() && !kratos_rules.phobos());
+    assert_eq!(
+        super::detonation_source_house(
+            &world.substrate.entities,
+            &world.projectiles,
+            &detonation,
+            &kratos_rules,
+        ),
+        Some(americans),
+        "Kratos alone keeps the retained source house after the firer dies"
+    );
+    let phobos_rules = RuleSet::from_ini(&IniFile::from_str("[General]\nPhobos=yes\n")).unwrap();
+    assert!(phobos_rules.phobos());
+    assert_eq!(
+        super::detonation_source_house(
+            &world.substrate.entities,
+            &world.projectiles,
+            &detonation,
+            &phobos_rules,
+        ),
+        Some(americans),
+        "Phobos also keeps its retained FirerHouse"
+    );
+}
+
+#[test]
 fn reconstruct_without_a_live_owner_keeps_the_saved_house() {
     let (mut world, rules, source, bullet, _) = scene();
     let americans = world.interner.intern("Americans");

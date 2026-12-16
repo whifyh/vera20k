@@ -27,12 +27,10 @@ use crate::sim::ares_tiberium_storage::ares_storage_removed_from_game;
 use crate::sim::ares_transports::ares_kick_out_hospital_armory;
 use crate::sim::ares_tunnel::AresTunnels;
 use crate::sim::ares_veterancy::update_ares_academy_membership;
-#[cfg(feature = "phobos")]
 use crate::sim::attach_effect::phobos_attach_effects_on_owner_change;
 use crate::sim::bounty::flush_bounty_display;
 use crate::sim::building_art::enable_building_after_owner_change;
 use crate::sim::cell_neighbors::foot_neighbors_after_owner_change;
-#[cfg(feature = "debug-tools")]
 use crate::sim::cheats::debug_flags_for;
 use crate::sim::combat::TargetKind;
 use crate::sim::entity_store::EntityStore;
@@ -40,7 +38,6 @@ use crate::sim::ext_modules::ModuleEvent;
 use crate::sim::house_diplomacy::HouseAlliances;
 use crate::sim::house_threat::spatial_threat_after_owner_change;
 use crate::sim::house_threat::spatial_threat_before_owner_change;
-#[cfg(feature = "phobos")]
 use crate::sim::house_tracking::phobos_tracking_change_owner;
 use crate::sim::intern::StringInterner;
 use crate::sim::movement::assign_null_destination;
@@ -52,13 +49,15 @@ use crate::sim::scenario_session::ScenarioSession;
 use crate::sim::sensor_lifecycle::add_unit_sensors_at_current;
 use crate::sim::sensor_lifecycle::ares_sensor_array_dispatch;
 use crate::sim::sensor_lifecycle::remove_unit_sensors_at_current;
-use crate::sim::team_script_vm::leave_team;
 use crate::sim::terrain_object::TerrainObjectStore;
+use crate::sim::world::CallFollowUps;
 use crate::sim::world::gap_generator::reapply_building_gap_after_owner_change;
 use crate::sim::world::gated::LifecycleTestEvents;
 use crate::sim::world::house_base::cost_of;
 use crate::sim::world::house_base::join_house_base_lists;
 use crate::sim::world::house_defeat::local_player_defeated;
+use crate::sim::world::lifecycle::begin_mark_entity_put;
+use crate::sim::world::lifecycle::mark_building_cell_put;
 #[cfg(any(test, feature = "test-support"))]
 use crate::sim::world::lifecycle::trace_lifecycle_for_test;
 use crate::sim::world::lifecycle::unmark_entity_remove;
@@ -79,10 +78,13 @@ impl Simulation {
 
 /// `HouseClass::IsControlledByHuman @ 0x0050B730` for `owner`'s house;
 /// false for an owner without one.
+#[inline]
 pub fn owner_is_human(session: &ScenarioSession, houses: &Houses, owner: InternedId) -> bool {
-    houses
-        .get(&owner)
-        .is_some_and(|house| house.is_controlled_by_human(session.rule_policy()))
+    let policy = session.rule_policy();
+    houses.any_human_controlled(policy)
+        && houses
+            .get(&owner)
+            .is_some_and(|house| house.is_controlled_by_human(policy))
 }
 
 /// `BuildingClass::OnConstructionComplete`'s self-heal grant
@@ -151,7 +153,7 @@ pub(crate) fn remove_house_self_heal(
 /// written the new owner by then, which is why an earlier version that read
 /// the entity's current owner back never took the counters off the house
 /// that lost the building.
-pub(crate) fn remove_old_owner_self_heal(
+pub fn remove_old_owner_self_heal(
     entities: &EntityStore,
     interner: &StringInterner,
     houses: &mut Houses,
@@ -196,8 +198,8 @@ fn structure_self_heal_gain(
 
 /// `HouseClass::Added_To_Game @ 0x00502A80` for an object on its owner's
 /// house, priced with that house's current `Cost_Of` factors. It counts
-/// no powered center and invalidates no power; the first GrandOpening
-/// owns that invalidation.
+/// no powered center; the first GrandOpening owns a building's invalidation,
+/// while Phobos' Add/Remove_Tracking hook invalidates for counted units.
 ///
 /// Building registration502B48..502B52 also adds GetPowerDrain44E880
 /// immediately via5018C0. Earlier Houses may query the retained totals
@@ -210,17 +212,22 @@ pub(crate) fn house_added_to_game(
     stable_id: u64,
     rules: &RuleSet,
 ) {
-    let Some(entity) = entities.get(stable_id) else {
+    let Some((entity, status)) = entities.get_with_status(stable_id) else {
         return;
     };
-    if let Some(house) = houses.get_mut(&entity.owner()) {
+    let owner = entity.owner();
+    let category = entity.category();
+    if let Some(house) = houses.get_mut(&owner) {
         house.add_to_game_tracking(entity);
-        if entity.category() == EntityCategory::Structure {
-            let drain = power_system::building_power_drain(entity, rules, interner);
-            power_states
-                .house_mut(entity.owner())
-                .add_building_drain(drain);
+        if category == EntityCategory::Structure {
+            let drain = power_system::building_power_drain(entity, status, rules, interner);
+            power_states.house_mut(owner).add_building_drain(drain);
         }
+    }
+    // Phobos Add/Remove_Tracking hooks (0x00502A80 / 0x005025F0) set
+    // RecheckPower for a counted Infantry/Unit/Aircraft type.
+    if power_system::unit_power_counts(category) && power_system::unit_power_enabled(rules) {
+        Simulation::invalidate_house_power(houses, power_states, owner, false);
     }
     // When the money takes its Ares form (`RuleSet::ares_form`, the one
     // switch of Ares' stores): the building's store joins the House's
@@ -230,62 +237,79 @@ pub(crate) fn house_added_to_game(
     }
 }
 
-impl Simulation {
-    /// `HouseClass::Removed_From_Game @ 0x005025F0` for an object on its
-    /// owner's house, priced like [`Self::house_added_to_game`]. Between its
-    /// sidebar update and its class switch, a counted `PowersUnit=` building
-    /// stops counting (`0x0050263B..0x00502776`,
-    /// [`crate::sim::powered_unit::powered_center_removed`]). The prefix counters precede that
-    /// callback; class/type/capacity reads follow it on the same receiving House.
-    /// A Building invalidates its house's power regardless of
-    /// DontScore (`0x005027FA`).
-    pub(crate) fn house_removed_from_game(
-        &mut self,
-        stable_id: u64,
-        rules: &RuleSet,
-        effects: &mut FrameEffects<'_>,
-    ) {
-        let Some(entity) = self.substrate.entities.get(stable_id) else {
-            return;
-        };
-        let owner = entity.owner();
-        let structure = entity.category() == EntityCategory::Structure;
-        if let Some(house) = self.houses.get_mut(&owner) {
-            house.remove_from_game_tracking_prefix(entity);
-        }
-        powered_center_removed(
-            &mut self.substrate.entities,
-            &mut self.substrate.call_follow_ups,
-            &self.interner,
-            &mut self.houses,
-            stable_id,
-            rules,
-        );
-        // LostPoweredCenter's Deactivates and line, before the rest.
-        self.apply_call_follow_ups(rules, effects);
-        //50277B resumes after the callback prelude. Pin the original House
-        // receiver, but reborrow the live object/type at this actual phase.
-        if let Some(entity) = self.substrate.entities.get(stable_id)
-            && let Some(house) = self.houses.get_mut(&owner)
-        {
-            house.remove_from_game_tracking(entity);
-        }
-        // When the money takes its Ares form (`RuleSet::ares_form`): the
-        // building's store leaves the House's (`0x00502801..0x00502821`,
-        // `sim::ares_tiberium_storage`).
-        if rules.ares_form() && structure {
-            ares_storage_removed_from_game(
-                &mut self.substrate.entities,
-                &mut self.houses,
-                stable_id,
-                owner,
-            );
-        }
-        if structure {
-            Self::invalidate_house_power(&self.houses, &mut self.power_states, owner, false);
-        }
+/// `HouseClass::Removed_From_Game @ 0x005025F0` for an object on its
+/// owner's house, priced like [`house_added_to_game`]. Between its
+/// sidebar update and its class switch, a counted `PowersUnit=` building
+/// stops counting (`0x0050263B..0x00502776`,
+/// [`crate::sim::powered_unit::powered_center_removed`]). The prefix counters precede that
+/// callback; class/type/capacity reads follow it on the same receiving House.
+/// A Building invalidates its house's power regardless of
+/// DontScore (`0x005027FA`).
+/// Removed_From_Game (`0x0050263B..0x00502776`): tracking prefix and
+/// LostPoweredCenter's notes, before the caller drains and finishes with
+/// [`finish_house_removed_from_game`].
+#[must_use = "drain call follow-ups then call finish_house_removed_from_game"]
+pub(crate) fn begin_house_removed_from_game(
+    entities: &mut EntityStore,
+    call_follow_ups: &mut CallFollowUps,
+    interner: &StringInterner,
+    houses: &mut Houses,
+    power_states: &mut PowerStates,
+    stable_id: u64,
+    rules: &RuleSet,
+) -> Option<(InternedId, bool)> {
+    let entity = entities.get(stable_id)?;
+    let owner = entity.owner();
+    let structure = entity.category() == EntityCategory::Structure;
+    let unit_power = power_system::unit_power_counts(entity.category());
+    if let Some(house) = houses.get_mut(&owner) {
+        house.remove_from_game_tracking_prefix(entity);
     }
+    // Phobos' Remove_Tracking hook sets RecheckPower for a counted unit type.
+    if unit_power && power_system::unit_power_enabled(rules) {
+        Simulation::invalidate_house_power(houses, power_states, owner, false);
+    }
+    powered_center_removed(
+        entities,
+        call_follow_ups,
+        interner,
+        houses,
+        stable_id,
+        rules,
+    );
+    Some((owner, structure))
+}
 
+/// Removed_From_Game (`0x0050277B` onward), after LostPoweredCenter's
+/// Deactivates and EVA line drained.
+pub(crate) fn finish_house_removed_from_game(
+    entities: &mut EntityStore,
+    houses: &mut Houses,
+    power_states: &mut PowerStates,
+    stable_id: u64,
+    owner: InternedId,
+    structure: bool,
+    rules: &RuleSet,
+) {
+    //50277B resumes after the callback prelude. Pin the original House
+    // receiver, but reborrow the live object/type at this actual phase.
+    if let Some(entity) = entities.get(stable_id)
+        && let Some(house) = houses.get_mut(&owner)
+    {
+        house.remove_from_game_tracking(entity);
+    }
+    // When the money takes its Ares form (`RuleSet::ares_form`): the
+    // building's store leaves the House's (`0x00502801..0x00502821`,
+    // `sim::ares_tiberium_storage`).
+    if rules.ares_form() && structure {
+        ares_storage_removed_from_game(entities, houses, stable_id, owner);
+    }
+    if structure {
+        crate::sim::world::Simulation::invalidate_house_power(houses, power_states, owner, false);
+    }
+}
+
+impl Simulation {
     /// Private retained House dirty bytes, shared by their represented native
     /// writers. An absent House cannot acquire derived state from a callback.
     pub(crate) fn invalidate_house_power(
@@ -311,10 +335,10 @@ impl Simulation {
         if !game_active {
             return;
         }
-        let Some(owner) = substrate.entities.get(id).and_then(|entity| {
+        let Some(owner) = substrate.entities.get_with_core(id).and_then(|(entity, core)| {
             entity
                 .building_power_health_sample()
-                .filter(|sample| *sample != entity.health.current())
+                .filter(|sample| *sample != core.health().current())
                 .map(|_| entity.owner())
         }) else {
             return;
@@ -330,15 +354,15 @@ impl Simulation {
         power_states: &mut PowerStates,
         id: u64,
     ) {
+        let Some(health) = substrate.entities.health(id) else {
+            return;
+        };
         let owner = substrate
             .entities
-            .get_mut_if(
-                id,
-                crate::sim::game_entity::GameEntity::building_health_sample_changes,
-            )
+            .get_mut_if(id, |entity| entity.building_health_sample_changes(health))
             .and_then(|entity| {
                 entity
-                    .sample_building_health_for_power()
+                    .sample_building_health_for_power(health)
                     .then_some(entity.owner())
             });
         if let Some(owner) = owner {
@@ -376,13 +400,35 @@ impl Simulation {
         }
         let require_discovery =
             building_services_require_discovery(&self.session, &self.houses[&owner]);
-        #[cfg(feature = "debug-tools")]
+        let (unit_power, unit_power_recheck) = {
+            let buildings = self.houses[&owner].base_projection().buildings();
+            (
+                power_system::unit_power_totals_for_owner(
+                    &self.houses[&owner],
+                    owner,
+                    &self.substrate.entities,
+                    buildings,
+                    rules,
+                    &self.interner,
+                ),
+                power_system::unit_power_requires_recheck(
+                    &self.substrate.entities,
+                    buildings,
+                    rules,
+                    &self.interner,
+                ),
+            )
+        };
         let debug_full_power =
             debug_flags_for(&self.session, &self.debug_tools, &self.houses, owner).infinite_power;
         let state = self.power_states.house_mut(owner);
-        #[cfg(feature = "debug-tools")]
         state.set_debug_full_power(debug_full_power);
-        #[cfg(feature = "debug-tools")]
+        if unit_power_recheck {
+            // Phobos `HouseClass_Update_RecheckUnitPower` (0x004F84D9) marks
+            // power dirty before the native dirty gate, so a unit crossing a
+            // positive-range enhancer ring is picked up without a count change.
+            state.invalidate(false);
+        }
         let debug_power_changed = state.take_debug_power_changed();
         let was_low_power = state.low_power();
         let assessed = power_system::assess_house_power(
@@ -393,6 +439,7 @@ impl Simulation {
             &self.interner,
             self.session.binary_frame(),
             require_discovery,
+            unit_power,
         );
         if assessed {
             production::refresh_factory_rates_for_house(
@@ -406,11 +453,33 @@ impl Simulation {
             );
             // Power508DD5 compares the old/current ratio;508DDB invokes the
             // shared hold/revoke before the radar tail, only on that edge.
-            let power_changed = self.power_states[&owner].low_power() != was_low_power;
-            #[cfg(feature = "debug-tools")]
-            let power_changed = power_changed || debug_power_changed;
-            if power_changed {
-                crate::sim::superweapon::update_owned_supers(self, rules, owner, effects);
+            let power_changed =
+                self.power_states[&owner].low_power() != was_low_power || debug_power_changed;
+            if power_changed
+                && let Some(mut walk) = crate::sim::superweapon::begin_owned_supers_walk(
+                    &self.substrate.entities,
+                    &self.interner,
+                    &self.session,
+                    &self.houses,
+                    &self.power_states,
+                    &self.super_weapons,
+                    rules,
+                    owner,
+                )
+            {
+                while crate::sim::superweapon::step_owned_supers_walk(
+                    &mut self.substrate,
+                    &self.interner,
+                    &self.session,
+                    &mut self.sound_events,
+                    &mut self.houses,
+                    &mut self.power_states,
+                    &mut self.super_weapons,
+                    &mut walk,
+                    rules,
+                ) {
+                    self.apply_call_follow_ups(rules, effects);
+                }
             }
         }
         // House4F84F1..4F850C admits radar THEN SpySat using the same prior
@@ -518,14 +587,17 @@ pub(crate) fn append_live_build_const(
 ) {
     #[cfg(not(any(test, feature = "test-support")))]
     let _ = lifecycle_test_events;
-    let Some(owner) = entities.get(stable_id).and_then(|entity| {
-        (entity.category() == EntityCategory::Structure
-            && entity.seldom.type_facts.build_const_eligible()
-            && entity.lifecycle.object_alive()
-            && !entity.lifecycle.in_limbo()
-            && entity.lifecycle.cell_marked())
-        .then_some(entity.owner())
-    }) else {
+    let Some(owner) = entities
+        .get_with_status(stable_id)
+        .and_then(|(entity, status)| {
+            (entity.category() == EntityCategory::Structure
+                && entity.seldom.type_facts.build_const_eligible()
+                && status.is_object_alive()
+                && !status.in_limbo()
+                && status.cell_marked())
+            .then_some(entity.owner())
+        })
+    else {
         return;
     };
     let _appended = houses
@@ -584,21 +656,13 @@ impl Simulation {
 
 /// Original House502D30: first matching registration, not owner-name order.
 /// Country identity remains RuleSet-owned; duplicate-Country Houses are valid.
-pub(crate) fn house_by_country_index(
+pub fn house_by_country_index(
     interner: &StringInterner,
     houses: &Houses,
     country: crate::rules::ruleset::CountryIdx,
     rules: &RuleSet,
 ) -> Option<InternedId> {
-    // VERA-only: a House is of `country` when its Country's name is the
-    // one `RuleSet::country_index` answers `country` for, so the name is
-    // asked of the rules once, not once per House. The index keeps the
-    // first Country of an identity: a later one of the same identity is
-    // no name's answer, and no House's.
-    let identity = rules.country_name(country)?;
-    if rules.country_index(identity) != Some(country) {
-        return None;
-    }
+    let identity = rules.country_key(country)?;
     let found = houses.order().iter().copied().find(|owner| {
         houses
             .get(owner)
@@ -624,7 +688,7 @@ pub(crate) fn house_by_country_index(
 /// player selectors use the start-slot mapping; VERA extends A..H to
 /// A..AD for thirty players, with the same session-owned mapping.
 /// Executed Steam gamemd controls: trigger_all_change_house.json.
-pub(crate) fn house_by_trigger_selector(
+pub fn house_by_trigger_selector(
     interner: &StringInterner,
     session: &ScenarioSession,
     houses: &Houses,
@@ -649,7 +713,19 @@ pub(crate) fn house_by_trigger_selector(
 }
 
 impl Simulation {
-    pub(crate) fn change_owner_with_rules(
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) fn house_added_to_game(&mut self, stable_id: u64, rules: &RuleSet) {
+        house_added_to_game(
+            &mut self.substrate.entities,
+            &self.interner,
+            &mut self.houses,
+            &mut self.power_states,
+            stable_id,
+            rules,
+        );
+    }
+
+    pub fn change_owner_with_rules(
         &mut self,
         stable_id: u64,
         new_owner: InternedId,
@@ -665,7 +741,7 @@ impl Simulation {
     /// FreeUnit (`0x004720D5`), PsyDom's permanent capture, Ares'
     /// ApplyPermaMC and Dominator transfer. The transfer is the same; only
     /// the Wasm module `HouseTransferred` record says why (`value` 1).
-    pub(crate) fn change_owner_by_mind_control(
+    pub fn change_owner_by_mind_control(
         &mut self,
         stable_id: u64,
         new_owner: InternedId,
@@ -702,7 +778,7 @@ impl Simulation {
         // and count. `mind_control` marks the release's own transfer.
         if !mind_control
             && category == EntityCategory::Structure
-            && rules.npatch_fixes()
+            && rules.capture_dissolves_mind_control()
             && let Some(controller) = entity.seldom.mind_control.controller()
         {
             self.free_unit(controller, stable_id, rules, registry, effects);
@@ -904,7 +980,6 @@ impl Simulation {
                 .is_some_and(|object| object.can_be_occupied)
         {
             Self::bomb_defuse(
-                &mut self.substrate,
                 &mut self.bombs,
                 &mut self.sound_events,
                 stable_id,
@@ -1094,7 +1169,13 @@ impl Simulation {
         // The late70182F/70183B setters remain below on the new house.
         use crate::sim::mission::{MissionId, MissionType};
         let entity = self.substrate.entities.get(stable_id).unwrap();
-        let current = entity.mission.current().known();
+        let current = self
+            .substrate
+            .entities
+            .mission(stable_id)
+            .unwrap()
+            .current()
+            .known();
         let unit_deploying = category == EntityCategory::Unit
             && entity.mission_leaf.as_unit().is_some_and(|leaf| {
                 leaf.deploy_begin_active() != 0 || leaf.deploy_reverse_active() != 0
@@ -1119,7 +1200,7 @@ impl Simulation {
             &self.house_alliances,
             &mut self.lifecycle_test_events,
             &mut self.sound_events,
-            &self.team_script_vm,
+            &*self.team_script_vm,
             &self.houses,
             self.map.zone_grid.as_ref(),
             &self.map.path_grid,
@@ -1136,7 +1217,7 @@ impl Simulation {
         if !unit_deploying && let Some(entity) = self.substrate.entities.get_mut(stable_id) {
             entity.set_archive_target(None);
         }
-        // VERA deviation from gamemd (#3593): native queues this Guard on a
+        // Fix Original Gameplay Bugs (#3593): native queues this Guard on a
         // war factory still letting its product out, too. The building is
         // ready at once (`+0x6DD`), so Guard replaces Unload: a product
         // captured before the door opens never leaves the bay, and one already
@@ -1147,8 +1228,13 @@ impl Simulation {
         // Unload commit (Unload only queued), a capture still strands the
         // product as in gamemd: the `0x007017CE` tail reads the current
         // mission only. At most once per product.
-        let factory_unloading =
-            weapons_factory_unloading(&self.substrate.entities, &self.interner, stable_id, rules);
+        let factory_unloading = rules.lets_captured_factory_product_out()
+            && weapons_factory_unloading(
+                &self.substrate.entities,
+                &self.interner,
+                stable_id,
+                rules,
+            );
         if current != Some(MissionType::Selling) && !simple_deployer_unloading && !factory_unloading
         {
             // `Queue_Mission(Guard, 1)`: the queue write, then Ready_To_Commence
@@ -1190,10 +1276,29 @@ impl Simulation {
         let on_map = self
             .substrate
             .entities
-            .get(stable_id)
-            .is_some_and(|entity| !entity.lifecycle.in_limbo());
-        if on_map {
-            self.house_removed_from_game(stable_id, rules, effects);
+            .status(stable_id)
+            .is_some_and(|status| !status.in_limbo());
+        if on_map
+            && let Some((removed_owner, structure)) = begin_house_removed_from_game(
+                &mut self.substrate.entities,
+                &mut self.substrate.call_follow_ups,
+                &self.interner,
+                &mut self.houses,
+                &mut self.power_states,
+                stable_id,
+                rules,
+            )
+        {
+            self.apply_call_follow_ups(rules, effects);
+            finish_house_removed_from_game(
+                &mut self.substrate.entities,
+                &mut self.houses,
+                &mut self.power_states,
+                stable_id,
+                removed_owner,
+                structure,
+                rules,
+            );
         }
         //7015A8 calls RecordTheKill(NULL) while the old owner is still
         //installed, then7015D2 adds CostOf(oldHouse) to the new owner's
@@ -1218,13 +1323,24 @@ impl Simulation {
                 house.economy_mut().add_score(cost);
             }
         }
-        #[cfg(feature = "phobos")]
+        // `TechnoClass_Captured_UpdateTracking @ 0x7015C9`'s AutoDeath block
+        // (`Ext/House/Hooks.cpp:231-259`), before the tracking transfer.
+        crate::sim::auto_death::check_auto_death_owner_change(
+            &mut self.substrate.entities,
+            &self.interner,
+            &self.session,
+            &self.houses,
+            rules,
+            stable_id,
+            new_owner,
+        );
         phobos_tracking_change_owner(
             &self.substrate.entities,
             &self.substrate.phobos_limbo_control,
             &mut self.houses,
             stable_id,
             new_owner,
+            rules.phobos(),
         );
         // 7015E6 adds the object to its new House before the actor's owner store.
         HouseTracking::transfer_registration(
@@ -1233,6 +1349,19 @@ impl Simulation {
             stable_id,
             new_owner,
         );
+        // Phobos' Add/Remove_Tracking hooks dirty both houses for a counted
+        // unit. The on-map Removed_From_Game above already dirtied the old
+        // one; repeating it is harmless, and this also covers a limbo transfer
+        // that never leaves the map counters.
+        let unit_power_transfer = self
+            .substrate
+            .entities
+            .get(stable_id)
+            .is_some_and(|entity| power_system::unit_power_counts(entity.category()));
+        if unit_power_transfer && power_system::unit_power_enabled(rules) {
+            Self::invalidate_house_power(&self.houses, &mut self.power_states, old_owner, false);
+            Self::invalidate_house_power(&self.houses, &mut self.power_states, new_owner, false);
+        }
         crate::sim::ra2_all02_diagnostic::on_owner_change(
             &self.substrate.entities,
             &self.interner,
@@ -1306,7 +1435,44 @@ impl Simulation {
             mark_context.effects(),
         );
         if on_map {
-            self.mark_entity_put(stable_id, mark_context);
+            // Test composite: `Simulation::mark_entity_put`.
+            if let super::lifecycle::MarkPut::Building(put) = begin_mark_entity_put(
+                self.playfield_bounds(),
+                &mut self.substrate,
+                &self.interner,
+                &self.session,
+                &self.object_placement_scope,
+                &self.fog,
+                &mut self.lifecycle_test_events,
+                &mut self.houses,
+                &mut self.map,
+                &mut self.power_states,
+                &self.trigger_runtime,
+                stable_id,
+                mark_context.reborrow(),
+            ) {
+                for index in 0..put.linked_cell_count() {
+                    mark_building_cell_put(
+                        &mut self.substrate.occupancy,
+                        &mut self.substrate.entities,
+                        &mut self.substrate.call_follow_ups,
+                        &self.interner,
+                        &self.session,
+                        &self.object_placement_scope,
+                        &self.fog,
+                        &mut self.houses,
+                        &self.map,
+                        &mut self.power_states,
+                        &self.trigger_runtime,
+                        stable_id,
+                        &put,
+                        index,
+                        mark_context.reborrow(),
+                    );
+                    self.apply_call_follow_ups(mark_context.rules(), mark_context.effects());
+                }
+                let _ = self.finish_building_put(stable_id, put, mark_context);
+            }
         }
         //Techno701701..719 removes from the old owner using the retained
         //Cell. The same Cell survives the owner write for701774..780.
@@ -1358,17 +1524,17 @@ impl Simulation {
         if let Some(donor) = donor.filter(|&donor| donor != new_owner) {
             self.battlefield_assist_owner_changed(stable_id, donor, new_owner, assist_transfer);
         }
-        #[cfg(feature = "phobos")]
         phobos_attach_effects_on_owner_change(
             &mut self.substrate.entities,
             &self.session,
+            &self.interner,
             &self.houses,
             stable_id,
             old_owner,
             new_owner,
             rules,
         );
-        *self.ownership_changed_since_output = true;
+        self.ownership_changed_since_output = true;
         spatial_threat_after_owner_change(
             &mut self.substrate.entities,
             &self.interner,
@@ -1486,7 +1652,10 @@ impl Simulation {
             // NPATCH (#2969): an ordinary capture also drops the +2CC house
             // controller; a mind-control release (mind_control) keeps the
             // native write order for its own links.
-            if !mind_control && category == EntityCategory::Structure && rules.npatch_fixes() {
+            if !mind_control
+                && category == EntityCategory::Structure
+                && rules.capture_dissolves_mind_control()
+            {
                 entity.seldom.mind_control.clear_house_controller();
             }
         }
@@ -1543,8 +1712,8 @@ impl Simulation {
         if self
             .substrate
             .entities
-            .get(stable_id)
-            .is_some_and(|entity| !entity.lifecycle.in_limbo())
+            .status(stable_id)
+            .is_some_and(|status| !status.in_limbo())
         {
             update_object_sight_with_context(
                 self.playfield_bounds(),
@@ -1619,12 +1788,13 @@ impl Simulation {
                 .get(&new_owner)
                 .is_some_and(|house| house.is_human())
         {
-            leave_team(
-                self.object_placement_scope_depth(),
+            let placement_scope_depth = self.object_placement_scope_depth();
+            crate::sim::teams::leave_team(
+                placement_scope_depth,
                 &mut self.substrate.entities,
                 &mut self.substrate.call_follow_ups,
                 &self.session,
-                &mut self.team_script_vm,
+                &mut *self.team_script_vm,
                 &self.houses,
                 &mut self.trigger_runtime,
                 stable_id,
@@ -1693,8 +1863,40 @@ impl Simulation {
                 .and_then(|entity| self.object_type(entity.type_ref(), rules))
                 .and_then(crate::sim::production::factory_category_for_building)
         {
-            production::update_factory_queue(self, rules, old_owner, factory_category, effects);
-            production::update_factory_queue(self, rules, new_owner, factory_category, effects);
+            production::queue_factory_update(
+                &self.substrate.entities,
+                &mut self.substrate.call_follow_ups,
+                &self.interner,
+                &self.type_tech_levels,
+                &mut self.production,
+                &self.session,
+                &self.debug_tools,
+                &mut self.houses,
+                &self.power_states,
+                &self.trigger_runtime,
+                &self.ext_modules,
+                rules,
+                old_owner,
+                factory_category,
+            );
+            self.apply_call_follow_ups(rules, effects);
+            production::queue_factory_update(
+                &self.substrate.entities,
+                &mut self.substrate.call_follow_ups,
+                &self.interner,
+                &self.type_tech_levels,
+                &mut self.production,
+                &self.session,
+                &self.debug_tools,
+                &mut self.houses,
+                &self.power_states,
+                &self.trigger_runtime,
+                &self.ext_modules,
+                rules,
+                new_owner,
+                factory_category,
+            );
+            self.apply_call_follow_ups(rules, effects);
         }
         // Building4492D7..449368: the computer's captured-building sale is
         // after both factory queue updates and before the house rechecks.
@@ -1739,6 +1941,10 @@ impl Simulation {
     /// A refinery's dock coordinate is the cell beside its pad
     /// ([`crate::sim::movement::navcom::building_dock_cell`]), so a miner
     /// unloading on the pad is sent off.
+    ///
+    /// Phobos `BuildingRadioLink.SyncOwner=no` (`0x004485DB`, skip
+    /// `0x004486C8`): after a ROGER the native hook jumps to the loop tail,
+    /// leaving that contact in place and continuing with the next contact.
     fn take_docked_along_on_owner_change(
         &mut self,
         building: u64,
@@ -1750,12 +1956,16 @@ impl Simulation {
     ) -> Vec<(u64, bool)> {
         use crate::sim::radio::{RadioMessage, RadioPayload, RadioResponse, transmit};
         let mut taken = Vec::new();
-        let Some((capacity, weapons_factory)) =
-            self.substrate.entities.get(building).map(|entity| {
+        let Some((capacity, weapons_factory, sync_owner)) = self
+            .substrate
+            .entities
+            .get(building)
+            .map(|entity| {
+                let object = self.object_type(entity.type_ref(), rules);
                 (
                     entity.seldom.radio_contacts.capacity(),
-                    self.object_type(entity.type_ref(), rules)
-                        .is_some_and(|object| object.weapons_factory),
+                    object.is_some_and(|object| object.weapons_factory),
+                    object.map_or(true, |object| object.building_radio_link_sync_owner(rules)),
                 )
             })
         else {
@@ -1798,6 +2008,13 @@ impl Simulation {
                     self.battlefield_assist_can_transfer(entity, new_owner, loan)
                 })
             });
+            // Phobos `BuildingRadioLink.SyncOwner=no` (`0x4485DB`, skip
+            // `0x4486C8`): the hook is after this ROGER answer and jumps to
+            // the loop tail. The contact is neither taken along nor sent away;
+            // the next contact is still read.
+            if roger && !sync_owner {
+                continue;
+            }
             if roger
                 && follows_loan
                 && (weapons_factory
@@ -1865,11 +2082,17 @@ fn docked_at_dock_coord(
     ) else {
         return false;
     };
-    entities.get(contact).is_some_and(|entity| {
-        let at = crate::sim::movement::ground_pose::object_get_coords(entity, terrain);
-        crate::util::native_x87::distance_3d_leptons([at.x, at.y, at.z], [dock.x, dock.y, dock.z])
-            <= 0x3F
-    })
+    entities
+        .get_with_status(contact)
+        .is_some_and(|(entity, status)| {
+            let at = crate::sim::movement::ground_pose::object_get_coords(
+                entity,
+                status.on_bridge(),
+                terrain,
+            );
+            crate::util::native_x87::distance_3d_leptons([at.x, at.y, at.z], [dock.x, dock.y, dock.z])
+                <= 0x3F
+        })
 }
 
 /// `BuildingClass::ChangeOwner`'s re-link (`0x00449289..0x004492D7`),
@@ -1909,10 +2132,10 @@ fn relink_docked_after_owner_change(
         );
         if tethered {
             if let Some(entity) = substrate.entities.get_mut(building) {
-                entity.seldom.tether.attach(contact);
+                entity.attach_tether(contact);
             }
             if let Some(entity) = substrate.entities.get_mut(contact) {
-                entity.seldom.tether.attach(building);
+                entity.attach_tether(building);
             }
         }
     }
@@ -1931,8 +2154,9 @@ impl Simulation {
     ///   (`+0x1E8` = `MissionClass::Queue_Mission @ 0x005B35E0`) unless current
     ///   is Selling (0x13), or a Unit whose type is `IsSimpleDeployer`
     ///   (`UnitType+0xE13`) is in Unload; a ready object commits Guard on the
-    ///   spot. VERA also skips it for a `WeaponsFactory=` building in Unload,
-    ///   so a captured factory still lets its product out (#3593);
+    ///   spot. Fix Original Gameplay Bugs also skips it for a
+    ///   `WeaponsFactory=` building in Unload, so a captured factory still
+    ///   lets its product out (#3593);
     /// - `0x00701793..0x007017BA`, after the `+0x21C` house swap: a Rescue
     ///   (0x15) current or queued mission becomes `Assign_Mission(Guard)`;
     /// - `0x007017C0..0x00701849`, unless in limbo (`+0x81`), a
@@ -2004,36 +2228,34 @@ impl Simulation {
         effects: &mut FrameEffects<'_>,
     ) {
         use crate::sim::mission::{MissionId, MissionType};
-        let Some(entity) = self.substrate.entities.get(stable_id) else {
+        let Some(status) = self.substrate.entities.status(stable_id) else {
             return;
         };
         let factory_unloading =
             weapons_factory_unloading(&self.substrate.entities, &self.interner, stable_id, rules);
-        let in_limbo = entity.lifecycle.in_limbo();
+        let in_limbo = status.in_limbo();
         let now = self.session.binary_frame();
         // NPatch (NPExt item 30, #2973): a captured building must stop being
         // everyone's current attack target. Native only resets the captured
         // object's own orders, so a Tanya or Boris keeps walking its stale
         // Target into a building its house now owns.
-        if rules.npatch_fixes() {
+        if rules.capture_clears_stale_targets() {
             let attackers: Vec<u64> = self
                 .live_object_order_snapshot()
                 .into_iter()
                 .filter(|&id| {
                     id != stable_id
-                        && self.substrate.entities.get(id).is_some_and(|entity| {
-                            entity.attack_target.target()
-                                == Some(crate::sim::combat::TargetKind::Entity(stable_id))
-                        })
+                        && self.substrate.entities.attack_target_of(id)
+                            == Some(crate::sim::combat::TargetKind::Entity(stable_id))
                 })
                 .collect();
             for attacker in attackers {
                 let _ = self.assign_target_represented(attacker, None, rules, effects);
             }
         }
-        let rescue = self.substrate.entities.get(stable_id).is_some_and(|e| {
-            e.mission.current().known() == Some(MissionType::Rescue)
-                || e.mission.queued().known() == Some(MissionType::Rescue)
+        let rescue = self.substrate.entities.mission(stable_id).is_some_and(|m| {
+            m.current().known() == Some(MissionType::Rescue)
+                || m.queued().known() == Some(MissionType::Rescue)
         });
         if rescue {
             let _ = self.substrate.mission_assign_exact(
@@ -2068,7 +2290,7 @@ impl Simulation {
             &self.house_alliances,
             &mut self.lifecycle_test_events,
             &mut self.sound_events,
-            &self.team_script_vm,
+            &*self.team_script_vm,
             &self.houses,
             self.map.zone_grid.as_ref(),
             &self.map.path_grid,
@@ -2103,7 +2325,7 @@ fn weapons_factory_unloading(
 ) -> bool {
     use crate::sim::mission::MissionType;
     entities
-        .get(stable_id)
-        .is_some_and(|entity| entity.mission.current().known() == Some(MissionType::Unload))
+        .mission(stable_id)
+        .is_some_and(|mission| mission.current().known() == Some(MissionType::Unload))
         && is_weapons_factory(entities, interner, stable_id, rules)
 }
