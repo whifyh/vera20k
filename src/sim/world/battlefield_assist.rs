@@ -514,6 +514,12 @@ impl Simulation {
         if transport.is_some() && riders.is_none_or(|riders| !riders.contains(&attacker)) {
             return false;
         }
+        // Protection runs after admission. Weakness, berserk and ownership
+        // changes can invalidate the worker's damage and firepower snapshot.
+        // Let a surviving shot take the normal live emission path.
+        if matches!(contact, ProtectionContact::Action) {
+            self.fire_answers.discard_parked_prepared(attacker);
+        }
         if !response.contains(ProtectionEffect::Retreat) {
             if response.contains(ProtectionEffect::Neutralize)
                 && matches!(contact, ProtectionContact::Action)
@@ -2719,6 +2725,95 @@ mod tests {
             );
             assert_eq!(sim.projectiles.len(), 0);
         }
+    }
+
+    #[test]
+    fn borrowed_unit_protection_recomputes_prepared_infantry_damage() {
+        use crate::sim::combat::combat_weapon::resolve_weapon_index;
+        use crate::sim::combat::world_fire::{FireVisit, try_prepare_shot};
+
+        let (mut sim, mut rules, local) = protection_scene();
+        rules.weapon_mut_for_test("Rifle").unwrap().damage = 25;
+        let victim = sim
+            .spawn_object("RIDER", "Rival", 13, 10, 0, &rules)
+            .unwrap();
+        let attacker = sim
+            .spawn_object("RIDER", "Enemy", 11, 10, 0, &rules)
+            .unwrap();
+        for action in [
+            SetBorrow(true),
+            ToggleUnit {
+                id: victim,
+                returning: false,
+            },
+            BattlefieldAssistAction::SetProtectionEnabled(true),
+            BattlefieldAssistAction::SetProtectionEffect {
+                effect: ProtectionEffect::Weaken,
+                enabled: true,
+            },
+            BattlefieldAssistAction::SetProtectionEffect {
+                effect: ProtectionEffect::Retreat,
+                enabled: false,
+            },
+        ] {
+            assert!(apply(&mut sim, &rules, action));
+        }
+        assert_eq!(sim.entities().owner_of(victim), Some(local));
+        let target = TargetKind::Entity(victim);
+        sim.substrate
+            .entities
+            .attack_target_mut_for_test(attacker)
+            .unwrap()
+            .set_for_test(Some(target));
+        let entities = &sim.substrate.entities;
+        let pos = &entities.get(victim).unwrap().position;
+        let prepared = try_prepare_shot(
+            entities,
+            &sim.substrate.voxel_anims,
+            &sim.interner,
+            &sim.terrain_objects,
+            &sim.session,
+            &sim.houses,
+            sim.map.resolved_terrain.as_ref(),
+            &sim.map.shared_cell_dummy,
+            &rules,
+            entities.slot_of(attacker).unwrap(),
+            entities.get(attacker).unwrap(),
+            rules.object("RIDER").unwrap(),
+            entities.mission(attacker).unwrap(),
+            target,
+            (pos.rx(), pos.ry(), pos.sub_x(), pos.sub_y()),
+            entities.status(victim).unwrap(),
+            &resolve_weapon_index(
+                &rules,
+                entities.get(attacker).unwrap(),
+                rules.object("RIDER").unwrap(),
+                0,
+                entities,
+                &sim.interner,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(prepared.base_damage, 25);
+        sim.fire_answers.park_prepared(attacker, Box::new(prepared));
+        sim.commit_fire_visit(
+            FireVisit::Direct {
+                id: attacker,
+                target,
+                weapon_index: 0,
+            },
+            &rules,
+            None,
+            &mut FrameEffects::default(),
+        );
+        assert_eq!(sim.fire_answers.prepared_hits_for_test(), 0);
+        let damages: Vec<_> = sim
+            .projectiles
+            .iter()
+            .map(|(_, shot)| shot.payload().base_damage)
+            .collect();
+        assert_eq!(damages, [22]);
     }
 
     #[test]

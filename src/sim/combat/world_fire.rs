@@ -1713,7 +1713,7 @@ impl PreparedShot {
 /// limpet, attach-effect, radial fire, or scatter-drawing projectiles) or
 /// non-live targets.
 #[allow(clippy::too_many_arguments)]
-pub(super) fn try_prepare_shot(
+pub(crate) fn try_prepare_shot(
     entities: &EntityStore,
     voxel_anims: &VoxelAnimStore,
     interner: &crate::sim::intern::StringInterner,

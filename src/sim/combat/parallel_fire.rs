@@ -424,6 +424,13 @@ impl FireAnswers {
         self.parked_prepared = Some((shooter, prepared));
     }
 
+    /// A reaction between admission and emission changed the shooter's state.
+    pub(crate) fn discard_parked_prepared(&mut self, shooter: u64) {
+        if matches!(&self.parked_prepared, Some((id, _)) if *id == shooter) {
+            self.parked_prepared = None;
+        }
+    }
+
     /// Consume the `PreparedShot` parked for `shooter`, if any.
     #[inline]
     pub(crate) fn take_parked_prepared(&mut self, shooter: u64) -> Option<Box<PreparedShot>> {
