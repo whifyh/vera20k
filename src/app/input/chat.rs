@@ -792,11 +792,13 @@ fn touch_chat_target(
     target_os = "android",
     all(feature = "wasm", target_arch = "wasm32", target_os = "unknown")
 ))]
+#[allow(clippy::too_many_arguments)]
 pub fn open_touch_edit(
     ctx: &mut MessageCtx<'_>,
     session: &MatchSession,
     strings: &Strings,
     watching: bool,
+    replay_playback: bool,
     watcher_name: Option<&str>,
     skirmish_available: bool,
     effects: &mut ChatEffects,
@@ -806,7 +808,7 @@ pub fn open_touch_edit(
     }
     let Some(target) = touch_chat_target(
         watching,
-        ctx.match_diagnostics.is_replay_playback(),
+        replay_playback,
         skirmish_available,
     ) else {
         return false;
@@ -839,12 +841,13 @@ pub fn send_line(
     strings: &Strings,
     session_mode: SessionMode,
     watching: bool,
+    replay_playback: bool,
     watcher_name: Option<&str>,
     skirmish_available: bool,
     text: &str,
     effects: &mut ChatEffects,
 ) {
-    if ctx.match_diagnostics.is_replay_playback() {
+    if replay_playback {
         return;
     }
     let editing = ctx.messages.editing();
@@ -855,6 +858,7 @@ pub fn send_line(
                 session,
                 strings,
                 watching,
+                replay_playback,
                 watcher_name,
                 skirmish_available,
                 effects,
